@@ -7,6 +7,7 @@ Julia package for epidemiological phylodynamics, providing:
 3. Equilibrium island-model structured coalescent inference (`gen_island_model`, `tips2states`, `island_coalescent_ml`, `confint_island_coalescent`, `boot_island_coalescent`).
 4. `ModelingToolkit.jl` / `Catalyst.jl` reaction-network tree generation (`TreeProblem`, `CoalescentStepper`, `ForwardSSAStepper`, `ForwardBackwardSSAStepper`), forward ODE (`OrdinaryDiffEq.jl`), and exact stochastic SSA (`JumpProcesses.jl`) simulation.
 5. Selectable multi-deme analytical coalescent moments, Fitch and directed/weighted Sankoff parsimony, and binary Mk2 character inference. The two-host study and its reproduction utilities are available through an explicit `using Phylodynamics.Zoonosis`.
+6. Forward-in-time stochastic epidemic phylodynamic inference (`MGPTree`, `parse_mgp_newick`, `mgp_tree`, `lbdp_exact`, `compile_catalyst_model`, `run_rb_pf`, `StochasticPhyloLogLik`, `run_cpm_pmmh`) combining Rao-Blackwellized marginal lineage-state filtering, Hybrid Exact-Gillespie / Twisted CLE propagation with zero-allocation RK4 backward Riccati Doob-h guides, and Correlated Pseudo-Marginal Metropolis-Hastings (CPM-PMMH).
 """
 module Phylodynamics
 
@@ -152,7 +153,51 @@ export PhyloTree,
 
        # Binary character inference
        parsimony_counts,
-       fit_mk2_ml
+       fit_mk2_ml,
+
+       # Forward-in-time stochastic epidemic particle filtering & CPM-PMMH
+       MGPEventType,
+       MGP_ROOT,
+       MGP_BRANCH,
+       MGP_INLINE_SAMPLE,
+       MGP_TERMINAL_SAMPLE,
+       MGPEvent,
+       MGPTree,
+       parse_mgp_newick,
+       mgp_tree,
+       lbdp_exact,
+       ReactionRole,
+       ROLE_TRANSMISSION,
+       ROLE_MIGRATION,
+       ROLE_REMOVAL,
+       ROLE_DEMOGRAPHIC,
+       CompiledReaction,
+       StochasticPhyloModel,
+       compile_catalyst_model,
+       pack_state,
+       pack_params,
+       eval_propensity,
+       solve_deterministic_reference,
+       make_lbdp_model,
+       make_sir_model,
+       make_seir_model,
+       FSMarkovGuide,
+       build_fsmarkov_guide,
+       PFResult,
+       DoobGuide,
+       build_doob_guide,
+       build_doob_guide!,
+       build_model_fsmarkov_guide,
+       update_model_fsmarkov_guide!,
+       PFNoise,
+       propose_correlated_noise,
+       propose_correlated_noise!,
+       RBParticleFilterWorkspace,
+       run_rb_pf,
+       PMMHResult,
+       StochasticPhyloLogLik,
+       integrated_autocorrelation_time,
+       run_cpm_pmmh
 
 include("types_and_trees.jl")
 include("coalescent_base.jl")
@@ -166,6 +211,11 @@ include("remaster.jl")
 include("coalescent_moments.jl")
 include("inference.jl")
 include("tree_layout.jl")
+include("stochastic_pf/mgp_tree.jl")
+include("stochastic_pf/catalyst_stochastic_model.jl")
+include("stochastic_pf/fsmarkov_guide.jl")
+include("stochastic_pf/rb_guided_pf.jl")
+include("stochastic_pf/cpm_pmmh.jl")
 include("zoonosis/Zoonosis.jl")
 
 end # module Phylodynamics

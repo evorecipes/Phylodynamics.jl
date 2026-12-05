@@ -1,0 +1,391 @@
+"""
+    mgp_tree.jl
+
+Genealogy parser and event-sequence representation (`MGPTree`) for forward-in-time
+Markovian Genealogical Process (MGP) particle filtering, compatible with:
+- Standard plain Newick strings, multi-root forests (`;`-separated), and
+  zero-length inline sampled-ancestor branches (`:0`),
+- `PhyloPOMP.jl`-extended Newick metadata tags (`[&&PhyloPOMP type=...]`),
+- Native `Phylodynamics.PhyloTree` objects (e.g., from `ReMASTERStepper`,
+  `ForwardSSAStepper`, `CoalescentStepper`, or `read_newick`).
+
+Also provides the exact analytical linear birth-death process (LBDP)
+log-likelihood (`lbdp_exact`; King, Lin & Ionides).
+"""
+
+@enum MGPEventType begin
+    MGP_ROOT = 1
+    MGP_BRANCH = 2
+    MGP_INLINE_SAMPLE = 3
+    MGP_TERMINAL_SAMPLE = 4
+end
+
+"""
+    MGPEvent
+
+Single chronologically ordered genealogical event at the left endpoint `tbeg`
+of interval `[tbeg, tend]` with active lineage set `alllins`.
+"""
+struct MGPEvent
+    type::MGPEventType
+    node_id::Int
+    tbeg::Float64
+    tend::Float64
+    parlin::Int
+    chillins::Vector{Int}
+    alllins::Vector{Int}
+    linmap::Dict{Int, Int}
+    deme_hint::Int
+end
+
+"""
+    MGPTree
+
+Chronologically ordered event sequence representing a (possibly multi-root,
+possibly sampled-ancestor) genealogy on `[t0, tf]`.
+"""
+struct MGPTree
+    t0::Float64
+    tf::Float64
+    events::Vector{MGPEvent}
+    n_roots::Int
+    n_branches::Int
+    n_inline::Int
+    n_terminal::Int
+    n_lineages::Int
+end
+
+mutable struct _MGPRawNode
+    id::Int
+    time::Float64
+    parent::Int
+    children::Vector{Int}
+    is_sample::Bool
+    is_root::Bool
+    deme_hint::Int
+    lineage::Int
+end
+
+@inline _mgp_logfactorial(n::Int) = Distributions.loggamma(n + 1.0)
+@inline _mgp_logbinomial(n::Int, k::Int) = Distributions.loggamma(n + 1.0) - Distributions.loggamma(k + 1.0) - Distributions.loggamma(n - k + 1.0)
+
+function _mgp_scan_length(s::AbstractString)::Float64
+    m = match(r"^(?:\[.*?\])?([^\[\]]+?)(?:\[.*?\])?$", strip(s))
+    isnothing(m) && return 0.0
+    val = parse(Float64, strip(m.captures[1]))
+    val >= 0.0 || error("Negative branch length detected: $val")
+    return val
+end
+
+function _mgp_scan_branch!(nodes::Vector{_MGPRawNode}, input::AbstractString, parent_id::Int, bl::Float64,
+                           deme_map::Dict{String, Int})
+    is_sample = false
+    deme_hint = 0
+    mt = match(r"\[&&PhyloPOMP[^\]]*type=(\w+)[^\]]*\]"i, input)
+    if !isnothing(mt)
+        if lowercase(mt.captures[1]) == "sample"
+            is_sample = true
+        end
+    end
+    md = match(r"\[&&PhyloPOMP[^\]]*deme=(\w+)[^\]]*\]"i, input)
+    if !isnothing(md)
+        deme_hint = get(deme_map, lowercase(md.captures[1]), 0)
+    end
+    qid = length(nodes) + 1
+    t = nodes[parent_id].time + bl
+    nd = _MGPRawNode(qid, t, parent_id, Int[], is_sample, false, deme_hint, 0)
+    push!(nodes[parent_id].children, qid)
+    push!(nodes, nd)
+    return qid
+end
+
+"""
+    parse_mgp_newick(input; t0=0.0, time=nothing, deme_names=String[]) -> MGPTree
+
+Parse a plain or `PhyloPOMP`-extended Newick string (including multi-root forests
+and zero-length inline sample branches `:0`) into an `MGPTree`.
+"""
+function parse_mgp_newick(input::AbstractString; t0::Real=0.0, time::Union{Nothing, Real}=nothing,
+                          deme_names::Vector{String}=String[])
+    s = strip(replace(String(input), '\n' => "", '\r' => ""))
+    !isempty(s) && s[end] == ';' || error("Invalid Newick: must end with ';'")
+    deme_map = Dict{String, Int}(lowercase(nm) => i for (i, nm) in enumerate(deme_names))
+
+    nodes = _MGPRawNode[]
+    t0f = Float64(t0)
+    p = 0
+    open = false
+    stack = 0
+    sqstack = 0
+    f = firstindex(s)
+    b = e = lastindex(s)
+    bl = 0.0
+
+    while b >= f
+        c = s[b]
+        c != '[' || error("Unbalanced square brackets in Newick")
+        if c == ';'
+            stack == 0 || error("Unbalanced parentheses in Newick")
+            if open
+                _mgp_scan_branch!(nodes, s[(b+1):e], p, bl, deme_map)
+            end
+            p = length(nodes) + 1
+            push!(nodes, _MGPRawNode(p, t0f, 0, Int[], false, true, 0, 0))
+            e = b = prevind(s, b)
+            open = true
+            bl = 0.0
+        elseif c == ')'
+            open || error("Missing comma or semicolon in Newick")
+            _mgp_scan_branch!(nodes, s[(b+1):e], p, bl, deme_map)
+            p = length(nodes)
+            stack += 1
+            e = b = prevind(s, b)
+            open = true
+            bl = 0.0
+        elseif c == '('
+            if open
+                _mgp_scan_branch!(nodes, s[(b+1):e], p, bl, deme_map)
+            end
+            p = nodes[p].parent
+            e = b = prevind(s, b)
+            stack -= 1
+            open = false
+        elseif c == ','
+            stack > 0 || error("Misplaced comma in Newick")
+            if open
+                _mgp_scan_branch!(nodes, s[(b+1):e], p, bl, deme_map)
+            end
+            e = b = prevind(s, b)
+            open = true
+            bl = 0.0
+        elseif c == ']'
+            sqstack += 1
+            while b > f && sqstack > 0
+                b = prevind(s, b)
+                if s[b] == ']'
+                    sqstack += 1
+                elseif s[b] == '['
+                    sqstack -= 1
+                end
+            end
+            sqstack == 0 || error("Unbalanced square brackets in Newick")
+            b = prevind(s, b)
+        elseif c == ':'
+            open || error("Misplaced colon in Newick")
+            bl = _mgp_scan_length(s[(b+1):e])
+            e = b = prevind(s, b)
+        else
+            b = prevind(s, b)
+        end
+    end
+    stack == 0 || error("Unbalanced parentheses in Newick")
+    if open
+        _mgp_scan_branch!(nodes, s[f:e], p, bl, deme_map)
+    end
+
+    for nd in nodes
+        if isempty(nd.children) && !nd.is_root
+            nd.is_sample = true
+        end
+    end
+
+    alive = trues(length(nodes))
+    for nd in nodes
+        alive[nd.id] || continue
+        if nd.parent != 0
+            par = nodes[nd.parent]
+            if abs(nd.time - par.time) <= 1e-14
+                if (par.is_root && length(nd.children) == 1) ||
+                   (!par.is_root && nd.deme_hint == par.deme_hint)
+                    for ch in nd.children
+                        nodes[ch].parent = par.id
+                    end
+                    filter!(x -> x != nd.id, par.children)
+                    append!(par.children, nd.children)
+                    empty!(nd.children)
+                    nd.parent = 0
+                    alive[nd.id] = false
+                    if nd.is_sample
+                        par.is_sample = true
+                    end
+                end
+            end
+        end
+    end
+
+    kept = [nd for nd in nodes if alive[nd.id]]
+    type_rank(nd::_MGPRawNode) = nd.is_root ? 0 : (nd.is_sample ? 2 : 1)
+
+    id_to_idx = Dict{Int, Int}(nd.id => i for (i, nd) in enumerate(kept))
+    depth = zeros(Int, length(kept))
+    for (i, nd) in enumerate(kept)
+        d = 0
+        cur = nd
+        while cur.parent != 0
+            d += 1
+            cur = kept[id_to_idx[cur.parent]]
+        end
+        depth[i] = d
+    end
+
+    order = sortperm(1:length(kept), by = i -> (kept[i].time, depth[i], type_rank(kept[i]), kept[i].id))
+    sorted = kept[order]
+    old_to_new = Dict{Int, Int}(nd.id => new_i for (new_i, nd) in enumerate(sorted))
+
+    for (i, nd) in enumerate(sorted)
+        nd.id = i
+        nd.parent = nd.parent == 0 ? 0 : old_to_new[nd.parent]
+        nd.children = [old_to_new[ch] for ch in nd.children]
+        nd.lineage = i
+    end
+
+    max_t = maximum(nd.time for nd in sorted)
+    tf = isnothing(time) ? max_t : max(Float64(time), max_t)
+
+    n_ev = length(sorted)
+    events = Vector{MGPEvent}(undef, n_ev)
+    n_roots = 0
+    n_branches = 0
+    n_inline = 0
+    n_terminal = 0
+
+    active = Int[]
+    for i in 1:n_ev
+        nd = sorted[i]
+        tbeg = nd.time
+        tend = (i < n_ev) ? sorted[i + 1].time : tf
+        parlin = nd.lineage
+        chillins = [sorted[ch].lineage for ch in nd.children]
+
+        ev_type = if nd.is_root
+            n_roots += 1
+            MGP_ROOT
+        elseif nd.is_sample
+            if isempty(chillins)
+                n_terminal += 1
+                MGP_TERMINAL_SAMPLE
+            else
+                n_inline += 1
+                MGP_INLINE_SAMPLE
+            end
+        else
+            n_branches += 1
+            MGP_BRANCH
+        end
+
+        if ev_type != MGP_ROOT
+            filter!(x -> x != parlin, active)
+        end
+        append!(active, chillins)
+        sort!(active)
+        alllins = copy(active)
+        linmap = Dict{Int, Int}(lin => idx for (idx, lin) in enumerate(alllins))
+
+        events[i] = MGPEvent(ev_type, i, tbeg, tend, parlin, chillins, alllins, linmap, nd.deme_hint)
+    end
+
+    return MGPTree(t0f, tf, events, n_roots, n_branches, n_inline, n_terminal, n_ev)
+end
+
+"""
+    mgp_tree(tree::PhyloTree; t0=0.0, tf=nothing, root_stem=true) -> MGPTree
+
+Convert a native `Phylodynamics.PhyloTree` (e.g., from `ReMASTERStepper`,
+`ForwardSSAStepper`, `CoalescentStepper`, or `read_newick`) into an `MGPTree`.
+"""
+function mgp_tree(tree::PhyloTree; t0::Real=0.0, tf::Union{Nothing, Real}=nothing, root_stem::Bool=true)
+    n_nodes = length(tree.node_time)
+    children = [Int[] for _ in 1:n_nodes]
+    has_parent = falses(n_nodes)
+    for row in axes(tree.edge, 1)
+        p = tree.edge[row, 1]
+        c = tree.edge[row, 2]
+        push!(children[p], c)
+        has_parent[c] = true
+    end
+    root_id = findfirst(!, has_parent)
+    isnothing(root_id) && error("Could not identify root in PhyloTree")
+
+    t0f = Float64(t0)
+    t_root = Float64(tree.node_time[root_id])
+    t_root >= t0f - 1e-12 || error("Root time $t_root is earlier than t0=$t0f")
+
+    function build_sub(u::Int, par_time::Float64)
+        bl = max(0.0, Float64(tree.node_time[u]) - par_time)
+        chs = children[u]
+        if isempty(chs)
+            return "[&&PhyloPOMP type=sample]:$(repr(bl))"
+        else
+            inner = join([build_sub(c, Float64(tree.node_time[u])) for c in chs], ",")
+            return "($inner)[&&PhyloPOMP type=node]:$(repr(bl))"
+        end
+    end
+
+    nwk = if root_stem && t_root > t0f + 1e-12
+        build_sub(root_id, t0f) * ";"
+    else
+        build_sub(root_id, t_root) * ";"
+    end
+    tf_val = isnothing(tf) ? maximum(Float64.(tree.node_time)) : Float64(tf)
+    return parse_mgp_newick(nwk; t0 = root_stem ? t0f : t_root, time = tf_val)
+end
+
+"""
+    lbdp_exact(tree::MGPTree; λ, μ, ψ, χ, n0=nothing) -> (ll, nhat)
+
+Exact analytical log-likelihood of genealogy `tree` under the linear birth-death
+process (birth `λ`, death `μ`, non-destructive sampling `ψ`, destructive sampling `χ`,
+initial count `n0`). Returns `(loglik, n0_mle)`.
+"""
+function lbdp_exact(tree::MGPTree; λ::Real, μ::Real, ψ::Real, χ::Real, n0::Union{Nothing, Int}=nothing)
+    λf, μf, ψf, χf = Float64(λ), Float64(μ), Float64(ψ), Float64(χ)
+    t0 = tree.t0
+    tf = tree.tf
+
+    tbr = Float64[]
+    ttp = Float64[]
+    nrt = 0
+    nin = 0
+    for ev in tree.events
+        if ev.type == MGP_ROOT
+            nrt += 1
+        elseif ev.type == MGP_BRANCH
+            push!(tbr, ev.tbeg)
+        elseif ev.type == MGP_TERMINAL_SAMPLE
+            push!(ttp, ev.tbeg)
+        elseif ev.type == MGP_INLINE_SAMPLE
+            nin += 1
+        end
+    end
+    length(ttp) == length(tbr) + nrt || error("Genealogy inconsistency: tips=$(length(ttp)), branches=$(length(tbr)), roots=$nrt")
+
+    a = λf - μf + ψf + χf
+    b = λf - μf - ψf - χf
+    d = sqrt(b * b + 4.0 * λf * (ψf + χf))
+
+    G(t) = begin
+        ω = 0.5 * d * (t - tf)
+        C = d * cosh(ω)
+        S = sinh(ω)
+        (C + a * S) / (C + b * S)
+    end
+    H(t) = begin
+        ω = 0.5 * d * (t - tf)
+        g = cosh(ω) + (b / d) * sinh(ω)
+        1.0 / (g * g)
+    end
+
+    nhat = floor(Int, nrt / (1.0 - G(t0)))
+    n0_use = isnothing(n0) ? nhat : Int(n0)
+    n0_use >= nrt || return (-Inf, nhat)
+
+    ll = _mgp_logbinomial(n0_use, nrt) +
+         _mgp_logfactorial(nrt) +
+         (n0_use - nrt) * log(G(t0)) +
+         nrt * log(H(t0)) +
+         (nin > 0 ? nin * log(ψf) : 0.0) +
+         sum(t -> log(2.0 * λf * H(t)), tbr; init=0.0) +
+         sum(t -> log((ψf * G(t) + χf) / H(t)), ttp; init=0.0)
+
+    return (ll, nhat)
+end
