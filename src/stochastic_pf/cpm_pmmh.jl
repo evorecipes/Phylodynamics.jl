@@ -2,7 +2,7 @@
     cpm_pmmh.jl
 
 Correlated Pseudo-Marginal Metropolis-Hastings (CPM-PMMH; Deligiannidis, Doucet
-& Pitt 2018) on top of the Catalyst Rao-Blackwellized Guided Particle Filter,
+& Pitt 2018) on top of the Catalyst Marginal-Lineage Guided Particle Filter,
 using:
 - Persistent pre-allocated `RBParticleFilterWorkspace` (zero per-iteration ODE
   or matrix allocations),
@@ -74,7 +74,7 @@ function StochasticPhyloLogLik(
     infer_params::Vector{Symbol};
     Np::Int=64,
     mode::Symbol=:hybrid,
-    hybrid_threshold::Float64=30.0,
+    hybrid_threshold::Float64=25.0,
     twist_strength::Float64=1.0,
     dt_max::Float64=0.1,
     n_cle_substeps::Int=0,
@@ -172,11 +172,45 @@ function integrated_autocorrelation_time(x::AbstractVector{Float64}; max_lag::Un
     return max(1.0, tau)
 end
 
+function _raw_split_rhat(mat::AbstractMatrix{Float64})::Float64
+    half, m_split = size(mat)
+    half >= 4 || return NaN
+    chain_means = [mean(@view mat[:, j]) for j in 1:m_split]
+    chain_vars  = [var(@view mat[:, j]) for j in 1:m_split]
+    W = mean(chain_vars)
+    W <= 1e-18 && return 1.0
+    B = half * var(chain_means)
+    var_plus = ((half - 1.0) / half) * W + (1.0 / half) * B
+    return sqrt(max(1.0, var_plus / W))
+end
+
+function _rank_normalize_matrix(mat::AbstractMatrix{Float64})::Matrix{Float64}
+    S = length(mat)
+    flat = vec(mat)
+    ord = sortperm(flat)
+    ranks = Vector{Float64}(undef, S)
+    i = 1
+    while i <= S
+        j = i
+        while j < S && flat[ord[j + 1]] == flat[ord[i]]
+            j += 1
+        end
+        avg_r = 0.5 * (i + j)
+        for k in i:j
+            ranks[ord[k]] = avg_r
+        end
+        i = j + 1
+    end
+    z = [quantile(Normal(), (ranks[k] - 0.375) / (S + 0.25)) for k in 1:S]
+    return reshape(z, size(mat))
+end
+
 """
     split_rhat(chains::AbstractMatrix{Float64}) -> Float64
 
-Split-chain potential scale reduction factor `R̂` (Gelman et al. 2013; Vehtari et al. 2021)
-for a matrix `chains` of size `(n_draws, n_chains)`.
+Rank-normalized split-chain potential scale reduction factor `R̂` (Vehtari et al. 2021),
+returning `max(bulk_rank_rhat, folded_rank_rhat)` for a matrix `chains` of size
+`(n_draws, n_chains)`.
 """
 function split_rhat(chains::AbstractMatrix{Float64})::Float64
     n_draws, n_ch = size(chains)
@@ -188,13 +222,11 @@ function split_rhat(chains::AbstractMatrix{Float64})::Float64
         split_mat[:, 2c - 1] = @view chains[1:half, c]
         split_mat[:, 2c]     = @view chains[(half + 1):(2 * half), c]
     end
-    chain_means = [mean(@view split_mat[:, j]) for j in 1:m_split]
-    chain_vars  = [var(@view split_mat[:, j]) for j in 1:m_split]
-    W = mean(chain_vars)
-    W <= 1e-18 && return 1.0
-    B = half * var(chain_means)
-    var_plus = ((half - 1.0) / half) * W + (1.0 / half) * B
-    return sqrt(max(1.0, var_plus / W))
+    r_bulk = _raw_split_rhat(_rank_normalize_matrix(split_mat))
+    med = median(split_mat)
+    folded = abs.(split_mat .- med)
+    r_tail = _raw_split_rhat(_rank_normalize_matrix(folded))
+    return max(r_bulk, r_tail)
 end
 
 """
@@ -224,7 +256,7 @@ function run_cpm_pmmh(
     proposal_sd::Union{Float64, Vector{Float64}}=0.08,
     proposal_cov::Union{Nothing, Matrix{Float64}}=nothing,
     mode::Symbol=:cle,
-    hybrid_threshold::Float64=30.0,
+    hybrid_threshold::Float64=25.0,
     n_cle_substeps::Int=4,
     dt_max::Float64=0.1,
     twist_strength::Float64=1.0,

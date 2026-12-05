@@ -126,9 +126,22 @@ function compile_catalyst_model(
             other = [vn for vn in vnames if vn != pop_param]
             length(other) == 1 || error("Expected 1 rate parameter alongside $pop_param in $rate_expr, got $other")
             rate_idx = p_map[other[1]]
+            r_sym = only([v for v in vars if _pf_strip_ns(v) == other[1]])
+            p_sym = only([v for v in vars if _pf_strip_ns(v) == pop_param])
+            v1 = Float64(Symbolics.value(Symbolics.substitute(rate_expr, Dict(r_sym => 1.0, p_sym => 1.0))))
+            v2 = Float64(Symbolics.value(Symbolics.substitute(rate_expr, Dict(r_sym => 2.0, p_sym => 4.0))))
+            isapprox(v2, 0.5 * v1; rtol=1e-10, atol=1e-12) ||
+                error("Unsupported nonlinear/non-homogeneous rate expression $rate_expr (must be c * $(other[1]) / $pop_param)")
+            scale = v1
         else
             if length(vnames) == 1 && haskey(p_map, vnames[1])
                 rate_idx = p_map[vnames[1]]
+                r_sym = only(vars)
+                v1 = Float64(Symbolics.value(Symbolics.substitute(rate_expr, Dict(r_sym => 1.0))))
+                v2 = Float64(Symbolics.value(Symbolics.substitute(rate_expr, Dict(r_sym => 2.0))))
+                isapprox(v2, 2.0 * v1; rtol=1e-10, atol=1e-12) ||
+                    error("Unsupported nonlinear/affine rate expression $rate_expr (must be c * $(vnames[1]))")
+                scale = v1
             elseif isempty(vnames)
                 scale = Float64(Symbolics.value(rate_expr))
             else

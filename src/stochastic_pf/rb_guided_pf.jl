@@ -1110,15 +1110,22 @@ function _rb_cle_lineage_step!(
             rate_d = ar / nd
             A_buf[kd, kd] -= rate_d
             A_buf[kd, ks] += rate_d
+            # Exact cross-deme non-coalescence hazard: a transmission ks -> (kd, ks)
+            # coalesces an unordered pair {a, b} iff one lineage is in kd and one in ks:
+            #   sum_{a < b} (q_{a,kd} q_{b,ks} + q_{a,ks} q_{b,kd}) = ℓ_kd ℓ_ks - sum_j q_{j,kd} q_{j,ks}.
+            sum_qd = 0.0
             sum_qs = 0.0
-            sum_qs2 = 0.0
+            sum_qdqs = 0.0
             for j in 1:n_act
-                qs = Q[ks, alllins[j]]
+                lid = alllins[j]
+                qd = Q[kd, lid]
+                qs = Q[ks, lid]
+                sum_qd += qd
                 sum_qs += qs
-                sum_qs2 += qs * qs
+                sum_qdqs += qd * qs
             end
-            pairs_s = max(0.0, sum_qs * sum_qs - sum_qs2)
-            ll -= h * ar * pairs_s / (nd * ns)
+            pairs_ds = max(0.0, sum_qd * sum_qs - sum_qdqs)
+            ll -= h * ar * pairs_ds / (nd * ns)
         elseif rx.role == ROLE_TRANSMISSION && rx.same_deme
             ks = rx.src_deme
             ns = max(1.0, X[inf_idx[ks]])
@@ -1213,7 +1220,7 @@ function _rb_cle_lineage_step!(
 end
 
 # ---------------------------------------------------------------------------
-# Main Catalyst Rao-Blackwellized Guided Particle Filter (`run_rb_pf`)
+# Main Catalyst Marginal-Lineage Guided Particle Filter (`run_rb_pf`)
 # ---------------------------------------------------------------------------
 
 function run_rb_pf(
@@ -1223,12 +1230,13 @@ function run_rb_pf(
     params;
     Np::Int=256,
     mode::Symbol=:hybrid,
-    hybrid_threshold::Float64=30.0,
+    hybrid_threshold::Float64=25.0,
     twist_strength::Float64=1.0,
     dt_max::Float64=0.1,
     n_cle_substeps::Int=0,
     resample_threshold::Float64=0.5,
     sort_resample::Bool=false,
+    sort_mode::Symbol=:hilbert,
     noise::Union{Nothing, PFNoise}=nothing,
     workspace::Union{Nothing, RBParticleFilterWorkspace}=nothing,
     doob_guide::Union{Nothing, DoobGuide}=nothing,
@@ -1268,7 +1276,7 @@ function run_rb_pf(
     return _run_rb_pf_core(
         model, tree, u0_f, pvec, ws, dg, lg, noise, rng,
         Np, mode, hybrid_threshold, twist_strength, dt_max,
-        n_cle_substeps, resample_threshold, sort_resample, t_start,
+        n_cle_substeps, resample_threshold, sort_resample, sort_mode, t_start,
     )
 end
 
@@ -1290,6 +1298,7 @@ function _run_rb_pf_core(
     n_cle_substeps::Int,
     resample_threshold::Float64,
     sort_resample::Bool,
+    sort_mode::Symbol,
     t_start::UInt64,
 ) where {DG, LG, NZ, RNG<:AbstractRNG}
     n_sp = model.n_species
@@ -1937,7 +1946,7 @@ function _run_rb_pf_core(
             if !is_last
                 u0_r = isnothing(noise) ? rand(rng) : _pf_normcdf(noise.Z_resamp[ev_i])
                 if sort_resample
-                    if m == 2
+                    if m == 2 && sort_mode === :hilbert
                         # 2D Hilbert curve sorting (Gerber & Chopin 2015) over infected compartments
                         i1, i2 = inf_idx[1], inf_idx[2]
                         lo1 = Inf; hi1 = -Inf; lo2 = Inf; hi2 = -Inf

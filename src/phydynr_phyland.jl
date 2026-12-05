@@ -808,6 +808,26 @@ function _colik_pik_fgy_typed(
     hres = length(tfgy.times)
     treeT = abs(tfgy.times[1] - tfgy.times[end])
     get_fgy(h) = begin
+        if likelihood === :MASCOT && hres > 1
+            t_eval = tfgy.times[1] - h
+            if t_eval >= tfgy.times[1]
+                return (F = tfgy.Fs[1], G = tfgy.Gs[1], Y = tfgy.Ys[1])
+            elseif t_eval <= tfgy.times[hres]
+                return (F = tfgy.Fs[hres], G = tfgy.Gs[hres], Y = tfgy.Ys[hres])
+            end
+            idx = clamp(searchsortedlast(tfgy.times, t_eval; rev = true), 1, hres - 1)
+            t_hi = tfgy.times[idx]
+            t_lo = tfgy.times[idx + 1]
+            dt_cell = t_hi - t_lo
+            w = dt_cell > 0.0 ? clamp((t_eval - t_lo) / dt_cell, 0.0, 1.0) : 1.0
+            w1 = w
+            w2 = 1.0 - w
+            return (
+                F = w1 .* tfgy.Fs[idx] .+ w2 .* tfgy.Fs[idx + 1],
+                G = w1 .* tfgy.Gs[idx] .+ w2 .* tfgy.Gs[idx + 1],
+                Y = w1 .* tfgy.Ys[idx] .+ w2 .* tfgy.Ys[idx + 1]
+            )
+        end
         ih = _fgy_index_at_height(h, hres, treeT)
         (F = tfgy.Fs[ih], G = tfgy.Gs[ih], Y = tfgy.Ys[ih])
     end
@@ -997,6 +1017,26 @@ function colik_pik_fgy(
     hres = length(tfgy.times)
     treeT = abs(tfgy.times[1] - tfgy.times[end])
     get_fgy(h) = begin
+        if likelihood === :MASCOT && hres > 1
+            t_eval = tfgy.times[1] - h
+            if t_eval >= tfgy.times[1]
+                return (F = tfgy.Fs[1], G = tfgy.Gs[1], Y = tfgy.Ys[1])
+            elseif t_eval <= tfgy.times[hres]
+                return (F = tfgy.Fs[hres], G = tfgy.Gs[hres], Y = tfgy.Ys[hres])
+            end
+            idx = clamp(searchsortedlast(tfgy.times, t_eval; rev = true), 1, hres - 1)
+            t_hi = tfgy.times[idx]
+            t_lo = tfgy.times[idx + 1]
+            dt_cell = t_hi - t_lo
+            w = dt_cell > 0.0 ? clamp((t_eval - t_lo) / dt_cell, 0.0, 1.0) : 1.0
+            w1 = w
+            w2 = 1.0 - w
+            return (
+                F = w1 .* tfgy.Fs[idx] .+ w2 .* tfgy.Fs[idx + 1],
+                G = w1 .* tfgy.Gs[idx] .+ w2 .* tfgy.Gs[idx + 1],
+                Y = w1 .* tfgy.Ys[idx] .+ w2 .* tfgy.Ys[idx + 1]
+            )
+        end
         ih = _fgy_index_at_height(h, hres, treeT)
         (F = tfgy.Fs[ih], G = tfgy.Gs[ih], Y = tfgy.Ys[ih])
     end
@@ -1318,6 +1358,26 @@ function ace(
     hres = length(tfgy.times)
     treeT = abs(tfgy.times[1] - tfgy.times[end])
     get_fgy(h) = begin
+        if likelihood === :MASCOT && hres > 1
+            t_eval = tfgy.times[1] - h
+            if t_eval >= tfgy.times[1]
+                return (F = tfgy.Fs[1], G = tfgy.Gs[1], Y = tfgy.Ys[1])
+            elseif t_eval <= tfgy.times[hres]
+                return (F = tfgy.Fs[hres], G = tfgy.Gs[hres], Y = tfgy.Ys[hres])
+            end
+            idx = clamp(searchsortedlast(tfgy.times, t_eval; rev = true), 1, hres - 1)
+            t_hi = tfgy.times[idx]
+            t_lo = tfgy.times[idx + 1]
+            dt_cell = t_hi - t_lo
+            w = dt_cell > 0.0 ? clamp((t_eval - t_lo) / dt_cell, 0.0, 1.0) : 1.0
+            w1 = w
+            w2 = 1.0 - w
+            return (
+                F = w1 .* tfgy.Fs[idx] .+ w2 .* tfgy.Fs[idx + 1],
+                G = w1 .* tfgy.Gs[idx] .+ w2 .* tfgy.Gs[idx + 1],
+                Y = w1 .* tfgy.Ys[idx] .+ w2 .* tfgy.Ys[idx + 1]
+            )
+        end
         ih = _fgy_index_at_height(h, hres, treeT)
         (F = tfgy.Fs[ih], G = tfgy.Gs[ih], Y = tfgy.Ys[ih])
     end

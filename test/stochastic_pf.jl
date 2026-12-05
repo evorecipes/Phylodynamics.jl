@@ -226,10 +226,98 @@ end
         end
         m_2ch = compile_catalyst_model(rn_2ch, [:I1, :I2]; ψ_params=Dict(:I1 => :ψ, :I2 => :ψ), χ_params=Dict(:I1 => :χ, :I2 => :χ), pop_param=:pop)
         @test count(rx -> rx.role == ROLE_TRANSMISSION, m_2ch.reactions) == 2
-        res_ch2 = run_rb_pf(m_2ch, t_br, (S=80.0, I1=5.0, I2=5.0, R=10.0),
-                            (β1=0.0, β2=3.0, γ1=0.5, γ2=0.5, pop=100.0, ψ=0.1, χ=0.1);
-                            Np=256, mode=:exact_jump, twist_strength=0.0, rng=StableRNG(8301))
-        @test isfinite(res_ch2.loglik)
+        # Multi-channel branching exact matrix-exponential oracle (N=6, 2 active transmission channels)
+        t_2ch_or = parse_mgp_newick("([&&PhyloPOMP type=sample]:0.005,[&&PhyloPOMP type=sample]:0.5)[&&PhyloPOMP type=node]:0.4;", t0=0.0, time=0.9)
+        u0_or = (S=4.0, I1=1.0, I2=1.0, R=0.0)
+        p_or = (β1=1.8, β2=2.4, γ1=0.6, γ2=0.5, pop=6.0, ψ=0.0, χ=0.3)
+        st1 = [(S, I1, I2, c1) for S in 0:6 for I1 in 0:(6-S) for I2 in 0:(6-S-I1)
+               for c1 in 1:2 if ((c1 == 1) <= I1 && (c1 == 2) <= I2)]
+        idx1 = Dict(s => i for (i, s) in enumerate(st1)); n1 = length(st1)
+        st2 = [(S, I1, I2, c1, c2) for S in 0:6 for I1 in 0:(6-S) for I2 in 0:(6-S-I1)
+               for c1 in 1:2 for c2 in 1:2 if ((c1==1)+(c2==1) <= I1) && ((c1==2)+(c2==2) <= I2)]
+        idx2 = Dict(s => i for (i, s) in enumerate(st2)); n2 = length(st2)
+        function _gen2ch(sts, idx, k)
+            nn = length(sts); M = zeros(Float64, nn, nn)
+            for (i, st) in enumerate(sts)
+                S, I1, I2 = st[1], st[2], st[3]; cols = st[4:end]
+                ℓ1 = count(==(1), cols); ℓ2 = count(==(2), cols)
+                r1 = p_or.β1 * S * I1 / p_or.pop; r2 = p_or.β2 * S * I2 / p_or.pop
+                rm = p_or.γ1 * I1; rr = p_or.γ2 * I2; rs = p_or.χ * (I1 + I2)
+                M[i, i] -= (r1 + r2 + rm + rr + rs)
+                if r1 > 0.0 && S >= 1 && I1 >= 1 && (I1 + 1 >= ℓ1) && (I1 + 1 >= 2)
+                    I1n = I1 + 1; w = 1.0 - (ℓ1 * (ℓ1 - 1.0)) / (I1n * (I1n - 1.0))
+                    j = get(idx, (S - 1, I1n, I2, cols...), 0); j > 0 && w > 0.0 && (M[j, i] += r1 * w)
+                end
+                if r2 > 0.0 && S >= 1 && I2 >= 1
+                    I1n = I1 + 1
+                    if I1n >= ℓ1; j = get(idx, (S - 1, I1n, I2, cols...), 0); j > 0 && (M[j, i] += r2 * (I1n - ℓ1) / I1n); end
+                    for ml in 1:k
+                        if cols[ml] == 2
+                            nc = ntuple(a -> a == ml ? 1 : cols[a], k)
+                            if I1n >= ℓ1 + 1 && I2 >= ℓ2 - 1
+                                j = get(idx, (S - 1, I1n, I2, nc...), 0)
+                                j > 0 && (M[j, i] += r2 * (1.0 / I1n) * ((I2 - (ℓ2 - 1)) / I2))
+                            end
+                        end
+                    end
+                end
+                if rm > 0.0 && I1 >= 1
+                    I1n, I2n = I1 - 1, I2 + 1
+                    if I1n >= ℓ1 && I2n >= ℓ2; j = get(idx, (S, I1n, I2n, cols...), 0); j > 0 && (M[j, i] += rm * (I2n - ℓ2) / I2n); end
+                    for ml in 1:k
+                        if cols[ml] == 1
+                            nc = ntuple(a -> a == ml ? 2 : cols[a], k)
+                            if I1n >= ℓ1 - 1 && I2n >= ℓ2 + 1
+                                j = get(idx, (S, I1n, I2n, nc...), 0); j > 0 && (M[j, i] += rm / I2n)
+                            end
+                        end
+                    end
+                end
+                if rr > 0.0 && I2 > ℓ2
+                    j = get(idx, (S, I1, I2 - 1, cols...), 0); j > 0 && (M[j, i] += rr)
+                end
+            end
+            return M
+        end
+        M1 = _gen2ch(st1, idx1, 1); M2 = _gen2ch(st2, idx2, 2)
+        v0 = zeros(Float64, n1); v0[idx1[(4, 1, 1, 1)]] = 1.0; v0[idx1[(4, 1, 1, 2)]] = 1.0
+        v_br_pre = exp(M1 .* 0.4) * v0
+        v_br_post = zeros(Float64, n2)
+        for (j, (S, I1, I2, c1)) in enumerate(st1)
+            pj = v_br_pre[j]; (pj == 0.0 || S < 1) && continue
+            if c1 == 1 && I1 >= 1
+                r1 = p_or.β1 * S * I1 / p_or.pop; I1n = I1 + 1
+                k = get(idx2, (S - 1, I1n, I2, 1, 1), 0); k > 0 && (v_br_post[k] += pj * r1 * (2.0 / (I1n * (I1n - 1.0))))
+            elseif c1 == 2 && I2 >= 1
+                r2 = p_or.β2 * S * I2 / p_or.pop; I1n = I1 + 1; w2 = r2 / (I1n * I2)
+                for (ca, cb) in ((1, 2), (2, 1))
+                    k = get(idx2, (S - 1, I1n, I2, ca, cb), 0); k > 0 && (v_br_post[k] += pj * w2)
+                end
+            end
+        end
+        v_s1_pre = exp(M2 .* 0.005) * v_br_post
+        v_s1_post = zeros(Float64, n1)
+        for (j, (S, I1, I2, c1, c2)) in enumerate(st2)
+            pj = v_s1_pre[j]; pj == 0.0 && continue
+            if c1 == 1 && I1 >= 1 && (I1 - 1 >= (c2 == 1 ? 1 : 0))
+                k = get(idx1, (S, I1 - 1, I2, c2), 0); k > 0 && (v_s1_post[k] += pj * p_or.χ * I1)
+            elseif c1 == 2 && I2 >= 1 && (I2 - 1 >= (c2 == 2 ? 1 : 0))
+                k = get(idx1, (S, I1, I2 - 1, c2), 0); k > 0 && (v_s1_post[k] += pj * p_or.χ * I2)
+            end
+        end
+        v_s2 = exp(M1 .* 0.495) * v_s1_post
+        ll_2ch_exact = log(sum(v_s2[j] * p_or.χ * (st1[j][4] == 1 ? st1[j][2] : st1[j][3]) for j in 1:n1))
+        st_2ch = _spf_ratio_stats([run_rb_pf(m_2ch, t_2ch_or, u0_or, p_or; Np=512, mode=:exact_jump, twist_strength=0.0, rng=StableRNG(8350+r)).loglik for r in 1:24], ll_2ch_exact)
+        @test isapprox(st_2ch.mean_ratio, 1.0; atol=max(0.05, 3.5 * st_2ch.se_ratio))
+
+        # Numeric rate-coefficient parsing check (`2*β/pop` and `0.5*γ`)
+        rn_coef = @reaction_network CoefPkgTest begin
+            2 * β / pop, S + I --> 2I
+            0.5 * γ, I --> R
+        end
+        m_coef = compile_catalyst_model(rn_coef, [:I]; ψ_params=Dict(:I => :ψ), χ_params=Dict(:I => :χ), pop_param=:pop)
+        @test isapprox(m_coef.reactions[1].rate_scale, 2.0; atol=1e-12)
+        @test isapprox(m_coef.reactions[2].rate_scale, 0.5; atol=1e-12)
 
         # Exact LBDP multi-branch check vs lbdp_exact
         t_lb = parse_mgp_newick("(((:0.3,:0.5):0.4,(:0.2,:0):0.6):0.3,:0.9):0.2;", t0=0.0, time=1.6)
@@ -238,6 +326,14 @@ end
         st_lb = _spf_ratio_stats([run_rb_pf(lbdp_m, t_lb, (I=12.0,), (λ=2.0, μ=1.0, ψ=0.8, χ=0.2);
                                             Np=400, mode=:exact_jump, twist_strength=1.0, rng=rng).loglik for _ in 1:24], ll_lb_ex)
         @test isapprox(st_lb.mean_ratio, 1.0; atol=max(0.15, 3.5 * st_lb.se_ratio))
+
+        # Cross-deme CLE non-coalescence hazard (`pairs_ds`) prevents high-σ runaway on multi-root SEIR trees
+        seir_m2 = make_seir_model(; destruct_to_R=true)
+        tr_hi = parse_mgp_newick(join(["[&&PhyloPOMP type=sample]:15.0;" for _ in 1:20], ""); t0=0.0, time=15.0)
+        u0_hi = (S=1950.0, E=20.0, I=30.0, R=0.0)
+        ll_true_s = run_rb_pf(seir_m2, tr_hi, u0_hi, (β=0.85, σ=0.40, γ=0.26, ω=0.0, ψ=0.0, χ=0.012, pop=2000.0); Np=128, mode=:cle, n_cle_substeps=16, twist_strength=0.0, rng=StableRNG(8391)).loglik
+        ll_high_s = run_rb_pf(seir_m2, tr_hi, u0_hi, (β=0.60, σ=1.80, γ=0.26, ω=0.0, ψ=0.0, χ=0.012, pop=2000.0); Np=128, mode=:cle, n_cle_substeps=16, twist_strength=0.0, rng=StableRNG(8392)).loglik
+        @test isfinite(ll_true_s) && isfinite(ll_high_s) && (ll_high_s < ll_true_s - 5.0)
     end
 
     @testset "8d. CLE Girsanov Consistency, StochasticPhyloLogLik & CPM-PMMH Stationarity" begin
