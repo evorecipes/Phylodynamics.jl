@@ -197,6 +197,7 @@ export PhyloTree,
        PMMHResult,
        StochasticPhyloLogLik,
        integrated_autocorrelation_time,
+       split_rhat,
        run_cpm_pmmh
 
 include("types_and_trees.jl")

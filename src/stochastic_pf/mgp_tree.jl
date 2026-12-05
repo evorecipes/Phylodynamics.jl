@@ -195,8 +195,10 @@ function parse_mgp_newick(input::AbstractString; t0::Real=0.0, time::Union{Nothi
         if nd.parent != 0
             par = nodes[nd.parent]
             if abs(nd.time - par.time) <= 1e-14
+                # Collapse zero-length branches without creating multifurcations (>2 children)
                 if (par.is_root && length(nd.children) == 1) ||
-                   (!par.is_root && nd.deme_hint == par.deme_hint)
+                   (!par.is_root && nd.deme_hint == par.deme_hint &&
+                    (length(par.children) - 1 + length(nd.children) <= 2))
                     for ch in nd.children
                         nodes[ch].parent = par.id
                     end
@@ -303,12 +305,18 @@ function mgp_tree(tree::PhyloTree; t0::Real=0.0, tf::Union{Nothing, Real}=nothin
         push!(children[p], c)
         has_parent[c] = true
     end
-    root_id = findfirst(!, has_parent)
-    isnothing(root_id) && error("Could not identify root in PhyloTree")
+    root_ids = [i for i in 1:n_nodes if !has_parent[i] && (!isempty(children[i]) || n_nodes == 1)]
+    if isempty(root_ids)
+        root_ids = findall(!, has_parent)
+    end
+    isempty(root_ids) && error("Could not identify root in PhyloTree")
 
     t0f = Float64(t0)
-    t_root = Float64(tree.node_time[root_id])
-    t_root >= t0f - 1e-12 || error("Root time $t_root is earlier than t0=$t0f")
+    min_root_t = minimum(Float64(tree.node_time[r]) for r in root_ids)
+    if root_stem && min_root_t < t0f - 1e-12
+        error("Earliest root time $min_root_t is earlier than t0=$t0f")
+    end
+    t0_eff = root_stem ? t0f : min_root_t
 
     function build_sub(u::Int, par_time::Float64)
         bl = max(0.0, Float64(tree.node_time[u]) - par_time)
@@ -321,13 +329,9 @@ function mgp_tree(tree::PhyloTree; t0::Real=0.0, tf::Union{Nothing, Real}=nothin
         end
     end
 
-    nwk = if root_stem && t_root > t0f + 1e-12
-        build_sub(root_id, t0f) * ";"
-    else
-        build_sub(root_id, t_root) * ";"
-    end
+    nwk = join([build_sub(r, t0_eff) * ";" for r in root_ids], "")
     tf_val = isnothing(tf) ? maximum(Float64.(tree.node_time)) : Float64(tf)
-    return parse_mgp_newick(nwk; t0 = root_stem ? t0f : t_root, time = tf_val)
+    return parse_mgp_newick(nwk; t0 = t0_eff, time = tf_val)
 end
 
 """

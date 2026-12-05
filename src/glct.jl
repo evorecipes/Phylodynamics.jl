@@ -329,7 +329,7 @@ function solve_glct_tfgy(spec::PhaseTypeSpec, beta0::Real, N_pop::Real,
                          sis::Bool = false, res::Int = 1000, solver = Tsit5())
     m = nstages(spec)
     T = promote_type(Float64, typeof(beta0), typeof(N_pop), typeof(u0_S), eltype(u0_Y), typeof(u0_R),
-                     typeof(mu_nat), typeof(Lambda_dem), typeof(seasonal_amp))
+                     typeof(mu_nat), typeof(Lambda_dem), typeof(seasonal_amp), typeof(seasonal_omega))
     α = T.(spec.alpha)
     A = T.(spec.A)
     b = T.(spec.b)

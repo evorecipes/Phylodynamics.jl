@@ -131,8 +131,10 @@ end
 """
     integrated_autocorrelation_time(x::AbstractVector{Float64}; max_lag=nothing) -> Float64
 
-Geyer's initial positive sequence (IPS) estimator for Integrated Autocorrelation Time:
-`IAT = 1 + 2 * sum_{k=1}^K ρ̂_k`, truncated at the first non-positive adjacent pair.
+Geyer's initial monotone positive sequence (IMPS; Geyer 1992; Vehtari et al. 2021)
+estimator for Integrated Autocorrelation Time:
+`IAT = -1 + 2 * sum_{m=0}^M min_{0<=j<=m}(ρ̂_{2j} + ρ̂_{2j+1})`, truncated at the
+first non-positive pair.
 """
 function integrated_autocorrelation_time(x::AbstractVector{Float64}; max_lag::Union{Nothing, Int}=nothing)::Float64
     n = length(x)
@@ -142,25 +144,57 @@ function integrated_autocorrelation_time(x::AbstractVector{Float64}; max_lag::Un
     v = dot(xc, xc) / n
     v <= 1e-18 && return Float64(n)
 
-    K = isnothing(max_lag) ? min(div(n, 2), 200) : min(max_lag, div(n, 2))
-    acf = Vector{Float64}(undef, K)
+    K = isnothing(max_lag) ? div(n, 2) : min(max_lag, div(n, 2))
+    acf = Vector{Float64}(undef, K + 1)
+    acf[1] = 1.0
     for k in 1:K
         s = 0.0
         @inbounds for i in 1:(n - k)
             s += xc[i] * xc[i + k]
         end
-        acf[k] = (s / n) / v
+        acf[k + 1] = (s / n) / v
     end
 
-    tau = 1.0
-    m = 1
-    while 2 * m <= K
-        pair_sum = acf[2 * m - 1] + acf[2 * m]
+    tau = -1.0
+    prev_pair = Inf
+    m = 0
+    while 2 * m + 1 <= K
+        pair_sum = acf[2 * m + 1] + acf[2 * m + 2]
         pair_sum <= 0.0 && break
+        if pair_sum > prev_pair
+            pair_sum = prev_pair
+        else
+            prev_pair = pair_sum
+        end
         tau += 2.0 * pair_sum
         m += 1
     end
     return max(1.0, tau)
+end
+
+"""
+    split_rhat(chains::AbstractMatrix{Float64}) -> Float64
+
+Split-chain potential scale reduction factor `R̂` (Gelman et al. 2013; Vehtari et al. 2021)
+for a matrix `chains` of size `(n_draws, n_chains)`.
+"""
+function split_rhat(chains::AbstractMatrix{Float64})::Float64
+    n_draws, n_ch = size(chains)
+    half = div(n_draws, 2)
+    half >= 4 || return NaN
+    m_split = 2 * n_ch
+    split_mat = Matrix{Float64}(undef, half, m_split)
+    for c in 1:n_ch
+        split_mat[:, 2c - 1] = @view chains[1:half, c]
+        split_mat[:, 2c]     = @view chains[(half + 1):(2 * half), c]
+    end
+    chain_means = [mean(@view split_mat[:, j]) for j in 1:m_split]
+    chain_vars  = [var(@view split_mat[:, j]) for j in 1:m_split]
+    W = mean(chain_vars)
+    W <= 1e-18 && return 1.0
+    B = half * var(chain_means)
+    var_plus = ((half - 1.0) / half) * W + (1.0 / half) * B
+    return sqrt(max(1.0, var_plus / W))
 end
 
 """
@@ -195,6 +229,7 @@ function run_cpm_pmmh(
     dt_max::Float64=0.1,
     twist_strength::Float64=1.0,
     resample_threshold::Float64=0.5,
+    sort_resample::Union{Nothing, Bool}=nothing,
     rng::AbstractRNG=Random.default_rng(),
 )
     t_start = time_ns()
@@ -209,13 +244,16 @@ function run_cpm_pmmh(
     end
 
     use_crn = (ρ > 0.0)
+    do_sort = isnothing(sort_resample) ? use_crn : sort_resample
+    # Use IDENTICAL n_cle_substeps regardless of ρ so Standard PMMH (ρ=0) and
+    # CPM-PMMH (ρ>0) target the exact same discretized posterior!
     ll_obj = StochasticPhyloLogLik(
         model, tree, u0, fixed_params, infer_params;
         Np=Np, mode=mode, hybrid_threshold=hybrid_threshold,
         twist_strength=twist_strength, dt_max=dt_max,
-        n_cle_substeps=use_crn ? n_cle_substeps : 0,
+        n_cle_substeps=n_cle_substeps,
         resample_threshold=resample_threshold,
-        sort_resample=use_crn,
+        sort_resample=do_sort,
         use_crn=use_crn,
         rng=rng,
     )

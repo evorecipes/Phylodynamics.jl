@@ -98,9 +98,13 @@ end
 """
     PFResult
 
-Output diagnostics returned by `run_rb_pf`: unbiased marginal log-likelihood
-estimate `loglik`, event-by-event effective sample size `ess_trace`, summary
-ESS statistics, per-step survival rate, death/resampling counts, and runtime.
+Output diagnostics returned by `run_rb_pf`: log marginal likelihood estimate
+`loglik` (logarithm of the importance-weighted particle-filter likelihood estimator,
+which is unbiased on the likelihood scale for exact single-deme and `ℓ ≤ 1`
+multi-deme MGP targets, and targets the assumed-density / clipped EM-CLE
+likelihood in multi-lineage multi-deme and CLE modes), event-by-event effective
+sample size `ess_trace`, summary ESS statistics, per-step survival rate,
+death/resampling counts, and runtime.
 """
 struct PFResult
     loglik::Float64

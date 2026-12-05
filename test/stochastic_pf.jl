@@ -1,5 +1,6 @@
 using Distributions: LogNormal, logpdf
 using Statistics: mean, std, cor
+using LinearAlgebra: exp
 
 function _spf_logmeanexp_se(lls::AbstractVector{Float64})
     fin = filter(isfinite, lls)
@@ -10,9 +11,123 @@ function _spf_logmeanexp_se(lls::AbstractVector{Float64})
     return (m + log(mw), (std(ws) / sqrt(length(ws))) / mw)
 end
 
+function _spf_ratio_stats(lls::AbstractVector{Float64}, ll_ref::Float64)
+    fin = filter(isfinite, lls)
+    isempty(fin) && return (lme=-Inf, mean_ratio=0.0, se_ratio=Inf)
+    rats = exp.(fin .- ll_ref)
+    mr = mean(rats)
+    ser = length(rats) > 1 ? std(rats) / sqrt(length(rats)) : 0.0
+    return (lme=ll_ref + log(mr), mean_ratio=mr, se_ratio=ser)
+end
+
+# Exact small-N branching SEIR matrix-exponential oracle (N=6, 2 tips, 1 branch, ell=2, m=2)
+function _spf_exact_seir_branching_oracle()
+    β, σ, γ, ψ, χ = 2.5, 1.2, 0.8, 0.0, 0.5
+    S0, E0, I0, R0 = 4, 1, 1, 0
+    pop = 6.0; Ntot = 6
+    t_br, t_s1, t_s2 = 0.4, 0.9, 1.2
+
+    function build_states_k(k::Int)
+        states = NTuple{4 + k, Int}[]
+        for S in 0:Ntot, E in 0:(Ntot-S), I in 0:(Ntot-S-E), R in 0:(Ntot-S-E-I)
+            if k == 1
+                for c1 in 1:2
+                    ℓE = (c1 == 1 ? 1 : 0); ℓI = (c1 == 2 ? 1 : 0)
+                    (E >= ℓE && I >= ℓI) && push!(states, (S, E, I, R, c1))
+                end
+            else
+                for c1 in 1:2, c2 in 1:2
+                    ℓE = (c1 == 1 ? 1 : 0) + (c2 == 1 ? 1 : 0)
+                    ℓI = (c1 == 2 ? 1 : 0) + (c2 == 2 ? 1 : 0)
+                    (E >= ℓE && I >= ℓI) && push!(states, (S, E, I, R, c1, c2))
+                end
+            end
+        end
+        return states, Dict(st => i for (i, st) in enumerate(states))
+    end
+
+    function build_gen(states, idx, k::Int)
+        n = length(states)
+        M = zeros(Float64, n, n)
+        for (i, st) in enumerate(states)
+            S, E, I, R = st[1], st[2], st[3], st[4]
+            cols = st[5:end]
+            ℓE = count(==(1), cols); ℓI = count(==(2), cols)
+            r_tr = β * S * I / pop; r_pr = σ * E; r_rec = γ * I; r_sp = (ψ + χ) * I
+            M[i, i] -= (r_tr + r_pr + r_rec + r_sp)
+            if r_tr > 0.0 && S >= 1
+                Sn, En = S - 1, E + 1
+                if En >= ℓE
+                    j = get(idx, (Sn, En, I, R, cols...), 0)
+                    j > 0 && (M[j, i] += r_tr * (En - ℓE) / En)
+                end
+                for m_l in 1:k
+                    if cols[m_l] == 2
+                        nc = ntuple(a -> a == m_l ? 1 : cols[a], k)
+                        if En >= ℓE + 1 && I >= ℓI - 1
+                            j = get(idx, (Sn, En, I, R, nc...), 0)
+                            j > 0 && (M[j, i] += r_tr * (1.0 / En) * ((I - (ℓI - 1)) / I))
+                        end
+                    end
+                end
+            end
+            if r_pr > 0.0 && E >= 1
+                En, In = E - 1, I + 1
+                if En >= ℓE && In >= ℓI
+                    j = get(idx, (S, En, In, R, cols...), 0)
+                    j > 0 && (M[j, i] += r_pr * (In - ℓI) / In)
+                end
+                for m_l in 1:k
+                    if cols[m_l] == 1
+                        nc = ntuple(a -> a == m_l ? 2 : cols[a], k)
+                        if En >= ℓE - 1 && In >= ℓI + 1
+                            j = get(idx, (S, En, In, R, nc...), 0)
+                            j > 0 && (M[j, i] += r_pr / In)
+                        end
+                    end
+                end
+            end
+            if r_rec > 0.0 && I > ℓI
+                j = get(idx, (S, E, I - 1, R + 1, cols...), 0)
+                j > 0 && (M[j, i] += r_rec)
+            end
+        end
+        return M
+    end
+
+    st1, idx1 = build_states_k(1); st2, idx2 = build_states_k(2)
+    M1 = build_gen(st1, idx1, 1); M2 = build_gen(st2, idx2, 2)
+    v1 = zeros(Float64, length(st1))
+    for c1 in 1:2; haskey(idx1, (S0, E0, I0, R0, c1)) && (v1[idx1[(S0, E0, I0, R0, c1)]] = 1.0); end
+    v1 = exp(M1 * t_br) * v1
+    v2 = zeros(Float64, length(st2))
+    for (i, st) in enumerate(st1)
+        val = v1[i]; val == 0.0 && continue
+        S, E, I, R, cp = st
+        if cp == 2 && S >= 1 && I >= 1
+            rate = β * S * I / pop; Sn, En = S - 1, E + 1
+            for (c1, c2) in ((1, 2), (2, 1))
+                haskey(idx2, (Sn, En, I, R, c1, c2)) && (v2[idx2[(Sn, En, I, R, c1, c2)]] += val * rate / (En * I))
+            end
+        end
+    end
+    v2 = exp(M2 * (t_s1 - t_br)) * v2
+    v1b = zeros(Float64, length(st1))
+    for (i, st) in enumerate(st2)
+        val = v2[i]; val == 0.0 && continue
+        S, E, I, R, c1, c2 = st
+        if c1 == 2 && I >= 1 && (I - 1 >= (c2 == 2 ? 1 : 0))
+            haskey(idx1, (S, E, I - 1, R, c2)) && (v1b[idx1[(S, E, I - 1, R, c2)]] += val * χ * I)
+        end
+    end
+    v1b = exp(M1 * (t_s2 - t_s1)) * v1b
+    tot = sum(v1b[i] * χ * st[3] for (i, st) in enumerate(st1) if st[5] == 2 && st[3] >= 1)
+    return log(tot)
+end
+
 @testset "8. Forward-in-Time Stochastic Epidemic RB-PF, Hybrid CLE & CPM-PMMH" begin
 
-    @testset "8a. MGPTree Parser, ReMASTERStepper Interop & Exact LBDP Oracle" begin
+    @testset "8a. MGPTree Parser, Multi-Root Forest, ReMASTERStepper Interop & Exact LBDP Oracle" begin
         t_simple = parse_mgp_newick("([&&PhyloPOMP type=sample]:2.0);", t0=0.0, time=2.0)
         @test t_simple.n_roots == 1
         @test t_simple.n_branches == 0
@@ -20,6 +135,18 @@ end
         @test t_simple.n_terminal == 1
         ll_s, _ = lbdp_exact(t_simple; λ=0.0, μ=0.0, ψ=0.0, χ=0.5, n0=10)
         @test isapprox(ll_s, log(10 * 0.5) - 10 * 0.5 * 2.0; atol=1e-12)
+
+        # Multi-root PhyloTree forest preservation
+        pt_forest = PhyloTree([1 2; 1 3; 4 5; 4 6], [0.8, 1.0, 0.6, 0.8], ["t2", "t3", "t5", "t6"], [1, 1, 1, 1];
+                              node_time=[0.2, 1.0, 1.2, 0.3, 0.9, 1.1], nnode=2)
+        mt_forest = mgp_tree(pt_forest; t0=0.0, tf=1.2)
+        @test mt_forest.n_roots == 2
+        @test mt_forest.n_branches == 2
+        @test mt_forest.n_terminal == 4
+
+        # Zero-length branch collapsing preserves binary branching
+        t_zlb = parse_mgp_newick("(((:0.5,:0.5):0.0,:0.5):0.5);", t0=0.0, time=1.0)
+        @test all(ev -> ev.type != MGP_BRANCH || length(ev.chillins) == 2, t_zlb.events)
 
         # Native Phylodynamics.PhyloTree (from ReMASTERStepper) -> MGPTree conversion
         rn_rem = @reaction_network SEIR_PFTest begin
@@ -39,7 +166,7 @@ end
         @test mt.n_branches == 19
     end
 
-    @testset "8b. Catalyst Compilation & Zero-Allocation RK4 Riccati Doob-h Guide" begin
+    @testset "8b. Catalyst Compilation, Zero-Alloc RK4 Riccati Guide & Bounds Assertions" begin
         m_lbdp = make_lbdp_model()
         m_sir = make_sir_model()
         m_seir = make_seir_model()
@@ -47,27 +174,26 @@ end
         @test m_sir.n_demes == 1 && m_sir.n_species == 3
         @test m_seir.n_demes == 2 && m_seir.n_species == 4
 
-        # RK4 Doob guide matches exact analytical LBDP G(t) to < 1e-5 with 0 bytes allocated on update!
         λ, μ, ψ, χ = 2.0, 1.0, 1.0, 0.1
         pv = pack_params(m_lbdp, (λ=λ, μ=μ, ψ=ψ, χ=χ))
         u0_lb = [10.0]
         dg = DoobGuide(m_lbdp, 0.0, 5.0; n_grid=65)
         build_doob_guide!(dg, m_lbdp, u0_lb, pv, 0.0, 5.0)
-        allocs = @allocated build_doob_guide!(dg, m_lbdp, u0_lb, pv, 0.0, 5.0)
-        @test allocs == 0
+        @test (@allocated build_doob_guide!(dg, m_lbdp, u0_lb, pv, 0.0, 5.0)) == 0
 
-        a = λ - μ + ψ + χ
-        b = λ - μ - ψ - χ
-        d = sqrt(b * b + 4.0 * λ * (ψ + χ))
-        G_exact(t) = begin
-            ω = 0.5 * d * (t - 5.0)
-            (d * cosh(ω) + a * sinh(ω)) / (d * cosh(ω) + b * sinh(ω))
-        end
+        a = λ - μ + ψ + χ; b = λ - μ - ψ - χ; d = sqrt(b * b + 4.0 * λ * (ψ + χ))
+        G_exact(t) = (ω = 0.5 * d * (t - 5.0); (d * cosh(ω) + a * sinh(ω)) / (d * cosh(ω) + b * sinh(ω)))
         @test all(j -> isapprox(dg.g_vals[1, j], G_exact(dg.t_grid[j]); atol=1e-5), eachindex(dg.t_grid))
+
+        # Dimension assertions on workspace and noise
+        t_s = parse_mgp_newick("([&&PhyloPOMP type=sample]:2.0);", t0=0.0, time=2.0)
+        ws_sm = RBParticleFilterWorkspace(m_lbdp, t_s, 8)
+        @test_throws DimensionMismatch run_rb_pf(m_lbdp, t_s, u0_lb, pv; Np=16, workspace=ws_sm)
+        nz_sm = PFNoise(8, length(t_s.events), length(m_lbdp.reactions), 2)
+        @test_throws DimensionMismatch run_rb_pf(m_lbdp, t_s, u0_lb, pv; Np=16, mode=:cle, noise=nz_sm)
     end
 
-    @testset "8c. Exact Unbiasedness vs Exact Finite-State SEIR (-3.1014) & LBDP" begin
-        # Simon Frost's exact finite-state SEIR test (PhyloPOMP.jl Issue #8): exact logL = -3.1014
+    @testset "8c. Exact SEIR Oracles (Issue #8 ℓ≤1 & Branching ℓ=2, m=2), Multi-Channel & LBDP" begin
         t_exact = parse_mgp_newick("(([&&PhyloPOMP type=sample]:0.9)[&&PhyloPOMP type=sample]:0.6);", t0=0.0, time=1.8)
         seir_m = make_seir_model()
         par_ex = (β=4.0, σ=0.7, γ=0.5, ω=0.2, ψ=0.4, χ=0.0, pop=6.0)
@@ -75,25 +201,46 @@ end
         ws_ex = RBParticleFilterWorkspace(seir_m, t_exact, 400)
         rng = StableRNG(8002)
 
-        res0 = [run_rb_pf(seir_m, t_exact, u0_ex, par_ex; Np=400, mode=:exact_jump, twist_strength=0.0, workspace=ws_ex, rng=rng) for _ in 1:32]
-        ll0, se0 = _spf_logmeanexp_se([r.loglik for r in res0])
-        @test isapprox(ll0, -3.1014; atol=max(0.05, 3.5 * se0))
+        st0 = _spf_ratio_stats([run_rb_pf(seir_m, t_exact, u0_ex, par_ex; Np=400, mode=:exact_jump, twist_strength=0.0, workspace=ws_ex, rng=rng).loglik for _ in 1:32], -3.1014)
+        @test isapprox(st0.mean_ratio, 1.0; atol=max(0.05, 3.5 * st0.se_ratio))
 
-        res1 = [run_rb_pf(seir_m, t_exact, u0_ex, par_ex; Np=400, mode=:exact_jump, twist_strength=1.0, workspace=ws_ex, rng=rng) for _ in 1:32]
-        ll1, se1 = _spf_logmeanexp_se([r.loglik for r in res1])
-        @test isapprox(ll1, -3.1014; atol=max(0.05, 3.5 * se1))
+        st1 = _spf_ratio_stats([run_rb_pf(seir_m, t_exact, u0_ex, par_ex; Np=400, mode=:exact_jump, twist_strength=1.0, workspace=ws_ex, rng=rng).loglik for _ in 1:32], -3.1014)
+        @test isapprox(st1.mean_ratio, 1.0; atol=max(0.05, 3.5 * st1.se_ratio))
+
+        # Exact branching SEIR oracle (N=6, ell=2, m=2)
+        ll_ex_br = _spf_exact_seir_branching_oracle()
+        t_br = parse_mgp_newick("([&&PhyloPOMP type=sample]:0.5,[&&PhyloPOMP type=sample]:0.8)[&&PhyloPOMP type=node]:0.4;"; t0=0.0, time=1.2)
+        u0_br = (S=4.0, E=1.0, I=1.0, R=0.0)
+        par_br = (β=2.5, σ=1.2, γ=0.8, ω=0.0, pop=6.0, ψ=0.0, χ=0.5)
+        st_u = _spf_ratio_stats([run_rb_pf(seir_m, t_br, u0_br, par_br; Np=512, mode=:exact_jump, twist_strength=0.0, rng=StableRNG(8100+r)).loglik for r in 1:32], ll_ex_br)
+        st_t = _spf_ratio_stats([run_rb_pf(seir_m, t_br, u0_br, par_br; Np=512, mode=:exact_jump, twist_strength=1.0, rng=StableRNG(8200+r)).loglik for r in 1:32], ll_ex_br)
+        @test isapprox(st_u.lme, st_t.lme; atol=0.04)
+        @test abs(st_u.lme - ll_ex_br) < 0.12
+
+        # Multi-transmission-channel MGP_BRANCH
+        rn_2ch = @reaction_network TwoStagePFTest begin
+            β1 / pop, S + I1 --> 2I1
+            β2 / pop, S + I2 --> I1 + I2
+            γ1, I1 --> I2
+            γ2, I2 --> R
+        end
+        m_2ch = compile_catalyst_model(rn_2ch, [:I1, :I2]; ψ_params=Dict(:I1 => :ψ, :I2 => :ψ), χ_params=Dict(:I1 => :χ, :I2 => :χ), pop_param=:pop)
+        @test count(rx -> rx.role == ROLE_TRANSMISSION, m_2ch.reactions) == 2
+        res_ch2 = run_rb_pf(m_2ch, t_br, (S=80.0, I1=5.0, I2=5.0, R=10.0),
+                            (β1=0.0, β2=3.0, γ1=0.5, γ2=0.5, pop=100.0, ψ=0.1, χ=0.1);
+                            Np=256, mode=:exact_jump, twist_strength=0.0, rng=StableRNG(8301))
+        @test isfinite(res_ch2.loglik)
 
         # Exact LBDP multi-branch check vs lbdp_exact
         t_lb = parse_mgp_newick("(((:0.3,:0.5):0.4,(:0.2,:0):0.6):0.3,:0.9):0.2;", t0=0.0, time=1.6)
         lbdp_m = make_lbdp_model()
         ll_lb_ex, _ = lbdp_exact(t_lb; λ=2.0, μ=1.0, ψ=0.8, χ=0.2, n0=12)
-        res_lb = [run_rb_pf(lbdp_m, t_lb, (I=12.0,), (λ=2.0, μ=1.0, ψ=0.8, χ=0.2);
-                            Np=400, mode=:exact_jump, twist_strength=1.0, rng=rng) for _ in 1:24]
-        ll_lb, se_lb = _spf_logmeanexp_se([r.loglik for r in res_lb])
-        @test isapprox(ll_lb, ll_lb_ex; atol=max(0.12, 3.5 * se_lb))
+        st_lb = _spf_ratio_stats([run_rb_pf(lbdp_m, t_lb, (I=12.0,), (λ=2.0, μ=1.0, ψ=0.8, χ=0.2);
+                                            Np=400, mode=:exact_jump, twist_strength=1.0, rng=rng).loglik for _ in 1:24], ll_lb_ex)
+        @test isapprox(st_lb.mean_ratio, 1.0; atol=max(0.15, 3.5 * st_lb.se_ratio))
     end
 
-    @testset "8d. CLE Girsanov Unbiasedness, StochasticPhyloLogLik & CPM-PMMH" begin
+    @testset "8d. CLE Girsanov Consistency, StochasticPhyloLogLik & CPM-PMMH Stationarity" begin
         sir_m = make_sir_model()
         t_syn = parse_mgp_newick(
             "(([&&PhyloPOMP type=sample]:0.4,[&&PhyloPOMP type=sample]:0.6)[&&PhyloPOMP type=node]:0.3,[&&PhyloPOMP type=sample]:0.8)[&&PhyloPOMP type=node]:0.2;",
@@ -103,20 +250,16 @@ end
         par_big = (β=2.2, γ=2.0, ω=0.0, ψ=0.0, χ=0.05, pop=5000.0)
         rng = StableRNG(8003)
 
-        # CLE untwisted vs Girsanov-twisted agreement
-        r0 = [run_rb_pf(sir_m, t_syn, u0_big, par_big; Np=300, mode=:cle, twist_strength=0.0, dt_max=0.05, rng=rng) for _ in 1:16]
-        r1 = [run_rb_pf(sir_m, t_syn, u0_big, par_big; Np=300, mode=:cle, twist_strength=1.0, dt_max=0.05, rng=rng) for _ in 1:16]
-        ll0, se0 = _spf_logmeanexp_se([r.loglik for r in r0])
-        ll1, se1 = _spf_logmeanexp_se([r.loglik for r in r1])
+        r0 = [run_rb_pf(sir_m, t_syn, u0_big, par_big; Np=300, mode=:cle, n_cle_substeps=4, twist_strength=0.0, rng=rng).loglik for _ in 1:16]
+        r1 = [run_rb_pf(sir_m, t_syn, u0_big, par_big; Np=300, mode=:cle, n_cle_substeps=4, twist_strength=1.0, rng=rng).loglik for _ in 1:16]
+        ll0, se0 = _spf_logmeanexp_se(r0); ll1, se1 = _spf_logmeanexp_se(r1)
         @test isapprox(ll0, ll1; atol=max(0.15, 4.0 * (se0 + se1)))
 
-        # Reusable StochasticPhyloLogLik callable & correlated PFNoise
         ll_obj = StochasticPhyloLogLik(
             sir_m, t_syn, u0_big, (ω=0.0, ψ=0.0, χ=0.05, pop=5000.0), [:β, :γ];
             Np=64, mode=:cle, n_cle_substeps=4, twist_strength=1.0, sort_resample=true, use_crn=true, rng=rng,
         )
-        ll1s = Float64[]
-        ll2s = Float64[]
+        ll1s = Float64[]; ll2s = Float64[]
         nz_prop = copy(ll_obj.noise)
         for _ in 1:25
             propose_correlated_noise!(ll_obj.noise, ll_obj.noise, 0.0, rng)
@@ -126,16 +269,29 @@ end
         end
         @test cor(ll1s, ll2s) > 0.7
 
-        # End-to-end Twisted CPM-PMMH smoke test
-        pmmh = run_cpm_pmmh(
-            sir_m, t_syn, u0_big, (ω=0.0, ψ=0.0, χ=0.05, pop=5000.0), [:β, :γ], [2.2, 2.0],
-            θ -> logpdf(LogNormal(log(2.2), 0.5), θ[1]) + logpdf(LogNormal(log(2.0), 0.5), θ[2]);
-            n_iter=60, burnin=15, Np=48, ρ=0.95, proposal_sd=0.08, mode=:cle, n_cle_substeps=3, rng=rng,
-        )
-        @test pmmh isa PMMHResult
-        @test all(isfinite, pmmh.loglik_trace)
-        @test pmmh.accept_rate > 0.0
-        @test all(x -> isfinite(x) && x >= 1.0, pmmh.iat)
+        # CPM-PMMH stationary distribution check on tractable 1D LBDP posterior
+        t_tr = parse_mgp_newick("([&&PhyloPOMP type=sample]:0.6,[&&PhyloPOMP type=sample]:0.9)[&&PhyloPOMP type=node]:0.4;"; t0=0.0, time=1.3)
+        lbdp_m = make_lbdp_model()
+        prior_λ = θ -> logpdf(LogNormal(log(1.8), 0.35), θ[1])
+        grid_λ = collect(range(0.3, 6.0; length=600))
+        logp_ex = [lbdp_exact(t_tr; λ=lam, μ=0.8, ψ=0.5, χ=0.2, n0=5)[1] + prior_λ([lam]) for lam in grid_λ]
+        w_ex = exp.(logp_ex .- maximum(logp_ex)); w_ex ./= sum(w_ex)
+        ex_mean = sum(grid_λ .* w_ex)
+        ex_sd = sqrt(sum(((grid_λ .- ex_mean) .^ 2) .* w_ex))
+
+        ch_mat = Matrix{Float64}(undef, 300, 2)
+        for c in 1:2
+            res_c = run_cpm_pmmh(
+                lbdp_m, t_tr, [5.0], (μ=0.8, ψ=0.5, χ=0.2), [:λ], [1.8], prior_λ;
+                n_iter=400, burnin=100, Np=128, ρ=0.90, proposal_sd=0.22,
+                mode=:exact_jump, n_cle_substeps=1, twist_strength=0.5, rng=StableRNG(8400 + c),
+            )
+            @test all(isfinite, res_c.loglik_trace)
+            @test res_c.accept_rate > 0.15
+            ch_mat[:, c] = res_c.chain[101:400, 1]
+        end
+        @test split_rhat(ch_mat) < 1.15
+        @test isapprox(mean(ch_mat), ex_mean; atol=0.40 * ex_sd)
 
         # Direct PhyloTree dispatch on run_rb_pf
         rn_sir = @reaction_network SIR_Dispatch begin
@@ -149,9 +305,7 @@ end
                    ReMASTERStepper(); rng=StableRNG(8004))
         res_pt = run_rb_pf(sir_m, pt, (S=499.0, I=1.0, R=0.0), (β=1.5, γ=0.4, ω=0.0, ψ=0.0, χ=0.05, pop=500.0);
                            Np=64, mode=:hybrid, hybrid_threshold=20.0, twist_strength=1.0, t0=0.0, tf=8.0, rng=rng)
-        @test res_pt isa PFResult
-        @test isfinite(res_pt.loglik)
-        @test res_pt.survival_rate > 0.8
+        @test res_pt isa PFResult && isfinite(res_pt.loglik) && res_pt.survival_rate > 0.8
     end
 
 end

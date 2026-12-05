@@ -1,20 +1,23 @@
 """
     rb_guided_pf.jl
 
-Catalyst-driven Rao-Blackwellized Guided Particle Filter (RB-PF) with:
-1. Zero-allocation fixed-step RK4 backward Riccati Doob-h guide (`build_doob_guide!`)
+Catalyst-driven Marginal-Lineage Guided Particle Filter (`run_rb_pf`) with:
+1. Zero-allocation fixed-step RK4 backward Riccati lookahead guide (`build_doob_guide!`)
    computed directly from any compiled `Catalyst.ReactionSystem` (`StochasticPhyloModel`)
-   in < 0.05 ms (1000x faster than adaptive ODE solves per MCMC step!).
+   in < 0.05 ms.
 2. Pre-allocated `RBParticleFilterWorkspace` with contiguous column-major particle
    arrays `(n_species x Np)` and `(m x n_lineages x Np)` and zero-allocation
-   in-place `PFNoise` proposals (`propose_correlated_noise!`) for fast CPM-PMMH.
-3. Hybrid Exact-Gillespie / Continuous CLE demographic propagator with mid-interval
-   handoff (exact discrete jumps below `hybrid_threshold`, O(1) CLE above).
-4. Exact state-aware Doob-Twisted / Guided Demographic Drift with exact Radon-Nikodym
-   (discrete) / Girsanov (CLE) log-weight correction (strictly unbiased).
-5. Exact Rao-Blackwellized Marginal Lineage-State Filtering (`Q ∈ ℝ^{m×ℓ}`) using
-   closed-form 2x2 matrix exponentials (zero allocations for SEIR/2-deme models),
-   completely eliminating discrete lineage-coloring particle deaths.
+   in-place `PFNoise` proposals (`propose_correlated_noise!`) for CPM-PMMH.
+3. Exact-jump, pure CLE, and one-way mid-interval Hybrid Exact-Gillespie / CLE
+   demographic propagation (exact discrete jumps below `hybrid_threshold`, O(1) CLE above).
+4. Heuristic state-aware Riccati-guided demographic drift with exact Radon-Nikodym
+   (discrete) / Girsanov (CLE) importance-sampling weight correction preserving the
+   active demographic target (exact CTMC in `:exact_jump`; clipped Euler-Maruyama
+   CLE in `:cle`/`:hybrid`).
+5. Marginal lineage-state filtering (`Q ∈ ℝ^{m×ℓ}`) using closed-form 2×2 matrix
+   exponentials for 2-deme models: exact for `m = 1` and `ℓ ≤ 1`, and Boyen-Koller
+   assumed-density marginalization with Poisson-binomial capacity conditioning for
+   `m > 1, ℓ > 1`.
 """
 
 
@@ -110,6 +113,33 @@ end
     return nothing
 end
 
+@inline function _per_capita_rate(
+    rx::CompiledReaction,
+    src_sp::Int,
+    u_t::AbstractVector{Float64},
+    pvec::Vector{Float64},
+)::Float64
+    rate = rx.rate_param_idx > 0 ? pvec[rx.rate_param_idx] * rx.rate_scale : rx.rate_scale
+    if rx.div_pop
+        pop = pvec[rx.pop_param_idx]
+        rate = pop > 0.0 ? rate / pop : 0.0
+    end
+    used_src = false
+    @inbounds for idx_r in eachindex(rx.reactant_idx)
+        sp = rx.reactant_idx[idx_r]
+        st = rx.reactant_stoich[idx_r]
+        if sp == src_sp && !used_src
+            used_src = true
+            if st > 1
+                rate *= max(0.0, u_t[sp])^(st - 1)
+            end
+        else
+            rate *= max(0.0, u_t[sp])^st
+        end
+    end
+    return rate
+end
+
 @inline function _eval_riccati_rhs!(
     dg::Vector{Float64},
     g::AbstractVector{Float64},
@@ -129,42 +159,16 @@ end
         if rx.role == ROLE_TRANSMISSION
             k = rx.src_deme
             j = rx.dst_deme
-            rate = rx.rate_param_idx > 0 ? pvec[rx.rate_param_idx] * rx.rate_scale : rx.rate_scale
-            if rx.div_pop
-                pop = pvec[rx.pop_param_idx]
-                rate = pop > 0.0 ? rate / pop : 0.0
-            end
-            src_sp = inf_idx[k]
-            used_src = false
-            for idx_r in eachindex(rx.reactant_idx)
-                sp = rx.reactant_idx[idx_r]
-                st = rx.reactant_stoich[idx_r]
-                if sp == src_sp && !used_src
-                    used_src = true
-                    if st > 1
-                        rate *= max(0.0, u_t[sp])^(st - 1)
-                    end
-                else
-                    rate *= max(0.0, u_t[sp])^st
-                end
-            end
+            rate = _per_capita_rate(rx, inf_idx[k], u_t, pvec)
             dg[k] += rate * (g[k] * g[j] - g[k])
         elseif rx.role == ROLE_MIGRATION
             k = rx.src_deme
             j = rx.dst_deme
-            rate = rx.rate_param_idx > 0 ? pvec[rx.rate_param_idx] * rx.rate_scale : rx.rate_scale
-            if rx.div_pop
-                pop = pvec[rx.pop_param_idx]
-                rate = pop > 0.0 ? rate / pop : 0.0
-            end
+            rate = _per_capita_rate(rx, inf_idx[k], u_t, pvec)
             dg[k] += rate * (g[j] - g[k])
         elseif rx.role == ROLE_REMOVAL
             k = rx.src_deme
-            rate = rx.rate_param_idx > 0 ? pvec[rx.rate_param_idx] * rx.rate_scale : rx.rate_scale
-            if rx.div_pop
-                pop = pvec[rx.pop_param_idx]
-                rate = pop > 0.0 ? rate / pop : 0.0
-            end
+            rate = _per_capita_rate(rx, inf_idx[k], u_t, pvec)
             dg[k] += rate * (1.0 - g[k])
         end
     end
@@ -593,6 +597,16 @@ mutable struct RBParticleFilterWorkspace
     A_buf::Matrix{Float64}
     u_buf::Vector{Float64}
     ell_buf::Vector{Float64}
+    X_old::Vector{Float64}
+    pb_dp::Vector{Float64}
+    pb_tmp::Vector{Float64}
+    pb_q::Vector{Float64}
+    tr_rx_indices::Vector{Int}
+    br_rx::Vector{Int}
+    br_d1::Vector{Int}
+    br_d2::Vector{Int}
+    br_wt::Vector{Float64}
+    br_prop::Vector{Float64}
     ess_trace::Vector{Float64}
     doob_guide::DoobGuide
     lineage_guide::FSMarkovGuide
@@ -610,6 +624,8 @@ function RBParticleFilterWorkspace(
     n_lin = tree.n_lineages
     n_ev = length(tree.events)
     n_rxns = length(model.reactions)
+    tr_rx_indices = [r_i for r_i in 1:n_rxns if model.reactions[r_i].role == ROLE_TRANSMISSION]
+    max_br_opts = max(2, 2 * length(tr_rx_indices))
     dg = DoobGuide(model, tree.t0, tree.tf; n_grid=n_grid)
     lg = build_fsmarkov_guide(
         tree,
@@ -636,11 +652,203 @@ function RBParticleFilterWorkspace(
         zeros(Float64, m, m),
         zeros(Float64, m),
         zeros(Float64, m),
+        zeros(Float64, n_sp),
+        zeros(Float64, n_lin + 1),
+        zeros(Float64, n_lin + 1),
+        zeros(Float64, n_lin),
+        tr_rx_indices,
+        zeros(Int, max_br_opts),
+        zeros(Int, max_br_opts),
+        zeros(Int, max_br_opts),
+        zeros(Float64, max_br_opts),
+        zeros(Float64, max_br_opts),
         zeros(Float64, n_ev),
         dg,
         lg,
         zeros(Float64, m, n_lin),
     )
+end
+
+"""
+    _hilbert_index_2d(ix::Int, iy::Int) -> UInt32
+
+16-bit Hilbert curve index for 2-deme CPM particle sorting (Gerber & Chopin 2015).
+"""
+@inline function _hilbert_index_2d(ix::Int, iy::Int)::UInt32
+    x = UInt32(clamp(ix, 0, 65535))
+    y = UInt32(clamp(iy, 0, 65535))
+    d = UInt32(0)
+    s = UInt32(32768)
+    while s > UInt32(0)
+        rx = (x & s) != UInt32(0) ? UInt32(1) : UInt32(0)
+        ry = (y & s) != UInt32(0) ? UInt32(1) : UInt32(0)
+        d += s * s * ((UInt32(3) * rx) ⊻ ry)
+        if ry == UInt32(0)
+            if rx == UInt32(1)
+                x = UInt32(65535) - x
+                y = UInt32(65535) - y
+            end
+            x, y = y, x
+        end
+        s >>= 1
+    end
+    return d
+end
+
+"""
+    _rb_pb_prob_le(Q, k, alllins, cap, pb_dp) -> Float64
+
+Exact Poisson-binomial probability `P(sum_{j in alllins} B_j <= cap)` under
+independent marginal columns `Q[k, lid]`, using pre-allocated `pb_dp` (zero allocations).
+"""
+function _rb_pb_prob_le(
+    Q::AbstractMatrix{Float64},
+    k::Int,
+    alllins::Vector{Int},
+    cap::Int,
+    pb_dp::Vector{Float64},
+)::Float64
+    n_act = length(alllins)
+    cap < 0 && return 0.0
+    cap >= n_act && return 1.0
+    @inbounds for c in 1:(cap + 1)
+        pb_dp[c] = 0.0
+    end
+    @inbounds pb_dp[1] = 1.0
+    @inbounds for j in 1:n_act
+        q = clamp(Q[k, alllins[j]], 0.0, 1.0)
+        omq = 1.0 - q
+        for c in (cap + 1):-1:2
+            pb_dp[c] = pb_dp[c] * omq + pb_dp[c - 1] * q
+        end
+        pb_dp[1] *= omq
+    end
+    z = 0.0
+    @inbounds for c in 1:(cap + 1)
+        z += pb_dp[c]
+    end
+    return z
+end
+
+"""
+    _rb_condition_le_cap!(Q, k, alllins, cap, m, pb_dp, pb_tmp) -> Float64
+
+Exact Poisson-binomial conditioning of independent marginal columns `Q[:, alllins]`
+on the capacity event `L_k <= cap`: returns `log P(L_k <= cap)` (or `-Inf` if
+infeasible) and updates each column `Q[:, lid]` to the exact marginal posterior
+`P(c_lid = d | L_k <= cap)`. Zero heap allocations.
+"""
+function _rb_condition_le_cap!(
+    Q::AbstractMatrix{Float64},
+    k::Int,
+    alllins::Vector{Int},
+    cap::Int,
+    m::Int,
+    pb_dp::Vector{Float64},
+    pb_tmp::Vector{Float64},
+    pb_q::Vector{Float64},
+)::Float64
+    n_act = length(alllins)
+    cap < 0 && return -Inf
+    cap >= n_act && return 0.0
+    if cap == 0
+        logw = 0.0
+        @inbounds for j in 1:n_act
+            lid = alllins[j]
+            qk = Q[k, lid]
+            if qk > 0.0
+                rem = 1.0 - qk
+                rem > 0.0 || return -Inf
+                Q[k, lid] = 0.0
+                inv_r = 1.0 / rem
+                for d in 1:m
+                    Q[d, lid] *= inv_r
+                end
+                logw += log(rem)
+            end
+        end
+        return logw
+    end
+
+    # Snapshot original q_j before in-place column updates
+    @inbounds for j in 1:n_act
+        pb_q[j] = clamp(Q[k, alllins[j]], 0.0, 1.0)
+    end
+
+    # Forward DP for P(L_k = c), c = 0..cap
+    @inbounds for c in 1:(cap + 1)
+        pb_dp[c] = 0.0
+    end
+    @inbounds pb_dp[1] = 1.0
+    @inbounds for j in 1:n_act
+        q = pb_q[j]
+        omq = 1.0 - q
+        for c in (cap + 1):-1:2
+            pb_dp[c] = pb_dp[c] * omq + pb_dp[c - 1] * q
+        end
+        pb_dp[1] *= omq
+    end
+    z = 0.0
+    @inbounds for c in 1:(cap + 1)
+        z += pb_dp[c]
+    end
+    z > 1e-300 || return -Inf
+
+    # Update each lineage j with 0 < q_j < 1 via exact leave-one-out probabilities
+    @inbounds for j in 1:n_act
+        lid = alllins[j]
+        q = pb_q[j]
+        if q <= 0.0 || q >= 1.0
+            continue
+        end
+        if q <= 0.5
+            # Stable O(cap) deconvolution since 1 - q >= 0.5
+            inv_omq = 1.0 / (1.0 - q)
+            prev = pb_dp[1] * inv_omq
+            sum_le_cm1 = prev
+            for c in 1:(cap - 1)
+                cur = max(0.0, (pb_dp[c + 1] - q * prev) * inv_omq)
+                sum_le_cm1 += cur
+                prev = cur
+            end
+            last_c = max(0.0, (pb_dp[cap + 1] - q * prev) * inv_omq)
+            sum_le_c = sum_le_cm1 + last_c
+        else
+            # Cancellation-free skip-j DP in pb_tmp using snapshotted pb_q
+            for c in 1:(cap + 1)
+                pb_tmp[c] = 0.0
+            end
+            pb_tmp[1] = 1.0
+            for j2 in 1:n_act
+                j2 == j && continue
+                q2 = pb_q[j2]
+                omq2 = 1.0 - q2
+                for c in (cap + 1):-1:2
+                    pb_tmp[c] = pb_tmp[c] * omq2 + pb_tmp[c - 1] * q2
+                end
+                pb_tmp[1] *= omq2
+            end
+            sum_le_cm1 = 0.0
+            for c in 1:cap
+                sum_le_cm1 += pb_tmp[c]
+            end
+            sum_le_c = sum_le_cm1 + pb_tmp[cap + 1]
+        end
+
+        w_in = q * max(0.0, sum_le_cm1)
+        w_out = (1.0 - q) * max(0.0, sum_le_c)
+        s_tot = w_in + w_out
+        if s_tot > 0.0
+            Q[k, lid] = w_in / s_tot
+            scale_out = max(0.0, sum_le_c) / s_tot
+            for d in 1:m
+                if d != k
+                    Q[d, lid] *= scale_out
+                end
+            end
+        end
+    end
+    return log(z)
 end
 
 # ---------------------------------------------------------------------------
@@ -654,6 +862,9 @@ function _rb_apply_discrete_jump!(
     inf_idx::Vector{Int},
     alllins::Vector{Int},
     m::Int,
+    pb_dp::Vector{Float64},
+    pb_tmp::Vector{Float64},
+    pb_q::Vector{Float64},
 )::Float64
     n_act = length(alllins)
     n_act == 0 && return 0.0
@@ -663,28 +874,11 @@ function _rb_apply_discrete_jump!(
     elseif rx.role == ROLE_REMOVAL
         k = rx.src_deme
         nk = X[inf_idx[k]]
-        if nk < 1.0
-            logw = 0.0
-            @inbounds for j in 1:n_act
-                lid = alllins[j]
-                if Q[k, lid] > 0.0
-                    rem = 1.0 - Q[k, lid]
-                    rem > 0.0 || return -Inf
-                    Q[k, lid] = 0.0
-                    inv_r = 1.0 / rem
-                    for d in 1:m
-                        Q[d, lid] *= inv_r
-                    end
-                    logw += log(rem)
-                end
-            end
-            return logw
+        cap = floor(Int, nk + 1e-9)
+        if m == 1
+            return cap >= n_act ? 0.0 : -Inf
         end
-        ℓk = 0.0
-        @inbounds for j in 1:n_act
-            ℓk += Q[k, alllins[j]]
-        end
-        return (nk + 1e-9 >= ℓk) ? 0.0 : -Inf
+        return _rb_condition_le_cap!(Q, k, alllins, cap, m, pb_dp, pb_tmp, pb_q)
 
     elseif rx.role == ROLE_TRANSMISSION && rx.same_deme
         k = rx.src_deme
@@ -810,7 +1004,8 @@ function _rb_apply_discrete_jump!(
             Q[kd, lid] = ud * inv_t
             return log(tot)
         else
-            p_off_feas = ns >= ℓs ? 1.0 : max(0.0, 1.0 - (ℓs - ns))
+            ns_cap = floor(Int, ns + 1e-9)
+            p_off_feas = ns_cap >= n_act ? 1.0 : _rb_pb_prob_le(Q, ks, alllins, ns_cap, pb_dp)
             w_off = p_off_feas * max(0.0, (nd - ℓd) / nd)
             sum_swap = ℓs / nd
             W_tot = w_off + sum_swap
@@ -1042,9 +1237,22 @@ function run_rb_pf(
 )
     t_start = time_ns()
     pvec = params isa Vector{Float64} ? params : pack_params(model, params)
-    u0_f = u0 isa AbstractVector ? Float64.(u0) : pack_state(model, u0)
+    u0_f = u0 isa Vector{Float64} ? u0 : (u0 isa AbstractVector ? Float64.(u0) : pack_state(model, u0))
 
     ws = isnothing(workspace) ? RBParticleFilterWorkspace(model, tree, Np) : workspace
+    ws.Np >= Np || throw(DimensionMismatch("Workspace Np=$(ws.Np) < requested Np=$Np"))
+    ws.n_sp == model.n_species || throw(DimensionMismatch("Workspace n_sp=$(ws.n_sp) != model.n_species=$(model.n_species)"))
+    ws.m == model.n_demes || throw(DimensionMismatch("Workspace m=$(ws.m) != model.n_demes=$(model.n_demes)"))
+    ws.n_lin == tree.n_lineages || throw(DimensionMismatch("Workspace n_lin=$(ws.n_lin) != tree.n_lineages=$(tree.n_lineages)"))
+    ws.n_ev == length(tree.events) || throw(DimensionMismatch("Workspace n_ev=$(ws.n_ev) != length(tree.events)=$(length(tree.events))"))
+    ws.n_rxns == length(model.reactions) || throw(DimensionMismatch("Workspace n_rxns=$(ws.n_rxns) != length(model.reactions)=$(length(model.reactions))"))
+    length(u0_f) == model.n_species || throw(DimensionMismatch("length(u0)=$(length(u0_f)) != model.n_species=$(model.n_species)"))
+    if !isnothing(noise)
+        noise.Np >= Np || throw(DimensionMismatch("PFNoise Np=$(noise.Np) < requested Np=$Np"))
+        noise.n_events >= length(tree.events) || throw(DimensionMismatch("PFNoise n_events=$(noise.n_events) < length(tree.events)=$(length(tree.events))"))
+        noise.n_rxns >= length(model.reactions) || throw(DimensionMismatch("PFNoise n_rxns=$(noise.n_rxns) < length(model.reactions)=$(length(model.reactions))"))
+        noise.n_substeps >= 1 || throw(DimensionMismatch("PFNoise n_substeps=$(noise.n_substeps) < 1"))
+    end
 
     dg = if twist_strength > 0.0
         isnothing(doob_guide) ? build_doob_guide!(ws.doob_guide, model, u0_f, pvec, tree.t0, tree.tf) : doob_guide
@@ -1092,13 +1300,9 @@ function _run_rb_pf_core(
     n_ev = length(tree.events)
     n_lin = tree.n_lineages
 
-    tr_rx_idx = 0
-    for r_i in 1:n_rxns
-        if rxns[r_i].role == ROLE_TRANSMISSION
-            tr_rx_idx = r_i
-            break
-        end
-    end
+    tr_rx_indices = ws.tr_rx_indices
+    n_tr_rx = length(tr_rx_indices)
+    tr_rx_idx = n_tr_rx >= 1 ? tr_rx_indices[1] : 0
 
     X_arr = ws.X_arr
     X_new = ws.X_new
@@ -1116,6 +1320,15 @@ function _run_rb_pf_core(
     A_buf = ws.A_buf
     u_buf = ws.u_buf
     ell_buf = ws.ell_buf
+    X_old = ws.X_old
+    pb_dp = ws.pb_dp
+    pb_tmp = ws.pb_tmp
+    pb_q = ws.pb_q
+    br_rx = ws.br_rx
+    br_d1 = ws.br_d1
+    br_d2 = ws.br_d2
+    br_wt = ws.br_wt
+    br_prop = ws.br_prop
     ess_trace = ws.ess_trace
 
     # Initialize particles in-place (zero allocations!)
@@ -1152,13 +1365,34 @@ function _run_rb_pf_core(
             if ev.type == MGP_ROOT
                 ch = ev.chillins[1]
                 tot_r = 0.0
+                n_prev = n_act - 1
                 for k in 1:m
-                    ℓk_prev = 0.0
-                    for lid in alllins
-                        lid == ch && continue
-                        ℓk_prev += Q[k, lid]
+                    xk = X[inf_idx[k]]
+                    cap_prev = floor(Int, xk - 1.0 + 1e-9)
+                    if cap_prev < 0
+                        feas = 0.0
+                    elseif n_prev == 0 || cap_prev >= n_prev
+                        feas = 1.0
+                    else
+                        # Exact Poisson-binomial P(L_{k, prev} <= floor(xk) - 1) over alllins \ {ch}
+                        for c in 1:(cap_prev + 1)
+                            pb_dp[c] = 0.0
+                        end
+                        pb_dp[1] = 1.0
+                        for lid in alllins
+                            lid == ch && continue
+                            q = clamp(Q[k, lid], 0.0, 1.0)
+                            omq = 1.0 - q
+                            for c in (cap_prev + 1):-1:2
+                                pb_dp[c] = pb_dp[c] * omq + pb_dp[c - 1] * q
+                            end
+                            pb_dp[1] *= omq
+                        end
+                        feas = 0.0
+                        for c in 1:(cap_prev + 1)
+                            feas += pb_dp[c]
+                        end
                     end
-                    feas = (X[inf_idx[k]] >= ℓk_prev + 1.0 - 1e-9) ? 1.0 : 0.0
                     u_buf[k] = feas
                     tot_r += feas
                 end
@@ -1175,9 +1409,9 @@ function _run_rb_pf_core(
             elseif ev.type == MGP_BRANCH
                 par = ev.parlin
                 c1, c2 = ev.chillins[1], ev.chillins[2]
-                if tr_rx_idx == 0
+                if n_tr_rx == 0
                     live = false
-                else
+                elseif n_tr_rx == 1
                     tr_rx = rxns[tr_rx_idx]
                     ks = tr_rx.src_deme
                     kd = tr_rx.dst_deme
@@ -1199,7 +1433,7 @@ function _run_rb_pf_core(
                         if ok_sp
                             if tr_rx.same_deme
                                 ns = X[inf_idx[ks]]
-                                if ns >= 2.0 && ns >= n_act - 1e-6
+                                if ns >= 2.0 && (m > 1 || ns >= n_act - 1e-6)
                                     boost = 2.0 / (ns * (ns - 1.0))
                                     ll_inc += log(q_par * rate * boost)
                                     for d in 1:m
@@ -1238,6 +1472,85 @@ function _run_rb_pf_core(
                             end
                         else
                             live = false
+                        end
+                    else
+                        live = false
+                    end
+                else
+                    # Multi-transmission-channel MGP_BRANCH: sum/sample over ALL compatible channels
+                    n_opts = 0
+                    sum_prop_br = 0.0
+                    pres = lg.present[ev_i]
+                    for ti in 1:n_tr_rx
+                        r_i = tr_rx_indices[ti]
+                        rx_t = rxns[r_i]
+                        ks = rx_t.src_deme
+                        kd = rx_t.dst_deme
+                        q_par = Q[ks, par]
+                        q_par > 0.0 || continue
+                        rate = eval_propensity(rx_t, X, pvec)
+                        rate > 0.0 || continue
+                        # Check post-reaction state feasibility without mutating X
+                        ok_sp = true
+                        for si in 1:n_sp
+                            if X[si] + rx_t.net_stoich[si] < -1e-9
+                                ok_sp = false
+                                break
+                            end
+                        end
+                        ok_sp || continue
+                        ns_post = X[inf_idx[ks]] + rx_t.net_stoich[inf_idx[ks]]
+                        nd_post = X[inf_idx[kd]] + rx_t.net_stoich[inf_idx[kd]]
+                        if rx_t.same_deme
+                            ns_post >= 2.0 || continue
+                            w_t = q_par * rate * (2.0 / (ns_post * (ns_post - 1.0)))
+                            g_t = max(1e-12, pres[ks, 1] * pres[ks, 2])
+                            n_opts += 1
+                            br_rx[n_opts] = r_i
+                            br_d1[n_opts] = ks
+                            br_d2[n_opts] = ks
+                            br_wt[n_opts] = w_t
+                            br_prop[n_opts] = w_t * g_t
+                            sum_prop_br += w_t * g_t
+                        else
+                            (nd_post >= 1.0 && ns_post >= 1.0) || continue
+                            w_t = q_par * rate * (1.0 / (nd_post * ns_post))
+                            g1 = max(1e-12, pres[kd, 1] * pres[ks, 2])
+                            g2 = max(1e-12, pres[ks, 1] * pres[kd, 2])
+                            n_opts += 1
+                            br_rx[n_opts] = r_i; br_d1[n_opts] = kd; br_d2[n_opts] = ks
+                            br_wt[n_opts] = w_t; br_prop[n_opts] = w_t * g1
+                            sum_prop_br += w_t * g1
+                            n_opts += 1
+                            br_rx[n_opts] = r_i; br_d1[n_opts] = ks; br_d2[n_opts] = kd
+                            br_wt[n_opts] = w_t; br_prop[n_opts] = w_t * g2
+                            sum_prop_br += w_t * g2
+                        end
+                    end
+                    if n_opts > 0 && sum_prop_br > 0.0
+                        u_br = isnothing(noise) ? rand(rng) : _pf_normcdf(noise.Z_branch[ev_i, p])
+                        target_u = u_br * sum_prop_br
+                        chosen = n_opts
+                        for oi in 1:n_opts
+                            if target_u <= br_prop[oi]
+                                chosen = oi
+                                break
+                            end
+                            target_u -= br_prop[oi]
+                        end
+                        p_ch = br_prop[chosen] / sum_prop_br
+                        w_ch = br_wt[chosen]
+                        rx_ch = rxns[br_rx[chosen]]
+                        d1 = br_d1[chosen]
+                        d2 = br_d2[chosen]
+                        for si in 1:n_sp
+                            X[si] = max(0.0, X[si] + rx_ch.net_stoich[si])
+                        end
+                        ll_inc += log(w_ch / p_ch)
+                        for d in 1:m
+                            Q[d, par] = 0.0
+                            Q[d, c1] = (d == d1 ? 1.0 : 0.0)
+                            Q[d, c2] = (d == d2 ? 1.0 : 0.0)
                         end
                     else
                         live = false
@@ -1388,7 +1701,19 @@ function _run_rb_pf_core(
                                 if m == 1
                                     pi_feas = (nk > ℓk) ? (1.0 - ℓk / nk) : 0.0
                                 else
-                                    pi_feas = (nk > ℓk) ? (1.0 - ℓk / nk) : (nk > 0.0 && ℓk < 1.0 ? 1.0 : 0.0)
+                                    # Zero support mismatch: removal has positive target mass whenever
+                                    # nk exceeds the number of lineages strictly forced into deme k
+                                    n_cert = 0
+                                    for j_l in 1:n_act
+                                        if Q[k, alllins[j_l]] >= 1.0 - 1e-12
+                                            n_cert += 1
+                                        end
+                                    end
+                                    if nk > n_cert
+                                        pi_feas = (nk > ℓk) ? (1.0 - ℓk / nk) : max(0.15 / nk, 0.05)
+                                    else
+                                        pi_feas = 0.0
+                                    end
                                 end
                             elseif rx.role == ROLE_TRANSMISSION && rx.same_deme && m == 1
                                 nk = X[inf_idx[rx.src_deme]]
@@ -1449,7 +1774,7 @@ function _run_rb_pf_core(
                             for si in 1:n_sp
                                 X[si] += rx.net_stoich[si]
                             end
-                            j_ll = _rb_apply_discrete_jump!(Q, rx, X, inf_idx, alllins, m)
+                            j_ll = _rb_apply_discrete_jump!(Q, rx, X, inf_idx, alllins, m, pb_dp, pb_tmp, pb_q)
                             if isfinite(j_ll)
                                 ll_inc += j_ll
                                 if m > 1 && rx.role != ROLE_DEMOGRAPHIC
@@ -1486,11 +1811,14 @@ function _run_rb_pf_core(
 
                     for s_i in 1:n_sub
                         t_mid = t_cur + (s_i - 0.5) * h
+                        for si in 1:n_sp
+                            X_old[si] = X[si]
+                        end
                         for r_i in 1:n_rxns
-                            a_raw[r_i] = eval_propensity(rxns[r_i], X, pvec)
+                            a_raw[r_i] = eval_propensity(rxns[r_i], X_old, pvec)
                         end
 
-                        sub_ll = _rb_cle_lineage_step!(Q, A_buf, u_buf, model, X, a_raw, pvec, alllins, h)
+                        sub_ll = _rb_cle_lineage_step!(Q, A_buf, u_buf, model, X_old, a_raw, pvec, alllins, h)
                         if !isfinite(sub_ll)
                             live = false
                             break
@@ -1516,7 +1844,7 @@ function _run_rb_pf_core(
                             ar_eff = ar
                             if rx.role == ROLE_TRANSMISSION && rx.same_deme && n_act >= 2
                                 ks = rx.src_deme
-                                nk = X[inf_idx[ks]]
+                                nk = X_old[inf_idx[ks]]
                                 if m == 1
                                     p_coal = nk > 0.0 ? min(1.0, (n_act * (n_act - 1.0)) / (nk * (nk + 1.0))) : 1.0
                                 else
@@ -1537,7 +1865,7 @@ function _run_rb_pf_core(
                                 for k in 1:m
                                     νk = rx.net_stoich[inf_idx[k]]
                                     if νk != 0
-                                        xk = X[inf_idx[k]]
+                                        xk = X_old[inf_idx[k]]
                                         ℓk = ell_buf[k]
                                         excess_frac = max(0.0, xk - ℓk) / (xk + 2.0)
                                         lg_k = _interp_log_g(dg, k, t_mid)
@@ -1609,13 +1937,32 @@ function _run_rb_pf_core(
             if !is_last
                 u0_r = isnothing(noise) ? rand(rng) : _pf_normcdf(noise.Z_resamp[ev_i])
                 if sort_resample
-                    @inbounds for p in 1:Np
-                        sk = 0.0
-                        for k in 1:m
-                            sk += X_arr[inf_idx[k], p]
+                    if m == 2
+                        # 2D Hilbert curve sorting (Gerber & Chopin 2015) over infected compartments
+                        i1, i2 = inf_idx[1], inf_idx[2]
+                        lo1 = Inf; hi1 = -Inf; lo2 = Inf; hi2 = -Inf
+                        @inbounds for p in 1:Np
+                            x1 = X_arr[i1, p]; x2 = X_arr[i2, p]
+                            x1 < lo1 && (lo1 = x1); x1 > hi1 && (hi1 = x1)
+                            x2 < lo2 && (lo2 = x2); x2 > hi2 && (hi2 = x2)
                         end
-                        sort_keys[p] = sk
-                        ord[p] = p
+                        s1 = hi1 > lo1 ? 65535.0 / (hi1 - lo1) : 0.0
+                        s2 = hi2 > lo2 ? 65535.0 / (hi2 - lo2) : 0.0
+                        @inbounds for p in 1:Np
+                            ix = round(Int, (X_arr[i1, p] - lo1) * s1)
+                            iy = round(Int, (X_arr[i2, p] - lo2) * s2)
+                            sort_keys[p] = Float64(_hilbert_index_2d(ix, iy))
+                            ord[p] = p
+                        end
+                    else
+                        @inbounds for p in 1:Np
+                            sk = 0.0
+                            for k in 1:m
+                                sk += X_arr[inf_idx[k], p]
+                            end
+                            sort_keys[p] = sk
+                            ord[p] = p
+                        end
                     end
                     sortperm!(ord, sort_keys)
                     @inbounds for i in 1:Np
@@ -1673,7 +2020,7 @@ end
     run_rb_pf(model::StochasticPhyloModel, tree::PhyloTree, u0, params; t0=0.0, tf=nothing, kwargs...) -> PFResult
 
 Convenience dispatch converting a native `Phylodynamics.PhyloTree` via `mgp_tree`
-before running the Catalyst Rao-Blackwellized guided particle filter.
+before running the Catalyst marginal-lineage guided particle filter.
 """
 function run_rb_pf(
     model::StochasticPhyloModel,

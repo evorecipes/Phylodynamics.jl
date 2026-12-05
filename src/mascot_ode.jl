@@ -100,6 +100,80 @@ end
     return is_diag
 end
 
+# Zero-allocation linear interpolation of (F, G, Y) at tree height h_eval on decreasing tfgy.times.
+# Eliminates piecewise-constant grid-cell jumps and systematic floor(hres*h/T) offset under :MASCOT.
+@inline function _load_mascot_rates_at_height!(
+    R::Matrix{T},
+    phi_sym::Matrix{T},
+    tfgy::TFGY{T},
+    h_eval::Float64,
+    min_y::Float64;
+    F_off::Union{Nothing,Matrix{T}} = nothing,
+    G_off::Union{Nothing,Matrix{T}} = nothing,
+    Y_cur::Union{Nothing,Vector{T}} = nothing
+)::Bool where {T<:Real}
+    hres = length(tfgy.times)
+    if hres <= 1
+        return _load_mascot_rates!(R, phi_sym, tfgy, 1, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
+    end
+    t_eval = tfgy.times[1] - h_eval
+    if t_eval >= tfgy.times[1]
+        return _load_mascot_rates!(R, phi_sym, tfgy, 1, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
+    elseif t_eval <= tfgy.times[hres]
+        return _load_mascot_rates!(R, phi_sym, tfgy, hres, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
+    end
+    idx = clamp(searchsortedlast(tfgy.times, t_eval; rev = true), 1, hres - 1)
+    t_hi = tfgy.times[idx]
+    t_lo = tfgy.times[idx + 1]
+    dt_cell = t_hi - t_lo
+    w = dt_cell > 0.0 ? clamp((t_eval - t_lo) / dt_cell, 0.0, 1.0) : 1.0
+    w1 = T(w)
+    w2 = T(1.0 - w)
+
+    F1 = tfgy.Fs[idx]; F2 = tfgy.Fs[idx + 1]
+    G1 = tfgy.Gs[idx]; G2 = tfgy.Gs[idx + 1]
+    Y1 = tfgy.Ys[idx]; Y2 = tfgy.Ys[idx + 1]
+    m = length(Y1)
+    min_y_T = T(min_y)
+    is_diag = true
+    @inbounds for l in 1:m
+        Yl_raw = w1 * Y1[l] + w2 * Y2[l]
+        Yl = _primal_val(Yl_raw) > min_y ? Yl_raw : min_y_T
+        Y_cur !== nothing && (Y_cur[l] = Yl)
+        inv_Yl = one(T) / Yl
+        col_sum = zero(T)
+        for k in 1:m
+            if k != l
+                fkl = w1 * F1[k, l] + w2 * F2[k, l]
+                flk = w1 * F1[l, k] + w2 * F2[l, k]
+                gkl = w1 * G1[k, l] + w2 * G2[k, l]
+                fkl_y = fkl * inv_Yl
+                gkl_y = gkl * inv_Yl
+                F_off !== nothing && (F_off[k, l] = fkl_y)
+                G_off !== nothing && (G_off[k, l] = gkl_y)
+                r = fkl_y + gkl_y
+                R[k, l] = r
+                col_sum += r
+                Yk_raw = w1 * Y1[k] + w2 * Y2[k]
+                Yk = _primal_val(Yk_raw) > min_y ? Yk_raw : min_y_T
+                ps = (fkl + flk) / (Yk * Yl)
+                phi_sym[k, l] = ps
+                if _primal_val(ps) != 0.0
+                    is_diag = false
+                end
+            else
+                R[k, k] = zero(T)
+                F_off !== nothing && (F_off[k, k] = zero(T))
+                G_off !== nothing && (G_off[k, k] = zero(T))
+                fkk = w1 * F1[k, k] + w2 * F2[k, k]
+                phi_sym[k, k] = (T(2.0) * fkk) * (inv_Yl * inv_Yl)
+            end
+        end
+        R[l, l] = -col_sum
+    end
+    return is_diag
+end
+
 # Exact Müller et al. (2018) Eq. 2 RHS for general (possibly off-diagonal) phi_sym,
 # with optional Volz (2012) finite-sample (1 - A[k]/Y[k]) depletion on off-diagonal F[k,l].
 @inline function _mascot_rhs_general!(
@@ -584,7 +658,9 @@ function solvePikMASCOT(
     B_mats = (record_kernels && T === Float64) ? [Matrix{Float64}(I, m, m) for _ in 1:n] : nothing
 
     last_idx = idx0
-    is_diag = _load_mascot_rates!(R, phi_sym, tfgy, last_idx, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
+    is_diag = is_const ?
+        _load_mascot_rates!(R, phi_sym, tfgy, last_idx, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur) :
+        _load_mascot_rates_at_height!(R, phi_sym, tfgy, h0, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
 
     # Fast path: constant diagonal TFGY on [h0, h1]
     if is_const && is_diag
@@ -641,11 +717,7 @@ function solvePikMASCOT(
 
     @inline function eval_at!(dst, state, h_eval)
         if !is_const
-            idx = _fgy_index_at_height(h_eval, hres, treeT)
-            if idx != last_idx
-                is_diag = _load_mascot_rates!(R, phi_sym, tfgy, idx, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
-                last_idx = idx
-            end
+            is_diag = _load_mascot_rates_at_height!(R, phi_sym, tfgy, h_eval, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
         end
         return _mascot_rhs_general!(dst, state, R, phi_sym, A, c_buf, is_diag, m, n;
                                     finite_sample_F = finite_sample_F, F_off = F_off, G_off = G_off, Y_cur = Y_cur)
@@ -725,11 +797,7 @@ function solvePikMASCOT(
         if (isfinite(err) && err <= 1.0) || dh <= dh_min
             if rec_k
                 if !is_const
-                    idx_m = _fgy_index_at_height(h + 0.5 * dh, hres, treeT)
-                    if idx_m != last_idx
-                        is_diag = _load_mascot_rates!(R, phi_sym, tfgy, idx_m, min_y)
-                        last_idx = idx_m
-                    end
+                    is_diag = _load_mascot_rates_at_height!(R, phi_sym, tfgy, h + 0.5 * dh, min_y)
                 end
                 @inbounds for z in 1:n, k in 1:m
                     P_tmp[k, z] = 0.5 * (P[k, z] + max(0.0, P_new[k, z]))
