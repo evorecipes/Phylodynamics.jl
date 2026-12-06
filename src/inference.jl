@@ -416,3 +416,82 @@ function fit_mk2_ml(tree_in::PhyloTree; n_maps::Int = 100, rng::AbstractRNG = Ra
         bi_jump_times_21 = bi_jump_times_21
     )
 end
+
+"""
+    godambe_sandwich(scores, neg_hessians) -> NamedTuple
+    godambe_sandwich(negloglik_fns, θ_hat; ridge=1e-10) -> NamedTuple
+
+Compute the Godambe / Huber–White sandwich covariance matrix and diagnostic quantities for
+misspecified or composite-likelihood M-estimators across `B` independent replicates (e.g.,
+an ensemble of replicate trees or bootstrap draws):
+
+- `H_bar = (1/B) ∑_i H_i` (average observed negative Hessian / sensitivity matrix),
+- `J_score = (1/B) ∑_i g_i g_i'` (empirical outer product of gradients / variability matrix),
+- `V_hess = H_bar^{-1}` (naive inverse-Hessian per-replicate covariance),
+- `V_sand = H_bar^{-1} J_score H_bar^{-1}` (robust sandwich per-replicate covariance),
+- `se_hess = sqrt.(diag(V_hess))`, `se_sand = sqrt.(diag(V_sand))`,
+- `mean_score = (1/B) ∑_i g_i`,
+- `one_step_bias = -H_bar^{-1} mean_score` (first-order asymptotic bias under misspecification).
+
+The callable method evaluates `g_i = ForwardDiff.gradient(f_i, θ_hat)` and
+`H_i = ForwardDiff.hessian(f_i, θ_hat)` automatically for each negative log-likelihood `f_i`.
+"""
+function godambe_sandwich(scores::AbstractVector{<:AbstractVector{<:Real}},
+                          neg_hessians::AbstractVector{<:AbstractMatrix{<:Real}};
+                          ridge::Real = 1e-10)
+    B = length(scores)
+    B >= 1 || throw(ArgumentError("scores must be non-empty"))
+    length(neg_hessians) == B || throw(ArgumentError("scores and neg_hessians must have identical length"))
+    p = length(scores[1])
+    g_bar = zeros(Float64, p)
+    J_score = zeros(Float64, p, p)
+    H_bar = zeros(Float64, p, p)
+    for i in 1:B
+        gi = Float64.(scores[i])
+        Hi = Float64.(neg_hessians[i])
+        length(gi) == p || throw(ArgumentError("all score vectors must have length $p"))
+        size(Hi) == (p, p) || throw(ArgumentError("all Hessians must be $p × $p"))
+        g_bar .+= gi
+        J_score .+= gi * gi'
+        H_bar .+= 0.5 .* (Hi .+ Hi')
+    end
+    g_bar ./= B
+    J_score ./= B
+    H_bar ./= B
+
+    H_reg = H_bar + Float64(ridge) * I
+    H_inv = try
+        inv(H_reg)
+    catch
+        pinv(H_reg)
+    end
+    V_hess = 0.5 .* (H_inv .+ H_inv')
+    V_sand = V_hess * J_score * V_hess
+    V_sand = 0.5 .* (V_sand .+ V_sand')
+
+    se_hess = [V_hess[j, j] > 0.0 ? sqrt(V_hess[j, j]) : NaN for j in 1:p]
+    se_sand = [V_sand[j, j] > 0.0 ? sqrt(V_sand[j, j]) : NaN for j in 1:p]
+    one_step_bias = -(V_hess * g_bar)
+    inflation = [isfinite(se_hess[j]) && se_hess[j] > 0.0 ? se_sand[j] / se_hess[j] : NaN for j in 1:p]
+
+    return (
+        B = B,
+        H_bar = H_bar,
+        J_score = J_score,
+        V_hess = V_hess,
+        V_sand = V_sand,
+        se_hess = se_hess,
+        se_sand = se_sand,
+        se_inflation = inflation,
+        mean_score = g_bar,
+        one_step_bias = one_step_bias,
+    )
+end
+
+function godambe_sandwich(negloglik_fns::AbstractVector, θ_hat::AbstractVector{<:Real};
+                          ridge::Real = 1e-10)
+    θ = Float64.(θ_hat)
+    scores = [ForwardDiff.gradient(f, θ) for f in negloglik_fns]
+    hessians = [ForwardDiff.hessian(f, θ) for f in negloglik_fns]
+    return godambe_sandwich(scores, hessians; ridge = ridge)
+end

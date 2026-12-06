@@ -132,7 +132,7 @@ export PhyloTree,
        # Analytical Coalescent ODEs
        solve_coalescent_odes,
 
-       # Generalized Linear Chain Trick (GLCT) phase-type models
+       # Generalized Linear Chain Trick (GLCT) phase-type models & infection-age PDE
        PhaseTypeSpec,
        nstages,
        ph_moments,
@@ -140,6 +140,7 @@ export PhyloTree,
        ph_pdf,
        beta0_for_R0,
        beta0_for_growth_rate,
+       R0_euler_lotka,
        exact_growth_rate,
        stable_stage_distribution,
        ph_exponential,
@@ -148,12 +149,50 @@ export PhyloTree,
        ph_erlang_mixture,
        ph_seir,
        ph_peaked_shedding,
+       ph_step_shedding,
        build_glct_sir_system,
        solve_glct_tfgy,
+       endemic_glct_tfgy,
+       glct_mascot_loglik,
+       InfectionAgeKernel,
+       kernel_fixed,
+       kernel_gamma,
+       kernel_weibull,
+       kernel_lognormal,
+       kernel_from_phasetype,
+       euler_lotka_beta0,
+       solve_infection_age_pde,
 
-       # Binary character inference
+       # Exact Kingman master equations & structured coalescent moment closures
+       MomentClosure,
+       MF1,
+       MF1Corr,
+       LNA,
+       NMC2,
+       Gamma2,
+       LN2,
+       NB2,
+       NMC3,
+       StructuredMomentLayout,
+       exact_kingman_analytical,
+       exact_sackin_mean_var,
+       solve_exact_nlft_master,
+       solve_exact_al_master,
+       solve_exact_sackin_master,
+       solve_exact_2deme_alc_master,
+       solve_single_deme_moments,
+       solve_single_deme_sackin_moments,
+       estimate_tmrca_from_moments,
+       solve_structured_moments,
+       marginal,
+       newman_assortativity_moments,
+       normalized_cherry_moments,
+       normalized_sackin_moments,
+
+       # Binary character inference & robust sandwich SEs
        parsimony_counts,
        fit_mk2_ml,
+       godambe_sandwich,
 
        # Forward-in-time stochastic epidemic particle filtering & CPM-PMMH
        MGPEventType,
@@ -208,8 +247,12 @@ include("stochastic_mapping.jl")
 include("skyline_island.jl")
 include("reaction_network.jl")
 include("glct.jl")
+include("infection_age_pde.jl")
 include("remaster.jl")
 include("coalescent_moments.jl")
+include("moments/exact_kingman.jl")
+include("moments/single_deme_closures.jl")
+include("moments/structured_closures.jl")
 include("inference.jl")
 include("tree_layout.jl")
 include("stochastic_pf/mgp_tree.jl")

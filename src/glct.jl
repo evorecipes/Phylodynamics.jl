@@ -17,12 +17,12 @@ stage-specific relative infectivity profile `beta_rel`.
 - `beta_rel`: relative infectivity per stage, normalized so `sum(beta_rel .* e) == mean_dur`
   where `e = (-A') \\ alpha` is the vector of expected dwell times per stage.
 """
-struct PhaseTypeSpec
+struct PhaseTypeSpec{T<:Real}
     name::String
-    alpha::Vector{Float64}
-    A::Matrix{Float64}
-    b::Vector{Float64}
-    beta_rel::Vector{Float64}
+    alpha::Vector{T}
+    A::Matrix{T}
+    b::Vector{T}
+    beta_rel::Vector{T}
 end
 
 function PhaseTypeSpec(name::String, alpha::AbstractVector{<:Real},
@@ -30,21 +30,24 @@ function PhaseTypeSpec(name::String, alpha::AbstractVector{<:Real},
                        beta_rel::Union{Nothing,AbstractVector{<:Real}} = nothing)
     m = length(alpha)
     size(A) == (m, m) || throw(ArgumentError("A must be m × m matching length(alpha)"))
-    α = Float64.(alpha)
-    sum(α) > 0 || throw(ArgumentError("alpha must have positive sum"))
-    α ./= sum(α)
-    Amat = Float64.(A)
-    b = -(Amat * ones(m))
-    all(>=(-1e-12), b) || throw(ArgumentError("sub-generator row sums must be <= 0"))
-    b .= max.(0.0, b)
+    T = promote_type(Float64, eltype(alpha), eltype(A),
+                     beta_rel === nothing ? Float64 : eltype(beta_rel))
+    α = Vector{T}(alpha)
+    s_α = sum(α)
+    _primal_val(s_α) > 0 || throw(ArgumentError("alpha must have positive sum"))
+    α ./= s_α
+    Amat = Matrix{T}(A)
+    b = -(Amat * ones(T, m))
+    all(x -> _primal_val(x) >= -1e-12, b) || throw(ArgumentError("sub-generator row sums must be <= 0"))
+    b = T[_primal_val(x) > 0.0 ? x : zero(T) for x in b]
     e = (-Amat') \ α
     mu = sum(e)
-    br = beta_rel === nothing ? ones(m) : Float64.(beta_rel)
+    br = beta_rel === nothing ? ones(T, m) : Vector{T}(beta_rel)
     length(br) == m || throw(ArgumentError("beta_rel length must equal m"))
     eff_area = dot(br, e)
-    eff_area > 0 || throw(ArgumentError("stage infectivity profile must have positive integral"))
+    _primal_val(eff_area) > 0 || throw(ArgumentError("stage infectivity profile must have positive integral"))
     br = br .* (mu / eff_area)
-    return PhaseTypeSpec(name, α, Amat, b, br)
+    return PhaseTypeSpec{T}(name, α, Amat, b, br)
 end
 
 """Return the number of transient stages in a [`PhaseTypeSpec`](@ref)."""
@@ -55,80 +58,137 @@ nstages(spec::PhaseTypeSpec) = length(spec.alpha)
 
 Return exact `(mean, var, sd, cv2, skewness, stage_means)` for `T ~ PH(alpha, A)`.
 """
-function ph_moments(spec::PhaseTypeSpec)
+function ph_moments(spec::PhaseTypeSpec{T}) where {T<:Real}
     m = nstages(spec)
-    ones_m = ones(m)
+    ones_m = ones(T, m)
     invA = inv(spec.A)
     e = -(spec.A') \ spec.alpha
     m1 = -dot(spec.alpha, invA * ones_m)
-    m2 = 2.0 * dot(spec.alpha, (invA^2) * ones_m)
-    m3 = -6.0 * dot(spec.alpha, (invA^3) * ones_m)
+    m2 = 2 * dot(spec.alpha, (invA^2) * ones_m)
+    m3 = -6 * dot(spec.alpha, (invA^3) * ones_m)
     v = m2 - m1^2
-    sd = sqrt(max(0.0, v))
-    cv2 = v / m1^2
-    skew = sd > 0 ? (m3 - 3.0 * m1 * v - m1^3) / (sd^3) : 0.0
+    sd = _primal_val(v) > 0.0 ? sqrt(v) : zero(T)
+    cv2 = v / (m1 * m1)
+    skew = _primal_val(sd) > 0.0 ? (m3 - 3 * m1 * v - m1^3) / (sd^3) : zero(T)
     return (mean = m1, var = v, sd = sd, cv2 = cv2, skewness = skew, stage_means = e)
 end
 
 """Exact phase-type survival function `S_I(a) = alpha' * exp(A * a) * 1`."""
-ph_survival(spec::PhaseTypeSpec, a::Real) =
-    dot(spec.alpha, exp(spec.A .* Float64(a)) * ones(nstages(spec)))
+function ph_survival(spec::PhaseTypeSpec{T}, a::Real) where {T<:Real}
+    S = promote_type(T, typeof(a), Float64)
+    M = S.(spec.A) .* S(a)
+    E = S === Float64 ? exp(M) : _mat_exp_generic(M)
+    return dot(S.(spec.alpha), E * ones(S, nstages(spec)))
+end
 
 """Exact phase-type density `f_I(a) = alpha' * exp(A * a) * b`."""
-ph_pdf(spec::PhaseTypeSpec, a::Real) =
-    dot(spec.alpha, exp(spec.A .* Float64(a)) * spec.b)
+function ph_pdf(spec::PhaseTypeSpec{T}, a::Real) where {T<:Real}
+    S = promote_type(T, typeof(a), Float64)
+    M = S.(spec.A) .* S(a)
+    E = S === Float64 ? exp(M) : _mat_exp_generic(M)
+    return dot(S.(spec.alpha), E * S.(spec.b))
+end
 
 """
-    beta0_for_R0(spec::PhaseTypeSpec, R0::Real; mu=0.0, S0_frac=1.0) -> Float64
+    beta0_for_R0(spec::PhaseTypeSpec, R0::Real; mu=0.0, S0_frac=1.0)
 
 Return baseline transmission scale `beta0` achieving exact basic reproduction number `R0`
-under natural mortality rate `mu`.
+under natural mortality rate `mu`. Preserves element type for `ForwardDiff` AD.
 """
-function beta0_for_R0(spec::PhaseTypeSpec, R0::Real; mu::Real = 0.0, S0_frac::Real = 1.0)
-    A_mu = spec.A - Float64(mu) * I
-    e_mu = (-A_mu') \ spec.alpha
-    return Float64(R0) / (Float64(S0_frac) * dot(spec.beta_rel, e_mu))
+function beta0_for_R0(spec::PhaseTypeSpec{T}, R0::Real; mu::Real = 0.0, S0_frac::Real = 1.0) where {T<:Real}
+    S = promote_type(T, typeof(R0), typeof(mu), typeof(S0_frac), Float64)
+    A_mu = S.(spec.A) - S(mu) * I
+    e_mu = (-A_mu') \ S.(spec.alpha)
+    return S(R0) / (S(S0_frac) * dot(S.(spec.beta_rel), e_mu))
 end
 
 """
-    beta0_for_growth_rate(spec::PhaseTypeSpec, r_target::Real; mu=0.0, S0_frac=1.0) -> Float64
+    beta0_for_growth_rate(spec::PhaseTypeSpec, r_target::Real; mu=0.0, S0_frac=1.0)
 
 Return baseline transmission scale `beta0` matching exact Malthusian growth rate `r_target`
-via the phase-type Euler–Lotka equation.
+via the phase-type Euler–Lotka equation. Preserves element type for `ForwardDiff` AD.
 """
-function beta0_for_growth_rate(spec::PhaseTypeSpec, r_target::Real; mu::Real = 0.0, S0_frac::Real = 1.0)
-    M = (Float64(r_target) + Float64(mu)) * I - spec.A
-    laplace = dot(spec.alpha, M \ spec.beta_rel)
-    return 1.0 / (Float64(S0_frac) * laplace)
+function beta0_for_growth_rate(spec::PhaseTypeSpec{T}, r_target::Real; mu::Real = 0.0, S0_frac::Real = 1.0) where {T<:Real}
+    S = promote_type(T, typeof(r_target), typeof(mu), typeof(S0_frac), Float64)
+    M = (S(r_target) + S(mu)) * I - S.(spec.A)
+    laplace = dot(S.(spec.alpha), M \ S.(spec.beta_rel))
+    return one(S) / (S(S0_frac) * laplace)
 end
 
 """
-    exact_growth_rate(spec::PhaseTypeSpec, beta0::Real; mu=0.0, S0_frac=1.0) -> Float64
+    R0_euler_lotka(r::Real, cv2::Real, mean_gen::Real)
+
+Wallinga–Lipsitch / Gamma-generation-time Euler–Lotka basic reproduction number
+``R_0 = (1 + r \\, \\mathrm{CV}^2 \\, \\bar{G})^{1/\\mathrm{CV}^2}`` for a Gamma
+generation-time distribution with mean `mean_gen` and squared coefficient of variation
+`cv2`, with smooth limit ``\\exp(r \\bar{G})`` as ``\\mathrm{CV}^2 \\to 0``.
+"""
+function R0_euler_lotka(r::Real, cv2::Real, mean_dur::Real)
+    S = promote_type(Float64, typeof(r), typeof(cv2), typeof(mean_dur))
+    rs = S(r); c2 = S(cv2); md = S(mean_dur)
+    if _primal_val(c2) < 1e-10
+        return exp(rs * md)
+    end
+    base = one(S) + rs * c2 * md
+    _primal_val(base) > 0 || throw(ArgumentError("1 + r * cv2 * mean_dur must be > 0"))
+    return base^(one(S) / c2)
+end
+
+"""
+    exact_growth_rate(spec::PhaseTypeSpec, beta0::Real; mu=0.0, S0_frac=1.0)
 
 Dominant real eigenvalue `r` of the linearized invasion Jacobian `A' - mu*I + S0_frac * alpha * beta'`.
+When called with `ForwardDiff.Dual` arguments, applies two implicit-function Newton refinements
+in the dual arithmetic so first and second derivatives are exact.
 """
-function exact_growth_rate(spec::PhaseTypeSpec, beta0::Real; mu::Real = 0.0, S0_frac::Real = 1.0)
-    β = Float64(S0_frac) * Float64(beta0) .* spec.beta_rel
-    J = spec.A' - Float64(mu) * I + spec.alpha * β'
-    return maximum(real.(eigvals(J)))
+function exact_growth_rate(spec::PhaseTypeSpec{TS}, beta0::Real; mu::Real = 0.0, S0_frac::Real = 1.0) where {TS<:Real}
+    S = promote_type(Float64, TS, typeof(beta0), typeof(mu), typeof(S0_frac))
+    β_p = Float64(_primal_val(S0_frac)) * Float64(_primal_val(beta0)) .* Float64.(_primal_val.(spec.beta_rel))
+    A_p = Float64.(_primal_val.(spec.A))
+    α_p = Float64.(_primal_val.(spec.alpha))
+    J = A_p' - Float64(_primal_val(mu)) * I + α_p * β_p'
+    r_p = maximum(real.(eigvals(J)))
+    if S === Float64
+        return r_p
+    end
+    α = S.(spec.alpha)
+    A = S.(spec.A)
+    br = S.(spec.beta_rel)
+    scale = S(S0_frac) * S(beta0)
+    μ_s = S(mu)
+    r = S(r_p)
+    # 2 Newton refinements on Euler-Lotka f(r) = scale * alpha' * ((r+mu)I - A)^(-1) * beta_rel - 1 = 0
+    # preserve exact 1st and 2nd ForwardDiff derivatives at the primal root r_p.
+    for _ in 1:2
+        M = (r + μ_s) * I - A
+        v1 = M \ br
+        f_val = scale * dot(α, v1) - one(S)
+        df_val = -scale * dot(α, M \ v1)
+        if abs(_primal_val(df_val)) > 1e-14
+            r = r - f_val / df_val
+        end
+    end
+    return r
 end
 
 """
-    stable_stage_distribution(spec::PhaseTypeSpec, r::Real; mu=0.0) -> Vector{Float64}
+    stable_stage_distribution(spec::PhaseTypeSpec, r::Real; mu=0.0)
 
 Normalized dominant right eigenvector `(rI - A' + mu*I)^(-1) * alpha` during exponential growth
-at rate `r` (or endemic equilibrium when `r = 0`).
+at rate `r` (or endemic equilibrium when `r = 0`). Preserves element type for `ForwardDiff` AD.
 """
-function stable_stage_distribution(spec::PhaseTypeSpec, r::Real; mu::Real = 0.0)
-    v = ((Float64(r) + Float64(mu)) * I - spec.A') \ spec.alpha
-    v .= max.(0.0, v)
+function stable_stage_distribution(spec::PhaseTypeSpec{T}, r::Real; mu::Real = 0.0) where {T<:Real}
+    S = promote_type(T, typeof(r), typeof(mu), Float64)
+    v = ((S(r) + S(mu)) * I - S.(spec.A)') \ S.(spec.alpha)
+    v = S[_primal_val(x) > 0.0 ? x : zero(S) for x in v]
     return v ./ sum(v)
 end
 
 """Exponential baseline (`m = 1`, `CV^2 = 1`)."""
 function ph_exponential(mean_dur::Real; name::String = "Exp")
-    γ = 1.0 / Float64(mean_dur)
-    return PhaseTypeSpec(name, [1.0], fill(-γ, 1, 1))
+    T = promote_type(Float64, typeof(mean_dur))
+    γ = one(T) / T(mean_dur)
+    return PhaseTypeSpec(name, T[one(T)], fill(-γ, 1, 1))
 end
 
 """Serial Erlang(`m`) chain (`CV^2 = 1/m`)."""
@@ -136,14 +196,15 @@ function ph_erlang(m::Int, mean_dur::Real;
                    beta_rel::Union{Nothing,AbstractVector{<:Real}} = nothing,
                    name::String = "Erlang($m)")
     m >= 1 || throw(ArgumentError("m must be >= 1"))
-    rate = m / Float64(mean_dur)
-    A = zeros(Float64, m, m)
+    T = promote_type(Float64, typeof(mean_dur), beta_rel === nothing ? Float64 : eltype(beta_rel))
+    rate = T(m) / T(mean_dur)
+    A = zeros(T, m, m)
     for i in 1:m
         A[i, i] = -rate
         i < m && (A[i, i + 1] = rate)
     end
-    α = zeros(Float64, m)
-    α[1] = 1.0
+    α = zeros(T, m)
+    α[1] = one(T)
     return PhaseTypeSpec(name, α, A; beta_rel = beta_rel)
 end
 
@@ -151,57 +212,62 @@ end
     ph_hyperexponential(mean_dur, cv2; balanced=true, p_fast=nothing)
 
 Parallel 2-branch hyperexponential distribution with exact mean `mean_dur` and
-squared coefficient of variation `cv2 > 1`.
+squared coefficient of variation `cv2 > 1`. Preserves `ForwardDiff` dual types.
 """
 function ph_hyperexponential(mean_dur::Real, cv2::Real;
                              balanced::Bool = true,
                              p_fast::Union{Nothing,Real} = nothing,
-                             name::String = "HyperExp(cv2=$(round(cv2, digits=2)))")
-    cv2 > 1.0 || throw(ArgumentError("hyperexponential requires cv2 > 1"))
-    μ = Float64(mean_dur)
-    c2 = Float64(cv2)
+                             name::String = "HyperExp(cv2=$(round(_primal_val(cv2), digits=2)))")
+    _primal_val(cv2) > 1.0 || throw(ArgumentError("hyperexponential requires cv2 > 1"))
+    T = promote_type(Float64, typeof(mean_dur), typeof(cv2), p_fast === nothing ? Float64 : typeof(p_fast))
+    μ = T(mean_dur)
+    c2 = T(cv2)
     if balanced && p_fast === nothing
-        p1 = 0.5 * (1.0 + sqrt((c2 - 1.0) / (c2 + 1.0)))
-        p2 = 1.0 - p1
-        λ1 = 2.0 * p1 / μ
-        λ2 = 2.0 * p2 / μ
+        p1 = T(0.5) * (one(T) + sqrt((c2 - one(T)) / (c2 + one(T))))
+        p2 = one(T) - p1
+        λ1 = T(2) * p1 / μ
+        λ2 = T(2) * p2 / μ
     else
-        p1_min = (c2 - 1.0) / (c2 + 1.0)
-        p1 = p_fast === nothing ? (0.5 * (1.0 + p1_min) + 0.25 * (1.0 - p1_min)) : Float64(p_fast)
-        p1_min < p1 < 1.0 || throw(ArgumentError("p_fast must lie in ($p1_min, 1) for cv2=$c2"))
-        p2 = 1.0 - p1
-        δ = sqrt((c2 - 1.0) / (2.0 * p1 * p2))
-        λ1 = 1.0 / (μ * (1.0 - δ * p2))
-        λ2 = 1.0 / (μ * (1.0 + δ * p1))
+        p1_min = (c2 - one(T)) / (c2 + one(T))
+        p1 = p_fast === nothing ? (T(0.5) * (one(T) + p1_min) + T(0.25) * (one(T) - p1_min)) : T(p_fast)
+        _primal_val(p1_min) < _primal_val(p1) < 1.0 ||
+            throw(ArgumentError("p_fast must lie in ($(_primal_val(p1_min)), 1) for cv2=$(_primal_val(c2))"))
+        p2 = one(T) - p1
+        δ = sqrt((c2 - one(T)) / (T(2) * p1 * p2))
+        λ1 = one(T) / (μ * (one(T) - δ * p2))
+        λ2 = one(T) / (μ * (one(T) + δ * p1))
     end
-    return PhaseTypeSpec(name, [p1, p2], [-λ1 0.0; 0.0 -λ2])
+    A = T[-λ1 zero(T); zero(T) -λ2]
+    return PhaseTypeSpec(name, T[p1, p2], A)
 end
 
 """
     ph_erlang_mixture(mean_dur, cv2; k=3)
 
 Parallel mixture of two `k`-stage Erlang chains matching `(mean_dur, cv2)` (`cv2 > 1/k`).
+Preserves `ForwardDiff` dual types.
 """
 function ph_erlang_mixture(mean_dur::Real, cv2::Real; k::Int = 3,
-                           name::String = "ErlangMix(k=$k,cv2=$(round(cv2, digits=2)))")
-    μ = Float64(mean_dur)
-    c2 = Float64(cv2)
-    c2 > 1.0 / k || throw(ArgumentError("Erlang($k) mixture requires cv2 > 1/$k"))
-    rhs = (k * c2 - 1.0) / (k + 1.0)
-    p1 = 0.5 * (1.0 + sqrt(rhs / (1.0 + rhs)))
-    p2 = 1.0 - p1
+                           name::String = "ErlangMix(k=$k,cv2=$(round(_primal_val(cv2), digits=2)))")
+    T = promote_type(Float64, typeof(mean_dur), typeof(cv2))
+    μ = T(mean_dur)
+    c2 = T(cv2)
+    _primal_val(c2) > 1.0 / k || throw(ArgumentError("Erlang($k) mixture requires cv2 > 1/$k"))
+    rhs = (T(k) * c2 - one(T)) / T(k + 1)
+    p1 = T(0.5) * (one(T) + sqrt(rhs / (one(T) + rhs)))
+    p2 = one(T) - p1
     δ = sqrt(rhs / (p1 * p2))
-    r1 = k / (μ * (1.0 - δ * p2))
-    r2 = k / (μ * (1.0 + δ * p1))
+    r1 = T(k) / (μ * (one(T) - δ * p2))
+    r2 = T(k) / (μ * (one(T) + δ * p1))
     m = 2 * k
-    A = zeros(Float64, m, m)
+    A = zeros(T, m, m)
     for i in 1:k
         A[i, i] = -r1
         i < k && (A[i, i + 1] = r1)
         A[k + i, k + i] = -r2
         i < k && (A[k + i, k + i + 1] = r2)
     end
-    α = zeros(Float64, m)
+    α = zeros(T, m)
     α[1] = p1
     α[k + 1] = p2
     return PhaseTypeSpec(name, α, A)
@@ -211,13 +277,15 @@ end
     ph_seir(m_E, mean_E, m_I, mean_I)
 
 Erlang-SEIR phase-type model (`m_E` latent stages with `beta_rel = 0` followed by `m_I` infectious stages).
+Preserves `ForwardDiff` dual types.
 """
 function ph_seir(m_E::Int, mean_E::Real, m_I::Int, mean_I::Real;
                  name::String = "SEIR(E=$m_E,I=$m_I)")
+    T = promote_type(Float64, typeof(mean_E), typeof(mean_I))
     m = m_E + m_I
-    rE = m_E / Float64(mean_E)
-    rI = m_I / Float64(mean_I)
-    A = zeros(Float64, m, m)
+    rE = T(m_E) / T(mean_E)
+    rI = T(m_I) / T(mean_I)
+    A = zeros(T, m, m)
     for i in 1:m_E
         A[i, i] = -rE
         A[i, i + 1] = rE
@@ -226,9 +294,9 @@ function ph_seir(m_E::Int, mean_E::Real, m_I::Int, mean_I::Real;
         A[i, i] = -rI
         i < m && (A[i, i + 1] = rI)
     end
-    α = zeros(Float64, m)
-    α[1] = 1.0
-    br = vcat(zeros(Float64, m_E), ones(Float64, m_I))
+    α = zeros(T, m)
+    α[1] = one(T)
+    br = vcat(zeros(T, m_E), ones(T, m_I))
     return PhaseTypeSpec(name, α, A; beta_rel = br)
 end
 
@@ -236,13 +304,34 @@ end
     ph_peaked_shedding(m, mean_dur; peak_frac=0.25, concentration=4.0)
 
 `m`-stage Erlang dwell time with a smooth Beta-shaped infectivity profile across infection stages.
+Preserves `ForwardDiff` dual types.
 """
 function ph_peaked_shedding(m::Int, mean_dur::Real; peak_frac::Real = 0.25, concentration::Real = 4.0,
                             name::String = "Peaked($m)")
-    x = [(k - 0.5) / m for k in 1:m]
-    α_b = 1.0 + Float64(concentration) * Float64(peak_frac)
-    β_b = 1.0 + Float64(concentration) * (1.0 - Float64(peak_frac))
-    br = [xi^(α_b - 1.0) * (1.0 - xi)^(β_b - 1.0) for xi in x]
+    T = promote_type(Float64, typeof(mean_dur), typeof(peak_frac), typeof(concentration))
+    α_b = one(T) + T(concentration) * T(peak_frac)
+    β_b = one(T) + T(concentration) * (one(T) - T(peak_frac))
+    br = T[((k - 0.5) / m)^(α_b - one(T)) * (1.0 - (k - 0.5) / m)^(β_b - one(T)) for k in 1:m]
+    return ph_erlang(m, mean_dur; beta_rel = br, name = name)
+end
+
+"""
+    ph_step_shedding(m, mean_dur, stages, mult; base=1.0, name="StepShedding(\$m)")
+
+`m`-stage Erlang dwell time with piecewise-constant relative infectivity `mult` on stage
+indices `stages` (e.g., `1:2` for early-peaked, `(m-1):m` for late-peaked, or `[1, m]` for
+U-shaped HIV-like shedding) and `base` on all remaining stages. Preserves `ForwardDiff` dual types.
+"""
+function ph_step_shedding(m::Int, mean_dur::Real, stages::AbstractVector{<:Integer},
+                          mult::Real = 4.0; base::Real = 1.0,
+                          name::String = "StepShedding($m)")
+    m >= 1 || throw(ArgumentError("m must be >= 1"))
+    all(s -> 1 <= s <= m, stages) || throw(ArgumentError("stage indices must lie in 1:$m"))
+    T = promote_type(Float64, typeof(mean_dur), typeof(mult), typeof(base))
+    br = fill(T(base), m)
+    for s in stages
+        br[s] = T(mult)
+    end
     return ph_erlang(m, mean_dur; beta_rel = br, name = name)
 end
 
@@ -321,14 +410,14 @@ end
 
 Fast, `ForwardDiff`-compatible forward ODE solver returning `TFGY{T}` for any GLCT [`PhaseTypeSpec`](@ref).
 """
-function solve_glct_tfgy(spec::PhaseTypeSpec, beta0::Real, N_pop::Real,
+function solve_glct_tfgy(spec::PhaseTypeSpec{TS}, beta0::Real, N_pop::Real,
                          u0_S::Real, u0_Y::AbstractVector{<:Real}, u0_R::Real,
                          tspan::Tuple{<:Real,<:Real};
                          mu_nat::Real = 0.0, Lambda_dem::Real = 0.0,
                          seasonal_amp::Real = 0.0, seasonal_omega::Real = 2π / 365.0,
-                         sis::Bool = false, res::Int = 1000, solver = Tsit5())
+                         sis::Bool = false, res::Int = 1000, solver = Tsit5()) where {TS<:Real}
     m = nstages(spec)
-    T = promote_type(Float64, typeof(beta0), typeof(N_pop), typeof(u0_S), eltype(u0_Y), typeof(u0_R),
+    T = promote_type(Float64, TS, typeof(beta0), typeof(N_pop), typeof(u0_S), eltype(u0_Y), typeof(u0_R),
                      typeof(mu_nat), typeof(Lambda_dem), typeof(seasonal_amp), typeof(seasonal_omega))
     α = T.(spec.alpha)
     A = T.(spec.A)
@@ -414,4 +503,212 @@ function solve_glct_tfgy(spec::PhaseTypeSpec, beta0::Real, N_pop::Real,
     end
 
     return TFGY{T}(times_rev, Fs, Gs, Ys, deaths, demes)
+end
+
+"""
+    endemic_glct_tfgy(spec::PhaseTypeSpec, R0::Real, N_pop::Real, mu_nat::Real;
+                      tspan=(0.0, 100.0), res=50, sis=false) -> TFGY{T}
+
+Analytic endemic-equilibrium [`TFGY`](@ref) trajectory for an open-demography GLCT SIR
+(`sis = false`, birth inflow `Λ = mu_nat * N_pop`) or SIS (`sis = true`) epidemic with
+basic reproduction number `R0 > 1`. No ODE solve is required; element type `T` is
+preserved for `ForwardDiff` differentiation.
+"""
+function endemic_glct_tfgy(spec::PhaseTypeSpec{TS}, R0::Real, N_pop::Real, mu_nat::Real;
+                           tspan::Tuple{<:Real,<:Real} = (0.0, 100.0),
+                           res::Int = 50,
+                           sis::Bool = false) where {TS<:Real}
+    _primal_val(R0) > 1.0 || throw(ArgumentError("endemic equilibrium requires R0 > 1 (got $(_primal_val(R0)))"))
+    (!sis && _primal_val(mu_nat) <= 0.0) &&
+        throw(ArgumentError("endemic SIR equilibrium requires mu_nat > 0 (or pass sis=true)"))
+    m = nstages(spec)
+    T = promote_type(Float64, TS, typeof(R0), typeof(N_pop), typeof(mu_nat))
+    α = T.(spec.alpha)
+    A = T.(spec.A)
+    b = T.(spec.b)
+    br = T.(spec.beta_rel)
+    R0_t = T(R0)
+    N_t = T(N_pop)
+    μ = T(mu_nat)
+
+    e_mu = (μ * I - A') \ α
+    β0 = R0_t / dot(br, e_mu)
+    S_star = N_t / R0_t
+    c_star = sis ? ((N_t - S_star) / sum(e_mu)) : (μ * (N_t - S_star))
+    Y_star = c_star .* e_mu
+    D_star = (b .+ μ) .* Y_star
+    F_star = zeros(T, m, m)
+    G_star = zeros(T, m, m)
+    invN = one(T) / N_t
+    @inbounds for k in 1:m
+        fk_base = S_star * invN * β0 * br[k] * Y_star[k]
+        for l in 1:m
+            if !iszero(α[l]) && !iszero(br[k])
+                F_star[k, l] = fk_base * α[l]
+            end
+            if k != l && !iszero(A[k, l])
+                G_star[k, l] = A[k, l] * Y_star[k]
+            end
+        end
+    end
+
+    times_rev = collect(range(Float64(tspan[2]), Float64(tspan[1]); length = max(2, res)))
+    nt = length(times_rev)
+    Fs = [copy(F_star) for _ in 1:nt]
+    Gs = [copy(G_star) for _ in 1:nt]
+    Ys = [copy(Y_star) for _ in 1:nt]
+    deaths = [copy(D_star) for _ in 1:nt]
+    demes = ["Y$k" for k in 1:m]
+    return TFGY{T}(times_rev, Fs, Gs, Ys, deaths, demes)
+end
+
+# Linearly interpolate normalized stage prevalence Y(t)/sum(Y(t)) at each tip sampling time
+function _glct_tip_sample_states(tfgy::TFGY{T}, sample_times::AbstractVector{<:Real}) where {T<:Real}
+    nt_grid = length(tfgy.times)
+    m = length(tfgy.demes)
+    n_tips = length(sample_times)
+    ssts = Matrix{T}(undef, n_tips, m)
+    times = tfgy.times  # descending: times[1] >= ... >= times[end]
+    @inbounds for i in 1:n_tips
+        t_i = Float64(sample_times[i])
+        if t_i >= times[1]
+            y = tfgy.Ys[1]
+            s = sum(y)
+            inv_s = _primal_val(s) > 0.0 ? one(T) / s : one(T) / T(m)
+            for k in 1:m
+                ssts[i, k] = _primal_val(s) > 0.0 ? y[k] * inv_s : inv_s
+            end
+        elseif t_i <= times[nt_grid]
+            y = tfgy.Ys[nt_grid]
+            s = sum(y)
+            inv_s = _primal_val(s) > 0.0 ? one(T) / s : one(T) / T(m)
+            for k in 1:m
+                ssts[i, k] = _primal_val(s) > 0.0 ? y[k] * inv_s : inv_s
+            end
+        else
+            h = clamp(searchsortedlast(times, t_i; rev = true), 1, nt_grid - 1)
+            w = (t_i - times[h + 1]) / (times[h] - times[h + 1])
+            yh = tfgy.Ys[h]
+            yh1 = tfgy.Ys[h + 1]
+            s = zero(T)
+            for k in 1:m
+                val = w * yh[k] + (1.0 - w) * yh1[k]
+                ssts[i, k] = val
+                s += val
+            end
+            if _primal_val(s) > 0.0
+                inv_s = one(T) / s
+                for k in 1:m
+                    ssts[i, k] *= inv_s
+                end
+            else
+                inv_m = one(T) / T(m)
+                for k in 1:m
+                    ssts[i, k] = inv_m
+                end
+            end
+        end
+    end
+    return ssts
+end
+
+"""
+    glct_mascot_loglik(tree_or_bdt, spec::PhaseTypeSpec, beta0::Real;
+                       N_pop, I0=1.0, u0_S=nothing, u0_Y=nothing, u0_R=0.0,
+                       t0=0.0, t_end=nothing, seed=:stable,
+                       sampleStates=nothing, likelihood=:MASCOT,
+                       finite_sample_F=true, res=400, solver=Tsit5(),
+                       mu_nat=0.0, Lambda_dem=0.0, sis=false,
+                       seasonal_amp=0.0, seasonal_omega=2π/365.0,
+                       timeOfOriginBoundaryCondition=false,
+                       rtol=1e-9, atol=1e-11,
+                       eventTimes=nothing, extantAtEvent_list=nothing, nodesAtHeight=nothing)
+
+One-call `ForwardDiff`-compatible structured coalescent log-likelihood for any GLCT
+[`PhaseTypeSpec`](@ref). Automatically constructs `u0_Y` from the stable stage distribution
+(or entry vector `spec.alpha` when `seed == :entry`), solves the forward GLCT epidemic via
+[`solve_glct_tfgy`](@ref), builds unobserved-stage tip `sampleStates` proportional to
+`Y(t_tip) / sum(Y(t_tip))` (unless supplied explicitly), and evaluates
+[`colik_pik_fgy`](@ref) with `likelihood = :MASCOT` and `finite_sample_F = true`.
+
+Also supports a closure convenience overload:
+    glct_mascot_loglik(tree_or_bdt, spec_fn, θ; kwargs...)
+where `spec_fn(θ)` returns `(spec, beta0)` (or `(spec, beta0, I0)`), ready for
+`ForwardDiff.gradient(θ -> glct_mascot_loglik(bdt, spec_fn, θ; N_pop=...), θ)`.
+"""
+function glct_mascot_loglik(bdt::DatedTree, spec::PhaseTypeSpec{TS}, beta0::Real;
+                            N_pop::Real,
+                            I0::Real = 1.0,
+                            u0_S::Union{Nothing,Real} = nothing,
+                            u0_Y::Union{Nothing,AbstractVector{<:Real}} = nothing,
+                            u0_R::Real = 0.0,
+                            t0::Real = 0.0,
+                            t_end::Union{Nothing,Real} = nothing,
+                            seed::Symbol = :stable,
+                            sampleStates::Union{Nothing,AbstractMatrix{<:Real}} = nothing,
+                            likelihood::Symbol = :MASCOT,
+                            finite_sample_F::Bool = true,
+                            res::Int = 400,
+                            solver = Tsit5(),
+                            mu_nat::Real = 0.0,
+                            Lambda_dem::Real = 0.0,
+                            sis::Bool = false,
+                            seasonal_amp::Real = 0.0,
+                            seasonal_omega::Real = 2π / 365.0,
+                            timeOfOriginBoundaryCondition::Bool = false,
+                            rtol::Real = 1e-9,
+                            atol::Real = 1e-11,
+                            eventTimes = nothing,
+                            extantAtEvent_list = nothing,
+                            nodesAtHeight = nothing) where {TS<:Real}
+    T_end = t_end === nothing ? bdt.maxSampleTime : Float64(t_end)
+    T = promote_type(Float64, TS, typeof(beta0), typeof(N_pop), typeof(I0), typeof(u0_R),
+                     typeof(mu_nat), typeof(Lambda_dem))
+    y0 = if u0_Y !== nothing
+        T.(u0_Y)
+    elseif seed === :stable
+        r_est = exact_growth_rate(spec, beta0; mu = mu_nat)
+        v = stable_stage_distribution(spec, max(0.0, r_est); mu = mu_nat)
+        T(I0) .* T.(v)
+    elseif seed === :entry
+        T(I0) .* T.(spec.alpha)
+    else
+        throw(ArgumentError("seed must be :stable or :entry (got :$seed)"))
+    end
+    S0 = u0_S === nothing ? (T(N_pop) - sum(y0) - T(u0_R)) : T(u0_S)
+
+    tf = solve_glct_tfgy(spec, beta0, N_pop, S0, y0, u0_R, (Float64(t0), T_end);
+                         mu_nat = mu_nat, Lambda_dem = Lambda_dem,
+                         seasonal_amp = seasonal_amp, seasonal_omega = seasonal_omega,
+                         sis = sis, res = res, solver = solver)
+    ssts = sampleStates === nothing ? _glct_tip_sample_states(tf, bdt.sampleTimes) : sampleStates
+    return colik_pik_fgy(bdt, tf;
+                         likelihood = likelihood,
+                         sampleStates = ssts,
+                         finite_sample_F = finite_sample_F,
+                         timeOfOriginBoundaryCondition = timeOfOriginBoundaryCondition,
+                         rtol = rtol, atol = atol,
+                         eventTimes = eventTimes,
+                         extantAtEvent_list = extantAtEvent_list,
+                         nodesAtHeight = nodesAtHeight)
+end
+
+function glct_mascot_loglik(tree::PhyloTree, spec::PhaseTypeSpec, beta0::Real; kwargs...)
+    m = nstages(spec)
+    bdt = DatedTree(tree; demes = ["Y$k" for k in 1:m])
+    return glct_mascot_loglik(bdt, spec, beta0; kwargs...)
+end
+
+function glct_mascot_loglik(tree_or_bdt::Union{DatedTree,PhyloTree}, spec_fn::Function,
+                            θ::AbstractVector{<:Real}; kwargs...)
+    res_fn = spec_fn(θ)
+    if length(res_fn) == 2
+        spec, beta0 = res_fn
+        return glct_mascot_loglik(tree_or_bdt, spec, beta0; kwargs...)
+    elseif length(res_fn) == 3
+        spec, beta0, I0_val = res_fn
+        return glct_mascot_loglik(tree_or_bdt, spec, beta0; kwargs..., I0 = I0_val)
+    else
+        throw(ArgumentError("spec_fn(θ) must return (spec, beta0) or (spec, beta0, I0)"))
+    end
 end
