@@ -65,6 +65,8 @@ function build_fsmarkov_guide(
         pres = isempty(ev.chillins) ? zeros(Float64, m, 0) : probs[:, ev.chillins]
         present_list[idx] = copy(pres)
 
+        ev.type == MGP_EPOCH && continue
+
         if ev.deme_hint > 0 && ev.deme_hint <= m
             probs[:, ev.parlin] .= 0.0
             probs[ev.deme_hint, ev.parlin] = 1.0

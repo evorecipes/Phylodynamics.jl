@@ -419,3 +419,87 @@ function make_seir_model(; destruct_to_R::Bool=false)
         name="Catalyst_SEIR",
     )
 end
+
+"""
+    SkylineSchedule
+
+Piecewise-constant epoch schedule of model parameter vectors over `K` epochs separated
+by strictly increasing `change_times` (`length == K - 1`). Epoch `1` covers
+`t < change_times[1]`, epoch `k` covers `change_times[k-1] <= t < change_times[k]`,
+and epoch `K` covers `t >= change_times[K-1]`.
+"""
+struct SkylineSchedule
+    change_times::Vector{Float64}
+    epoch_params::Vector{Vector{Float64}}
+end
+
+function SkylineSchedule(model::StochasticPhyloModel, change_times::AbstractVector{<:Real},
+                         epoch_params::AbstractVector)
+    ct = Float64.(change_times)
+    issorted(ct; lt=<=) || throw(ArgumentError("SkylineSchedule change_times must be strictly increasing"))
+    length(epoch_params) == length(ct) + 1 ||
+        throw(ArgumentError("SkylineSchedule requires length(epoch_params) == length(change_times) + 1"))
+    pvecs = [p isa Vector{Float64} ? copy(p) : pack_params(model, p) for p in epoch_params]
+    return SkylineSchedule(ct, pvecs)
+end
+
+@inline function skyline_params_at(sk::SkylineSchedule, t::Float64)::Vector{Float64}
+    # Find first change_time strictly greater than t + 1e-12
+    idx = 1
+    @inbounds for ct in sk.change_times
+        if t + 1e-12 >= ct
+            idx += 1
+        else
+            break
+        end
+    end
+    return @inbounds sk.epoch_params[idx]
+end
+
+"""
+    CaseCountData(t_edges, counts; reporting_rate=1.0, reporting_param=nothing,
+                  obs_model=:poisson, dispersion=10.0, count_role=ROLE_TRANSMISSION)
+
+Binned epidemiological case-count / incidence surveillance series for joint
+phylogeny + incidence particle filtering (EpiFusion / TimTam-style data fusion).
+- `t_edges`: strictly increasing bin edges `[t_0, t_1, ..., t_B]` (`length == B + 1`).
+- `counts`: nonnegative integer observed counts `[y_1, ..., y_B]` (`length == B`).
+- `reporting_rate`: fixed reporting probability `p_rep > 0` (overridden by `reporting_param` if supplied).
+- `obs_model`: `:poisson` or `:negbin` (Negative Binomial with dispersion `dispersion`).
+- `count_role`: `ROLE_TRANSMISSION` (new infections) or `ROLE_REMOVAL` (recoveries/detections).
+"""
+struct CaseCountData
+    t_edges::Vector{Float64}
+    counts::Vector{Int}
+    reporting_rate::Float64
+    reporting_param_idx::Int
+    obs_model::Symbol
+    dispersion::Float64
+    count_role::ReactionRole
+end
+
+function CaseCountData(t_edges::AbstractVector{<:Real}, counts::AbstractVector{<:Integer};
+                       reporting_rate::Real=1.0,
+                       reporting_param::Union{Nothing,Symbol}=nothing,
+                       model::Union{Nothing,StochasticPhyloModel}=nothing,
+                       obs_model::Symbol=:poisson,
+                       dispersion::Real=10.0,
+                       count_role::ReactionRole=ROLE_TRANSMISSION)
+    edges = Float64.(t_edges)
+    cnts = Int.(counts)
+    length(edges) == length(cnts) + 1 ||
+        throw(ArgumentError("length(t_edges) must equal length(counts) + 1"))
+    issorted(edges; lt=<=) || throw(ArgumentError("t_edges must be strictly increasing"))
+    all(>=(0), cnts) || throw(ArgumentError("counts must be nonnegative"))
+    obs_model in (:poisson, :negbin) || throw(ArgumentError("obs_model must be :poisson or :negbin"))
+    Float64(dispersion) > 0.0 || throw(ArgumentError("dispersion must be positive"))
+    Float64(reporting_rate) > 0.0 || throw(ArgumentError("reporting_rate must be positive"))
+    rp_idx = 0
+    if reporting_param !== nothing
+        model !== nothing || throw(ArgumentError("`model` must be supplied when `reporting_param` is set"))
+        idx = findfirst(==(reporting_param), model.param_names)
+        idx !== nothing || throw(ArgumentError("reporting_param :$reporting_param not found in model.param_names"))
+        rp_idx = idx
+    end
+    return CaseCountData(edges, cnts, Float64(reporting_rate), rp_idx, obs_model, Float64(dispersion), count_role)
+end

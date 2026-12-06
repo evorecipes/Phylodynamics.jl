@@ -57,9 +57,19 @@ mutable struct StochasticPhyloLogLik{RNG<:AbstractRNG}
     model::StochasticPhyloModel
     tree::MGPTree
     u0::Vector{Float64}
+    u0_buf::Vector{Float64}
+    u0_idx::Vector{Int}
+    susceptible_idx::Int
+    total_u0::Float64
+    infer_t0::Bool
+    t0_ref::Float64
     base_pvec::Vector{Float64}
     infer_idx::Vector{Int}
     pvec_buf::Vector{Float64}
+    skyline::Union{Nothing, SkylineSchedule}
+    skyline_buf::Union{Nothing, SkylineSchedule}
+    rho_pulses::Union{Nothing, Vector{RhoSamplePulse}}
+    case_data::Union{Nothing, CaseCountData}
     workspace::RBParticleFilterWorkspace
     noise::Union{Nothing, PFNoise}
     Np::Int
@@ -83,6 +93,13 @@ function StochasticPhyloLogLik(
     u0,
     fixed_params::NamedTuple,
     infer_params::Vector{Symbol};
+    u0_params::Vector{Symbol}=Symbol[],
+    susceptible_species::Union{Nothing, Symbol}=nothing,
+    infer_t0::Bool=false,
+    t0_ref::Union{Nothing, Real}=nothing,
+    skyline::Union{Nothing, SkylineSchedule}=nothing,
+    rho_pulses::Union{Nothing, Vector{RhoSamplePulse}}=nothing,
+    case_data::Union{Nothing, CaseCountData}=nothing,
     Np::Int=64,
     mode::Symbol=:hybrid,
     hybrid_threshold::Float64=25.0,
@@ -99,18 +116,44 @@ function StochasticPhyloLogLik(
     rng::AbstractRNG=Random.default_rng(),
 )
     u0_f = u0 isa AbstractVector ? Float64.(u0) : pack_state(model, u0)
+    sp_map = Dict{Symbol, Int}(nm => i for (i, nm) in enumerate(model.species_names))
+    u0_idx = [haskey(sp_map, s) ? sp_map[s] : throw(ArgumentError("u0_param :$s not in model.species_names")) for s in u0_params]
+    susc_idx = if isnothing(susceptible_species)
+        0
+    else
+        haskey(sp_map, susceptible_species) || throw(ArgumentError("susceptible_species :$susceptible_species not in model.species_names"))
+        sp_map[susceptible_species]
+    end
+    total_u0 = sum(u0_f)
+
+    extra_times = _collect_extra_epoch_times(skyline, rho_pulses, case_data)
+    tree_eff = isempty(extra_times) ? tree : inject_epoch_events(tree, extra_times)
+
+    earliest_nonroot = tree_eff.tf
+    for ev in tree_eff.events
+        if ev.type != MGP_ROOT && ev.tbeg < earliest_nonroot
+            earliest_nonroot = ev.tbeg
+        end
+    end
+    t0_ref_val = isnothing(t0_ref) ? earliest_nonroot : Float64(t0_ref)
+    if infer_t0 && t0_ref_val > earliest_nonroot + 1e-12
+        throw(ArgumentError("t0_ref ($t0_ref_val) cannot exceed earliest non-root event time ($earliest_nonroot)"))
+    end
+
     base_pv = pack_params(model, fixed_params)
     p_map = Dict{Symbol, Int}(nm => i for (i, nm) in enumerate(model.param_names))
     infer_idx = [p_map[s] for s in infer_params]
-    ws = RBParticleFilterWorkspace(model, tree, Np)
+    sk_buf = isnothing(skyline) ? nothing : SkylineSchedule(copy(skyline.change_times), [copy(ep) for ep in skyline.epoch_params])
+    extra_ev_cap = infer_t0 ? count(t -> t <= tree_eff.t0 + 1e-10, unique(extra_times)) : 0
+    ws = RBParticleFilterWorkspace(model, tree_eff, Np; extra_ev_cap=extra_ev_cap)
     # Size CRN noise substeps accurately for both fixed n_cle_substeps > 0 and adaptive dt_max (n_cle_substeps == 0)
     n_sub_noise = if n_cle_substeps > 0
         n_cle_substeps
-    elseif isempty(tree.events)
+    elseif isempty(tree_eff.events)
         1
     else
         max_sub = 1
-        for ev in tree.events
+        for ev in tree_eff.events
             dt_ev = ev.tend - ev.tbeg
             if dt_ev > 0.0
                 ns = max(1, ceil(Int, dt_ev / dt_max))
@@ -122,10 +165,13 @@ function StochasticPhyloLogLik(
     has_ψ = any(k -> model.ψ_param_idx[k] > 0 && (base_pv[model.ψ_param_idx[k]] > 0.0 || model.ψ_param_idx[k] in infer_idx), 1:model.n_demes)
     has_χ = any(k -> model.χ_param_idx[k] > 0 && (base_pv[model.χ_param_idx[k]] > 0.0 || model.χ_param_idx[k] in infer_idx), 1:model.n_demes)
     need_br = (model.n_demes > 1) || (has_ψ && has_χ)
-    nz = use_crn ? PFNoise(Np, length(tree.events), length(model.reactions), n_sub_noise;
+    nz = use_crn ? PFNoise(Np, length(tree_eff.events) + extra_ev_cap, length(model.reactions), n_sub_noise;
                            need_branch=need_br, rng=rng) : nothing
     return StochasticPhyloLogLik(
-        model, tree, u0_f, base_pv, infer_idx, copy(base_pv),
+        model, tree_eff, u0_f, copy(u0_f), u0_idx, susc_idx, total_u0,
+        infer_t0, t0_ref_val,
+        base_pv, infer_idx, copy(base_pv),
+        skyline, sk_buf, rho_pulses, case_data,
         ws, nz, Np, mode, hybrid_threshold, twist_strength, dt_max,
         n_cle_substeps, resample_threshold, resample_events, sort_resample, sort_mode, sort_scale, parallel, rng,
     )
@@ -145,12 +191,57 @@ function StochasticPhyloLogLik(
 end
 
 function (obj::StochasticPhyloLogLik)(θ_log::AbstractVector{<:Real}; noise::Union{Nothing, PFNoise}=obj.noise)::Float64
+    n_p = length(obj.infer_idx)
+    n_u = length(obj.u0_idx)
+    expected_d = n_p + n_u + (obj.infer_t0 ? 1 : 0)
+    length(θ_log) == expected_d ||
+        throw(DimensionMismatch("Expected θ_log of length $expected_d, got $(length(θ_log))"))
+
     copyto!(obj.pvec_buf, obj.base_pvec)
-    @inbounds for j in eachindex(obj.infer_idx)
+    @inbounds for j in 1:n_p
         obj.pvec_buf[obj.infer_idx[j]] = exp(Float64(θ_log[j]))
     end
+
+    sk_use = obj.skyline_buf
+    if !isnothing(obj.skyline) && !isnothing(sk_use)
+        for ei in eachindex(obj.skyline.epoch_params)
+            copyto!(sk_use.epoch_params[ei], obj.skyline.epoch_params[ei])
+            @inbounds for j in 1:n_p
+                sk_use.epoch_params[ei][obj.infer_idx[j]] = obj.pvec_buf[obj.infer_idx[j]]
+            end
+        end
+    end
+
+    copyto!(obj.u0_buf, obj.u0)
+    if n_u > 0
+        @inbounds for j in 1:n_u
+            val = exp(Float64(θ_log[n_p + j]))
+            # Round to integer for exact_jump mode when no CLE is used? Keep Float64 for CLE/hybrid, round only if exact_jump
+            obj.u0_buf[obj.u0_idx[j]] = (obj.mode === :exact_jump) ? max(1.0, round(val)) : val
+        end
+        if obj.susceptible_idx > 0
+            s_other = 0.0
+            @inbounds for si in eachindex(obj.u0_buf)
+                si == obj.susceptible_idx && continue
+                s_other += obj.u0_buf[si]
+            end
+            s_rem = obj.total_u0 - s_other
+            s_rem >= 0.0 || return -Inf
+            obj.u0_buf[obj.susceptible_idx] = s_rem
+        end
+    end
+
+    tree_use = if obj.infer_t0
+        dt0 = exp(Float64(θ_log[end]))
+        new_t0 = obj.t0_ref - dt0
+        isfinite(new_t0) || return -Inf
+        shift_tree_t0(obj.tree, new_t0)
+    else
+        obj.tree
+    end
+
     res = run_rb_pf(
-        obj.model, obj.tree, obj.u0, obj.pvec_buf;
+        obj.model, tree_use, obj.u0_buf, obj.pvec_buf;
         Np=obj.Np, mode=obj.mode, hybrid_threshold=obj.hybrid_threshold,
         twist_strength=obj.twist_strength, dt_max=obj.dt_max,
         n_cle_substeps=obj.n_cle_substeps,
@@ -161,6 +252,9 @@ function (obj::StochasticPhyloLogLik)(θ_log::AbstractVector{<:Real}; noise::Uni
         sort_scale=obj.sort_scale,
         parallel=obj.parallel,
         record_ess=false,
+        skyline=sk_use,
+        rho_pulses=obj.rho_pulses,
+        case_data=obj.case_data,
         noise=noise,
         workspace=obj.workspace,
         rng=obj.rng,
@@ -288,6 +382,13 @@ function run_cpm_pmmh(
     infer_params::Vector{Symbol},
     init_vals::Vector{Float64},
     log_prior_fn::Function;
+    u0_params::Vector{Symbol}=Symbol[],
+    susceptible_species::Union{Nothing, Symbol}=nothing,
+    infer_t0::Bool=false,
+    t0_ref::Union{Nothing, Real}=nothing,
+    skyline::Union{Nothing, SkylineSchedule}=nothing,
+    rho_pulses::Union{Nothing, Vector{RhoSamplePulse}}=nothing,
+    case_data::Union{Nothing, CaseCountData}=nothing,
     n_iter::Int=400,
     burnin::Int=100,
     Np::Int=64,
@@ -311,7 +412,16 @@ function run_cpm_pmmh(
     rng::AbstractRNG=Random.default_rng(),
 )
     t_start = time_ns()
-    d = length(infer_params)
+    all_param_names = copy(infer_params)
+    for sp in u0_params
+        push!(all_param_names, Symbol(string(sp) * "_0"))
+    end
+    if infer_t0
+        push!(all_param_names, :dt0)
+    end
+    d = length(all_param_names)
+    length(init_vals) == d ||
+        throw(DimensionMismatch("length(init_vals)=$(length(init_vals)) != total inferred parameters $d ($all_param_names)"))
 
     L_prop = if !isnothing(proposal_cov)
         Matrix{Float64}(cholesky(Symmetric(proposal_cov)).L)
@@ -327,6 +437,13 @@ function run_cpm_pmmh(
     # CPM-PMMH (ρ>0) target the exact same discretized posterior!
     ll_obj = StochasticPhyloLogLik(
         model, tree, u0, fixed_params, infer_params;
+        u0_params=u0_params,
+        susceptible_species=susceptible_species,
+        infer_t0=infer_t0,
+        t0_ref=t0_ref,
+        skyline=skyline,
+        rho_pulses=rho_pulses,
+        case_data=case_data,
         Np=Np, mode=mode, hybrid_threshold=hybrid_threshold,
         twist_strength=twist_strength, dt_max=dt_max,
         n_cle_substeps=n_cle_substeps,
@@ -444,7 +561,7 @@ function run_cpm_pmmh(
 
     return PMMHResult(
         chain, log_chain, ll_trace, lp_trace, accepted,
-        acc_rate, iat, ess, ess_sec, rt_sec, infer_params, ρ, Np, n_stage2_evals,
+        acc_rate, iat, ess, ess_sec, rt_sec, all_param_names, ρ, Np, n_stage2_evals,
     )
 end
 

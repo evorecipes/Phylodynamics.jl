@@ -668,4 +668,160 @@ end
         @test isapprox(mean(res_da.chain[101:500, 1]), ex_mean; atol=0.45 * ex_sd)
     end
 
+    @testset "8e. Milestone 5: Skyline, Rho-Sampling, Case-Count Fusion & (u0, t0) Inference" begin
+        lbdp_m = make_lbdp_model()
+
+        # Helper: exact piecewise-constant LBDP Riccati oracle (supports skyline & terminal rho-pulse)
+        function _exact_skyline_lbdp_ll(tree::MGPTree, sk::SkylineSchedule, n0::Int; rho_tf::Float64=0.0)
+            t0 = tree.t0; tf = tree.tf
+            # Integrate (G, H) backwards from tf down to t0 with RK4 across all breakpoints
+            breaks = sort!(unique(vcat([t0, tf], [ct for ct in sk.change_times if t0 < ct < tf],
+                                       [ev.tbeg for ev in tree.events if t0 <= ev.tbeg <= tf])))
+            G_at = Dict{Float64, Float64}(tf => 1.0 - rho_tf)
+            H_at = Dict{Float64, Float64}(tf => 1.0)
+            G = 1.0 - rho_tf
+            H = 1.0
+            for idx in length(breaks):-1:2
+                t_hi = breaks[idx]; t_lo = breaks[idx - 1]
+                t_mid = 0.5 * (t_lo + t_hi)
+                pv = skyline_params_at(sk, t_mid)
+                λ, μ, ψ, χ = pv[1], pv[2], pv[3], pv[4]
+                tot = λ + μ + ψ + χ
+                n_steps = max(40, ceil(Int, 200 * (t_hi - t_lo)))
+                h = (t_lo - t_hi) / n_steps # negative step backwards
+                fG(g) = tot * g - λ * g * g - μ
+                fH(g, hh) = (tot - 2.0 * λ * g) * hh
+                for _ in 1:n_steps
+                    k1G = fG(G); k1H = fH(G, H)
+                    G2 = G + 0.5 * h * k1G; H2 = H + 0.5 * h * k1H
+                    k2G = fG(G2); k2H = fH(G2, H2)
+                    G3 = G + 0.5 * h * k2G; H3 = H + 0.5 * h * k2H
+                    k3G = fG(G3); k3H = fH(G3, H3)
+                    G4 = G + h * k3G; H4 = H + h * k3H
+                    k4G = fG(G4); k4H = fH(G4, H4)
+                    G += (h / 6.0) * (k1G + 2.0 * k2G + 2.0 * k3G + k4G)
+                    H += (h / 6.0) * (k1H + 2.0 * k2H + 2.0 * k3H + k4H)
+                end
+                G_at[t_lo] = G
+                H_at[t_lo] = H
+            end
+            nrt = count(ev -> ev.type == MGP_ROOT, tree.events)
+            ll = sum(log.(Float64.(n0 - nrt + 1:n0))) + (n0 - nrt) * log(G_at[t0]) + nrt * log(H_at[t0])
+            for ev in tree.events
+                if ev.type == MGP_BRANCH
+                    pv = skyline_params_at(sk, ev.tbeg)
+                    ll += log(2.0 * pv[1] * H_at[ev.tbeg])
+                elseif ev.type == MGP_TERMINAL_SAMPLE
+                    if rho_tf > 0.0 && abs(ev.tbeg - tf) <= 1e-9
+                        ll += log(rho_tf / H_at[ev.tbeg])
+                    else
+                        pv = skyline_params_at(sk, ev.tbeg)
+                        ll += log((pv[3] * G_at[ev.tbeg] + pv[4]) / H_at[ev.tbeg])
+                    end
+                end
+            end
+            return ll
+        end
+
+        # 1. SkylineSchedule: constant parity & 2-epoch LBDP exact Riccati verification
+        t_sky = parse_mgp_newick("([&&PhyloPOMP type=sample]:0.6,[&&PhyloPOMP type=sample]:1.0)[&&PhyloPOMP type=node]:0.4;"; t0=0.0, time=1.4)
+        sk_const = SkylineSchedule(lbdp_m, [0.7], [(λ=1.8, μ=0.8, ψ=0.5, χ=0.2), (λ=1.8, μ=0.8, ψ=0.5, χ=0.2)])
+        ll_const_ex, _ = lbdp_exact(t_sky; λ=1.8, μ=0.8, ψ=0.5, χ=0.2, n0=6)
+        @test isapprox(_exact_skyline_lbdp_ll(t_sky, sk_const, 6), ll_const_ex; atol=1e-9)
+
+        sk_2ep = SkylineSchedule(lbdp_m, [0.7], [(λ=2.6, μ=0.5, ψ=0.3, χ=0.2), (λ=0.9, μ=1.4, ψ=0.7, χ=0.3)])
+        ll_2ep_ex = _exact_skyline_lbdp_ll(t_sky, sk_2ep, 6)
+        st_sky = _spf_ratio_stats([run_rb_pf(lbdp_m, t_sky, [6.0]; skyline=sk_2ep, Np=300,
+                                             mode=:exact_jump, twist_strength=0.5, rng=StableRNG(8600 + r)).loglik for r in 1:24], ll_2ep_ex)
+        @test isapprox(st_sky.mean_ratio, 1.0; atol=max(0.08, 3.5 * st_sky.se_ratio))
+
+        # 2. Contemporaneous RhoSamplePulse exact checks (non-destructive, destructive, multi-pulse, zero-tip, BD+rho)
+        t_3sim = parse_mgp_newick("[&&PhyloPOMP type=sample]:1.0;[&&PhyloPOMP type=sample]:1.0;[&&PhyloPOMP type=sample]:1.0;"; t0=0.0, time=1.0)
+        p_zero = (λ=0.0, μ=0.0, ψ=0.0, χ=0.0)
+        ll_3sim_ex = log(6.0 * 5.0 * 4.0) + 3.0 * log(0.4) + 3.0 * log(0.6)
+        res_rho_nd = run_rb_pf(lbdp_m, t_3sim, [6.0], p_zero; Np=16, mode=:exact_jump,
+                               rho_pulses=[RhoSamplePulse(1.0, 0.4; destructive=false)], rng=StableRNG(8630))
+        res_rho_d  = run_rb_pf(lbdp_m, t_3sim, [6.0], p_zero; Np=16, mode=:exact_jump,
+                               rho_pulses=[RhoSamplePulse(1.0, 0.4; destructive=true)], rng=StableRNG(8631))
+        @test isapprox(res_rho_nd.loglik, ll_3sim_ex; atol=1e-12)
+        @test isapprox(res_rho_d.loglik, ll_3sim_ex; atol=1e-12)
+
+        # Two sequential pulses at t1=0.5 and t2=1.0 (distinguishes destructive vs non-destructive)
+        t_2p = parse_mgp_newick("[&&PhyloPOMP type=sample]:0.5;[&&PhyloPOMP type=sample]:1.0;"; t0=0.0, time=1.0)
+        res_2p_d = run_rb_pf(lbdp_m, t_2p, [5.0], p_zero; Np=16, mode=:exact_jump,
+                             rho_pulses=[RhoSamplePulse(0.5, 0.3; destructive=true), RhoSamplePulse(1.0, 0.5; destructive=true)],
+                             rng=StableRNG(8632))
+        res_2p_nd = run_rb_pf(lbdp_m, t_2p, [5.0], p_zero; Np=16, mode=:exact_jump,
+                              rho_pulses=[RhoSamplePulse(0.5, 0.3; destructive=false), RhoSamplePulse(1.0, 0.5; destructive=false)],
+                              rng=StableRNG(8633))
+        @test isapprox(res_2p_d.loglik, log(5.0 * 4.0) + log(0.3) + 4.0 * log(0.7) + log(0.5) + 3.0 * log(0.5); atol=1e-12)
+        @test isapprox(res_2p_nd.loglik, log(4.0 * 5.0) + log(0.3) + 4.0 * log(0.7) + log(0.5) + 4.0 * log(0.5); atol=1e-12)
+
+        # Zero-tip pulse inside (t0, tf) and at tf
+        res_0p = run_rb_pf(lbdp_m, t_2p, [5.0], p_zero; Np=16, mode=:exact_jump,
+                           rho_pulses=[RhoSamplePulse(0.25, 0.2; destructive=false),
+                                       RhoSamplePulse(0.5, 0.3; destructive=true),
+                                       RhoSamplePulse(1.0, 0.5; destructive=true)],
+                           rng=StableRNG(8634))
+        @test isapprox(res_0p.loglik, 5.0 * log(0.8) + log(5.0 * 4.0) + log(0.3) + 4.0 * log(0.7) + log(0.5) + 3.0 * log(0.5); atol=1e-12)
+
+        # Birth-death + contemporaneous rho-sampling at tf vs exact Riccati oracle
+        t_bdrho = parse_mgp_newick("([&&PhyloPOMP type=sample]:0.6,[&&PhyloPOMP type=sample]:0.6)[&&PhyloPOMP type=node]:0.4;"; t0=0.0, time=1.0)
+        sk_bdrho = SkylineSchedule(lbdp_m, Float64[], [(λ=1.5, μ=0.5, ψ=0.0, χ=0.0)])
+        ll_bdrho_ex = _exact_skyline_lbdp_ll(t_bdrho, sk_bdrho, 4; rho_tf=0.45)
+        st_bdrho = _spf_ratio_stats([run_rb_pf(lbdp_m, t_bdrho, [4.0], (λ=1.5, μ=0.5, ψ=0.0, χ=0.0);
+                                               rho_pulses=[RhoSamplePulse(1.0, 0.45; destructive=true)],
+                                               Np=300, mode=:exact_jump, rng=StableRNG(8640 + r)).loglik for r in 1:24], ll_bdrho_ex)
+        @test isapprox(st_bdrho.mean_ratio, 1.0; atol=max(0.08, 3.5 * st_bdrho.se_ratio))
+
+        # 3. Epidemiological CaseCountData fusion (Poisson & NegBin, exact_jump & CLE)
+        sir_m = make_sir_model()
+        t_cc = parse_mgp_newick("(([&&PhyloPOMP type=sample]:0.8,[&&PhyloPOMP type=sample]:1.0)[&&PhyloPOMP type=node]:0.5,[&&PhyloPOMP type=sample]:1.2)[&&PhyloPOMP type=node]:0.3;"; t0=0.0, time=2.0)
+        u0_cc = (S=950.0, I=50.0, R=0.0)
+        p_cc = (β=1.2, γ=0.4, ω=0.0, ψ=0.0, χ=0.02, pop=1000.0)
+        # Expected new infections on [0,1) ~ 60-80, on [1,2) ~ 120-160 with reporting_rate=0.5 -> ~35, 70
+        cc_good_p = CaseCountData([0.0, 1.0, 2.0], [35, 70]; reporting_rate=0.5, obs_model=:poisson)
+        cc_bad_p  = CaseCountData([0.0, 1.0, 2.0], [400, 500]; reporting_rate=0.5, obs_model=:poisson)
+        cc_good_nb = CaseCountData([0.0, 1.0, 2.0], [35, 70]; reporting_rate=0.5, obs_model=:negbin, dispersion=8.0)
+        ll_cc_good_ej = run_rb_pf(sir_m, t_cc, u0_cc, p_cc; Np=128, mode=:exact_jump, case_data=cc_good_p, rng=StableRNG(8670)).loglik
+        ll_cc_bad_ej  = run_rb_pf(sir_m, t_cc, u0_cc, p_cc; Np=128, mode=:exact_jump, case_data=cc_bad_p, rng=StableRNG(8671)).loglik
+        ll_cc_good_cle = run_rb_pf(sir_m, t_cc, u0_cc, p_cc; Np=128, mode=:cle, n_cle_substeps=4, case_data=cc_good_p, rng=StableRNG(8672)).loglik
+        ll_cc_bad_cle  = run_rb_pf(sir_m, t_cc, u0_cc, p_cc; Np=128, mode=:cle, n_cle_substeps=4, case_data=cc_bad_p, rng=StableRNG(8673)).loglik
+        ll_cc_nb       = run_rb_pf(sir_m, t_cc, u0_cc, p_cc; Np=128, mode=:cle, n_cle_substeps=4, case_data=cc_good_nb, rng=StableRNG(8674)).loglik
+        @test isfinite(ll_cc_good_ej) && isfinite(ll_cc_bad_ej) && (ll_cc_good_ej > ll_cc_bad_ej + 50.0)
+        @test isfinite(ll_cc_good_cle) && isfinite(ll_cc_bad_cle) && (ll_cc_good_cle > ll_cc_bad_cle + 50.0)
+        @test isfinite(ll_cc_nb)
+
+        # 4. Joint (rate, u0, t0) inference via StochasticPhyloLogLik & run_cpm_pmmh
+        t_sh = shift_tree_t0(t_sky, -0.5)
+        @test isapprox(t_sh.t0, -0.5; atol=1e-12)
+        @test isapprox(t_sh.events[1].tbeg, -0.5; atol=1e-12)
+        @test isapprox(t_sh.events[1].tend, t_sky.events[1].tend; atol=1e-12)
+
+        ll_u0t0 = StochasticPhyloLogLik(
+            sir_m, t_cc, u0_cc, (γ=0.4, ω=0.0, ψ=0.0, χ=0.02, pop=1000.0), [:β];
+            u0_params=[:I], susceptible_species=:S, infer_t0=true,
+            case_data=cc_good_nb, Np=48, mode=:cle, n_cle_substeps=4, use_crn=true, rng=StableRNG(8680),
+        )
+        # θ_log = [log(β), log(I0), log(t0_ref - t0)]; t0_ref = 0.3, so dt0 = 0.3 => t0 = 0.0
+        ll_val_u0t0 = ll_u0t0([log(1.2), log(50.0), log(0.3)])
+        @test isfinite(ll_val_u0t0)
+        @test isapprox(sum(ll_u0t0.u0_buf), 1000.0; atol=1e-9)
+
+        prior_u0t0 = θ -> logpdf(LogNormal(log(1.2), 0.3), θ[1]) +
+                          logpdf(LogNormal(log(50.0), 0.3), θ[2]) +
+                          logpdf(LogNormal(log(0.3), 0.3), θ[3])
+        res_u0t0 = run_cpm_pmmh(
+            sir_m, t_cc, u0_cc, (γ=0.4, ω=0.0, ψ=0.0, χ=0.02, pop=1000.0), [:β],
+            [1.2, 50.0, 0.3], prior_u0t0;
+            u0_params=[:I], susceptible_species=:S, infer_t0=true,
+            case_data=cc_good_nb,
+            n_iter=60, burnin=20, Np=48, ρ=0.90, proposal_sd=0.08,
+            mode=:cle, n_cle_substeps=4, rng=StableRNG(8685),
+        )
+        @test res_u0t0.param_names == [:β, :I_0, :dt0]
+        @test all(isfinite, res_u0t0.loglik_trace)
+        @test res_u0t0.accept_rate > 0.1
+    end
+
 end

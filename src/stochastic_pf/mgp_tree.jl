@@ -18,6 +18,7 @@ log-likelihood (`lbdp_exact`; King, Lin & Ionides).
     MGP_BRANCH = 2
     MGP_INLINE_SAMPLE = 3
     MGP_TERMINAL_SAMPLE = 4
+    MGP_EPOCH = 5
 end
 
 """
@@ -472,4 +473,134 @@ function lbdp_exact(tree::MGPTree; λ::Real, μ::Real, ψ::Real, χ::Real, n0::U
          sum(t -> log((ψf * G(t) + χf) / H(t)), ttp; init=0.0)
 
     return (ll, nhat)
+end
+
+"""
+    RhoSamplePulse(time, rho; destructive=false)
+
+Contemporaneous mass-sampling pulse at time `time` where each infected individual in
+deme `k` is independently sampled with probability `rho[k] ∈ [0, 1]`. Set
+`destructive = true` if sampled individuals are removed from the infectious compartment.
+"""
+struct RhoSamplePulse
+    time::Float64
+    rho::Vector{Float64}
+    destructive::Bool
+end
+
+function RhoSamplePulse(time::Real, rho::Real; destructive::Bool=false)
+    r = Float64(rho)
+    0.0 <= r <= 1.0 || throw(ArgumentError("rho must lie in [0, 1], got $r"))
+    return RhoSamplePulse(Float64(time), [r], destructive)
+end
+
+function RhoSamplePulse(time::Real, rho::AbstractVector{<:Real}; destructive::Bool=false)
+    rv = Float64.(rho)
+    all(r -> 0.0 <= r <= 1.0, rv) || throw(ArgumentError("all rho entries must lie in [0, 1]"))
+    return RhoSamplePulse(Float64(time), rv, destructive)
+end
+
+"""
+    inject_epoch_events(tree::MGPTree, times::AbstractVector{<:Real}; tol=1e-10) -> MGPTree
+
+Return a new [`MGPTree`](@ref) with `MGP_EPOCH` change-point events inserted at every
+time `t ∈ times` strictly inside `(tree.t0, tree.tf)` that is not already an event
+boundary. Preserves exact active lineage sets and compact slot assignments across splits.
+"""
+function inject_epoch_events(tree::MGPTree, times::AbstractVector{<:Real}; tol::Float64=1e-10)
+    pts = sort!(unique(Float64[Float64(t) for t in times if tree.t0 + tol < Float64(t) < tree.tf - tol]))
+    isempty(pts) && return tree
+
+    new_events = MGPEvent[]
+    sizehint!(new_events, length(tree.events) + length(pts))
+    p_idx = 1
+    n_pts = length(pts)
+    next_node_id = 0
+
+    for ev in tree.events
+        t_cur = ev.tbeg
+        t_end = ev.tend
+        # Skip any points <= t_cur + tol (already landed on an earlier or current event boundary)
+        while p_idx <= n_pts && pts[p_idx] <= t_cur + tol
+            p_idx += 1
+        end
+        # Check if any change-points fall strictly inside (t_cur, t_end)
+        if p_idx <= n_pts && pts[p_idx] < t_end - tol
+            t_first = pts[p_idx]
+            next_node_id += 1
+            push!(new_events, MGPEvent(
+                ev.type, next_node_id, t_cur, t_first,
+                ev.parlin, ev.chillins, ev.alllins,
+                ev.par_slot, ev.child_slots, ev.active_slots, ev.deme_hint,
+            ))
+            t_seg = t_first
+            p_idx += 1
+            while p_idx <= n_pts && pts[p_idx] < t_end - tol
+                t_nxt = pts[p_idx]
+                next_node_id += 1
+                push!(new_events, MGPEvent(
+                    MGP_EPOCH, next_node_id, t_seg, t_nxt,
+                    0, Int[], ev.alllins, 0, Int[], ev.active_slots, 0,
+                ))
+                t_seg = t_nxt
+                p_idx += 1
+            end
+            next_node_id += 1
+            push!(new_events, MGPEvent(
+                MGP_EPOCH, next_node_id, t_seg, t_end,
+                0, Int[], ev.alllins, 0, Int[], ev.active_slots, 0,
+            ))
+        else
+            next_node_id += 1
+            push!(new_events, MGPEvent(
+                ev.type, next_node_id, t_cur, t_end,
+                ev.parlin, ev.chillins, ev.alllins,
+                ev.par_slot, ev.child_slots, ev.active_slots, ev.deme_hint,
+            ))
+        end
+    end
+
+    return MGPTree(
+        tree.t0, tree.tf, new_events,
+        tree.n_roots, tree.n_branches, tree.n_inline, tree.n_terminal,
+        tree.n_lineages, tree.max_slots,
+    )
+end
+
+"""
+    shift_tree_t0(tree::MGPTree, new_t0::Real) -> MGPTree
+
+Return a copy of `tree` with origin time shifted to `new_t0` (updating all `MGP_ROOT`
+events anchored at `tree.t0` while keeping all non-root event times fixed). Requires
+`new_t0 <= earliest non-root event time`.
+"""
+function shift_tree_t0(tree::MGPTree, new_t0::Real)
+    t0_new = Float64(new_t0)
+    non_root_min = Inf
+    for ev in tree.events
+        if ev.type != MGP_ROOT && ev.tbeg < non_root_min
+            non_root_min = ev.tbeg
+        end
+    end
+    t0_new <= non_root_min + 1e-12 ||
+        throw(ArgumentError("new_t0 ($t0_new) cannot exceed earliest non-root event time ($non_root_min)"))
+    n_ev = length(tree.events)
+    new_evs = Vector{MGPEvent}(undef, n_ev)
+    for i in 1:n_ev
+        ev = tree.events[i]
+        is_orig_root = (ev.type == MGP_ROOT && abs(ev.tbeg - tree.t0) <= 1e-12)
+        tb = is_orig_root ? t0_new : ev.tbeg
+        next_is_orig_root = (i < n_ev) && (tree.events[i + 1].type == MGP_ROOT && abs(tree.events[i + 1].tbeg - tree.t0) <= 1e-12)
+        te = next_is_orig_root ? t0_new : ev.tend
+        new_evs[i] = MGPEvent(
+            ev.type, ev.node_id, tb, te,
+            ev.parlin, ev.chillins, ev.alllins,
+            ev.par_slot, ev.child_slots, ev.active_slots, ev.deme_hint,
+        )
+    end
+    return MGPTree(
+        t0_new, tree.tf, new_evs,
+        tree.n_roots, tree.n_branches, tree.n_inline, tree.n_terminal,
+        tree.n_lineages, tree.max_slots,
+    )
 end

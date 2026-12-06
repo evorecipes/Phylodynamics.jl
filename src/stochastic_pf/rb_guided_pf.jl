@@ -196,7 +196,8 @@ function build_doob_guide!(
     u0::AbstractVector{Float64},
     pvec::Vector{Float64},
     t0::Float64,
-    tf::Float64,
+    tf::Float64;
+    skyline::Union{Nothing, SkylineSchedule}=nothing,
 )
     n_grid = dg.n_grid
     n_sp = dg.n_sp
@@ -216,37 +217,41 @@ function build_doob_guide!(
         return dg
     end
 
-    # Estimate stiffness scale (accounting for div_pop and bimolecular reactant scale at u0)
+    # Estimate stiffness scale (accounting for div_pop, bimolecular scale, and all skyline epochs)
     max_rate = 0.0
     tot_u0 = 0.0
     @inbounds for i in 1:n_sp
         tot_u0 += max(0.0, u0[i])
     end
-    @inbounds for rx in model.reactions
-        r = rx.rate_param_idx > 0 ? abs(pvec[rx.rate_param_idx] * rx.rate_scale) : abs(rx.rate_scale)
-        if rx.div_pop
-            pop_val = rx.pop_param_idx > 0 ? pvec[rx.pop_param_idx] : max(1.0, tot_u0)
-            if pop_val > 0.0
-                r /= pop_val
+    n_ep = isnothing(skyline) ? 1 : length(skyline.epoch_params)
+    @inbounds for ep_i in 1:n_ep
+        pv_e = isnothing(skyline) ? pvec : skyline.epoch_params[ep_i]
+        for rx in model.reactions
+            r = rx.rate_param_idx > 0 ? abs(pv_e[rx.rate_param_idx] * rx.rate_scale) : abs(rx.rate_scale)
+            if rx.div_pop
+                pop_val = rx.pop_param_idx > 0 ? pv_e[rx.pop_param_idx] : max(1.0, tot_u0)
+                if pop_val > 0.0
+                    r /= pop_val
+                end
+            end
+            if length(rx.reactant_idx) >= 2 || any(>(1), rx.reactant_stoich)
+                max_u = 1.0
+                for ri in rx.reactant_idx
+                    ui = max(0.0, u0[ri])
+                    ui > max_u && (max_u = ui)
+                end
+                r *= max_u
+            end
+            if r > max_rate
+                max_rate = r
             end
         end
-        if length(rx.reactant_idx) >= 2 || any(>(1), rx.reactant_stoich)
-            max_u = 1.0
-            for ri in rx.reactant_idx
-                ui = max(0.0, u0[ri])
-                ui > max_u && (max_u = ui)
+        for k in 1:m
+            ψk = model.ψ_param_idx[k] > 0 ? pv_e[model.ψ_param_idx[k]] : 0.0
+            χk = model.χ_param_idx[k] > 0 ? pv_e[model.χ_param_idx[k]] : 0.0
+            if ψk + χk > max_rate
+                max_rate = ψk + χk
             end
-            r *= max_u
-        end
-        if r > max_rate
-            max_rate = r
-        end
-    end
-    @inbounds for k in 1:m
-        ψk = model.ψ_param_idx[k] > 0 ? pvec[model.ψ_param_idx[k]] : 0.0
-        χk = model.χ_param_idx[k] > 0 ? pvec[model.χ_param_idx[k]] : 0.0
-        if ψk + χk > max_rate
-            max_rate = ψk + χk
         end
     end
     n_sub = max(1, min(16, ceil(Int, max_rate * dt_grid / 0.30)))
@@ -257,17 +262,18 @@ function build_doob_guide!(
 
     # 1. Forward deterministic ODE via classic RK4
     @inbounds for j in 1:(n_grid - 1)
+        pv_j = isnothing(skyline) ? pvec : skyline_params_at(skyline, 0.5 * (dg.t_grid[j] + dg.t_grid[j + 1]))
         for i in 1:n_sp
             ut[i] = dg.X_ref[i, j]
         end
         for _ in 1:n_sub
-            _eval_det_rhs!(k1x, ut, model, pvec)
+            _eval_det_rhs!(k1x, ut, model, pv_j)
             for i in 1:n_sp; um[i] = max(0.0, ut[i] + 0.5 * h * k1x[i]); end
-            _eval_det_rhs!(k2x, um, model, pvec)
+            _eval_det_rhs!(k2x, um, model, pv_j)
             for i in 1:n_sp; um[i] = max(0.0, ut[i] + 0.5 * h * k2x[i]); end
-            _eval_det_rhs!(k3x, um, model, pvec)
+            _eval_det_rhs!(k3x, um, model, pv_j)
             for i in 1:n_sp; um[i] = max(0.0, ut[i] + h * k3x[i]); end
-            _eval_det_rhs!(k4x, um, model, pvec)
+            _eval_det_rhs!(k4x, um, model, pv_j)
             for i in 1:n_sp
                 ut[i] = max(0.0, ut[i] + (h / 6.0) * (k1x[i] + 2.0 * k2x[i] + 2.0 * k3x[i] + k4x[i]))
             end
@@ -283,6 +289,7 @@ function build_doob_guide!(
         dg.log_g[k, n_grid] = 0.0
     end
     @inbounds for j in (n_grid - 1):-1:1
+        pv_j = isnothing(skyline) ? pvec : skyline_params_at(skyline, 0.5 * (dg.t_grid[j] + dg.t_grid[j + 1]))
         for k in 1:m
             gt[k] = dg.g_vals[k, j + 1]
         end
@@ -296,16 +303,16 @@ function build_doob_guide!(
                 ut[i] = (1.0 - α0) * x_hi + α0 * x_lo
                 um[i] = (1.0 - αm) * x_hi + αm * x_lo
             end
-            _eval_riccati_rhs!(k1g, gt, ut, model, pvec)
+            _eval_riccati_rhs!(k1g, gt, ut, model, pv_j)
             for k in 1:m; gs[k] = clamp(gt[k] + 0.5 * h * k1g[k], 1e-12, 1.0); end
-            _eval_riccati_rhs!(k2g, gs, um, model, pvec)
+            _eval_riccati_rhs!(k2g, gs, um, model, pv_j)
             for k in 1:m; gs[k] = clamp(gt[k] + 0.5 * h * k2g[k], 1e-12, 1.0); end
-            _eval_riccati_rhs!(k3g, gs, um, model, pvec)
+            _eval_riccati_rhs!(k3g, gs, um, model, pv_j)
             for i in 1:n_sp
                 ut[i] = (1.0 - α1) * dg.X_ref[i, j + 1] + α1 * dg.X_ref[i, j]
             end
             for k in 1:m; gs[k] = clamp(gt[k] + h * k3g[k], 1e-12, 1.0); end
-            _eval_riccati_rhs!(k4g, gs, ut, model, pvec)
+            _eval_riccati_rhs!(k4g, gs, ut, model, pv_j)
             for k in 1:m
                 gt[k] = clamp(gt[k] + (h / 6.0) * (k1g[k] + 2.0 * k2g[k] + 2.0 * k3g[k] + k4g[k]), 1e-12, 1.0)
             end
@@ -462,6 +469,8 @@ function update_model_fsmarkov_guide!(
                 pres[k, c] = probs_buf[k, ch]
             end
         end
+
+        ev.type == MGP_EPOCH && continue
 
         # Knowledge or child assimilation at parlin
         par = ev.parlin
@@ -713,6 +722,9 @@ mutable struct RBParticleFilterWorkspace
     lg_probs_buf::Matrix{Float64}
     was_cle::Vector{Bool}
     was_cle_new::Vector{Bool}
+    flux_arr::Vector{Float64}
+    flux_new::Vector{Float64}
+    rho_sampled_k::Matrix{Float64}  # m x Np (counts sampled in active simultaneous rho-pulse)
     serial_scratch::_RBParticleScratch
     thread_scratches::Vector{_RBParticleScratch}
 end
@@ -722,12 +734,13 @@ function RBParticleFilterWorkspace(
     tree::MGPTree,
     Np::Int;
     n_grid::Int=65,
+    extra_ev_cap::Int=0,
 )
     n_sp = model.n_species
     m = model.n_demes
     n_lin = tree.n_lineages
     max_slots = max(1, tree.max_slots)
-    n_ev = length(tree.events)
+    n_ev = length(tree.events) + max(0, extra_ev_cap)
     n_rxns = length(model.reactions)
     tr_rx_indices = [r_i for r_i in 1:n_rxns if model.reactions[r_i].role == ROLE_TRANSMISSION]
     max_br_opts = max(2, 2 * length(tr_rx_indices))
@@ -764,6 +777,9 @@ function RBParticleFilterWorkspace(
         zeros(Float64, m, n_lin),
         fill(false, Np),
         fill(false, Np),
+        zeros(Float64, Np),
+        zeros(Float64, Np),
+        zeros(Float64, m, Np),
         sc,
         _RBParticleScratch[],
     )
@@ -1517,11 +1533,35 @@ end
 # Main Catalyst Marginal-Lineage Guided Particle Filter (`run_rb_pf`)
 # ---------------------------------------------------------------------------
 
+function _collect_extra_epoch_times(
+    skyline::Union{Nothing, SkylineSchedule},
+    rho_pulses::Union{Nothing, Vector{RhoSamplePulse}},
+    case_data::Union{Nothing, CaseCountData},
+)::Vector{Float64}
+    times = Float64[]
+    if !isnothing(skyline)
+        append!(times, skyline.change_times)
+    end
+    if !isnothing(rho_pulses)
+        for rp in rho_pulses
+            push!(times, rp.time)
+        end
+    end
+    if !isnothing(case_data)
+        append!(times, case_data.t_edges)
+    end
+    return times
+end
+
+@inline function _rho_for_deme(rp::RhoSamplePulse, k::Int)::Float64
+    return length(rp.rho) == 1 ? rp.rho[1] : rp.rho[k]
+end
+
 function run_rb_pf(
     model::StochasticPhyloModel,
     tree::MGPTree,
     u0,
-    params;
+    params=nothing;
     Np::Int=256,
     mode::Symbol=:hybrid,
     hybrid_threshold::Float64=25.0,
@@ -1535,6 +1575,9 @@ function run_rb_pf(
     sort_scale::Symbol=:minmax,
     parallel::Bool=false,
     record_ess::Bool=true,
+    skyline::Union{Nothing, SkylineSchedule}=nothing,
+    rho_pulses::Union{Nothing, Vector{RhoSamplePulse}}=nothing,
+    case_data::Union{Nothing, CaseCountData}=nothing,
     noise::Union{Nothing, PFNoise}=nothing,
     workspace::Union{Nothing, RBParticleFilterWorkspace}=nothing,
     doob_guide::Union{Nothing, DoobGuide}=nothing,
@@ -1542,45 +1585,77 @@ function run_rb_pf(
     rng::AbstractRNG=Random.default_rng(),
 )
     t_start = time_ns()
-    pvec = params isa Vector{Float64} ? params : pack_params(model, params)
+    pvec = if isnothing(params)
+        isnothing(skyline) && throw(ArgumentError("Either `params` or `skyline` must be provided to run_rb_pf"))
+        skyline.epoch_params[1]
+    elseif params isa Vector{Float64}
+        params
+    else
+        pack_params(model, params)
+    end
     u0_f = u0 isa Vector{Float64} ? u0 : (u0 isa AbstractVector ? Float64.(u0) : pack_state(model, u0))
 
-    ws = isnothing(workspace) ? RBParticleFilterWorkspace(model, tree, Np) : workspace
+    if !isnothing(rho_pulses)
+        for rp in rho_pulses
+            (length(rp.rho) == 1 || length(rp.rho) == model.n_demes) ||
+                throw(DimensionMismatch("RhoSamplePulse rho length ($(length(rp.rho))) must be 1 or model.n_demes ($(model.n_demes))"))
+        end
+    end
+
+    extra_times = _collect_extra_epoch_times(skyline, rho_pulses, case_data)
+    tree_eff = isempty(extra_times) ? tree : inject_epoch_events(tree, extra_times)
+
+    ws = isnothing(workspace) ? RBParticleFilterWorkspace(model, tree_eff, Np) : workspace
     ws.Np >= Np || throw(DimensionMismatch("Workspace Np=$(ws.Np) < requested Np=$Np"))
     ws.n_sp == model.n_species || throw(DimensionMismatch("Workspace n_sp=$(ws.n_sp) != model.n_species=$(model.n_species)"))
     ws.m == model.n_demes || throw(DimensionMismatch("Workspace m=$(ws.m) != model.n_demes=$(model.n_demes)"))
-    ws.max_slots >= tree.max_slots || throw(DimensionMismatch("Workspace max_slots=$(ws.max_slots) < tree.max_slots=$(tree.max_slots)"))
-    ws.n_ev == length(tree.events) || throw(DimensionMismatch("Workspace n_ev=$(ws.n_ev) != length(tree.events)=$(length(tree.events))"))
+    ws.max_slots >= tree_eff.max_slots || throw(DimensionMismatch("Workspace max_slots=$(ws.max_slots) < tree.max_slots=$(tree_eff.max_slots)"))
+    ws.n_ev >= length(tree_eff.events) || throw(DimensionMismatch("Workspace n_ev=$(ws.n_ev) < length(tree.events)=$(length(tree_eff.events))"))
     ws.n_rxns == length(model.reactions) || throw(DimensionMismatch("Workspace n_rxns=$(ws.n_rxns) != length(model.reactions)=$(length(model.reactions))"))
     length(u0_f) == model.n_species || throw(DimensionMismatch("length(u0)=$(length(u0_f)) != model.n_species=$(model.n_species)"))
     if !isnothing(resample_events)
-        length(resample_events) == length(tree.events) ||
-            throw(DimensionMismatch("length(resample_events)=$(length(resample_events)) != length(tree.events)=$(length(tree.events))"))
+        length(resample_events) == length(tree_eff.events) ||
+            throw(DimensionMismatch("length(resample_events)=$(length(resample_events)) != length(tree.events)=$(length(tree_eff.events))"))
     end
     if !isnothing(noise)
         noise.Np >= Np || throw(DimensionMismatch("PFNoise Np=$(noise.Np) < requested Np=$Np"))
-        noise.n_events >= length(tree.events) || throw(DimensionMismatch("PFNoise n_events=$(noise.n_events) < length(tree.events)=$(length(tree.events))"))
+        noise.n_events >= length(tree_eff.events) || throw(DimensionMismatch("PFNoise n_events=$(noise.n_events) < length(tree.events)=$(length(tree_eff.events))"))
         noise.n_rxns >= length(model.reactions) || throw(DimensionMismatch("PFNoise n_rxns=$(noise.n_rxns) < length(model.reactions)=$(length(model.reactions))"))
         noise.n_substeps >= 1 || throw(DimensionMismatch("PFNoise n_substeps=$(noise.n_substeps) < 1"))
     end
 
     need_dg = (twist_strength > 0.0) || (sort_resample && sort_scale === :xref)
     dg = if need_dg
-        isnothing(doob_guide) ? build_doob_guide!(ws.doob_guide, model, u0_f, pvec, tree.t0, tree.tf) : doob_guide
+        isnothing(doob_guide) ? build_doob_guide!(ws.doob_guide, model, u0_f, pvec, tree_eff.t0, tree_eff.tf; skyline=skyline) : doob_guide
     else
         nothing
     end
     lg = if model.n_demes > 1
-        isnothing(lineage_guide) ? update_model_fsmarkov_guide!(ws.lineage_guide, ws.lg_probs_buf, model, tree, pvec) : lineage_guide
+        pvec_lg = isnothing(skyline) ? pvec : skyline.epoch_params[1]
+        if isnothing(lineage_guide)
+            if length(ws.lineage_guide.target) != length(tree_eff.events)
+                ws.lineage_guide = build_fsmarkov_guide(
+                    tree_eff,
+                    ones(Float64, model.n_demes),
+                    ones(Float64, model.n_demes, model.n_demes) .- Matrix{Float64}(I, model.n_demes, model.n_demes),
+                    model.can_sample,
+                    model.can_branch,
+                )
+            end
+            update_model_fsmarkov_guide!(ws.lineage_guide, ws.lg_probs_buf, model, tree_eff, pvec_lg)
+        else
+            lineage_guide
+        end
     else
         nothing
     end
 
     return _run_rb_pf_core(
-        model, tree, u0_f, pvec, ws, dg, lg, noise, rng,
+        model, tree_eff, u0_f, pvec, ws, dg, lg, noise, rng,
         Np, mode, hybrid_threshold, twist_strength, dt_max,
         n_cle_substeps, resample_threshold, resample_events,
-        sort_resample, sort_mode, sort_scale, parallel, record_ess, t_start,
+        sort_resample, sort_mode, sort_scale, parallel, record_ess,
+        skyline, rho_pulses, case_data, t_start,
     )
 end
 
@@ -1595,6 +1670,8 @@ function _propagate_particle_chunk!(
     Q_arr::Array{Float64, 3},
     logw::Vector{Float64},
     was_cle::Vector{Bool},
+    flux_arr::Vector{Float64},
+    rho_sampled_k::Matrix{Float64},
     tr_rx_indices::Vector{Int},
     uninf_idx::Int,
     dg::DG,
@@ -1608,7 +1685,14 @@ function _propagate_particle_chunk!(
     twist_strength::Float64,
     dt_max::Float64,
     n_cle_substeps::Int,
-) where {DG, LG, NZ, RNG<:AbstractRNG}
+    rho_pulses::RP,
+    rho_idx::Int,
+    rho_is_last::Bool,
+    rho_end_idx::Int,
+    case_data::CD,
+    in_case::Bool,
+    case_bin_end::Int,
+) where {DG, LG, NZ, RP, CD, RNG<:AbstractRNG}
     n_sp = model.n_species
     m = model.n_demes
     inf_idx = model.infected_idx
@@ -1860,37 +1944,91 @@ function _propagate_particle_chunk!(
                         live = false
                     end
                 end
+                if live && in_case && !isnothing(case_data) && case_data.count_role == ROLE_TRANSMISSION
+                    flux_arr[p] += 1.0
+                end
                 !live && (n_deaths_branch += 1)
+
+            elseif ev.type == MGP_EPOCH
+                # Epoch change-point (skyline, case bin edge, or zero-tip rho-pulse)
+                if rho_idx > 0 && rho_is_last && !isnothing(rho_pulses)
+                    rp = rho_pulses[rho_idx]
+                    for k in 1:m
+                        ρk = _rho_for_deme(rp, k)
+                        ρk > 0.0 || continue
+                        n_unsamp = max(0.0, X[inf_idx[k]] - (rp.destructive ? 0.0 : rho_sampled_k[k, p]))
+                        rho_sampled_k[k, p] = 0.0
+                        if ρk >= 1.0
+                            if n_unsamp > 1e-6
+                                live = false
+                                break
+                            end
+                        elseif n_unsamp > 0.0
+                            ll_inc += n_unsamp * log1p(-ρk)
+                        end
+                    end
+                    !live && (n_deaths_sample += 1)
+                end
 
             elseif ev.type == MGP_INLINE_SAMPLE
                 par = ev.par_slot
                 ch = ev.child_slots[1]
                 tot_s = 0.0
                 hint = ev.deme_hint
-                for k in 1:m
-                    if hint > 0 && hint <= m && k != hint
-                        u_buf[k] = 0.0
-                        continue
-                    end
-                    ψk = model.ψ_param_idx[k] > 0 ? pvec[model.ψ_param_idx[k]] : 0.0
-                    wk = (ψk > 0.0 && X[inf_idx[k]] >= 1.0 - 1e-9) ? Q[k, par] * ψk : 0.0
-                    u_buf[k] = wk
-                    tot_s += wk
-                end
-                if tot_s > 0.0
-                    ll_inc += log(tot_s)
-                    inv_s = 1.0 / tot_s
-                    for k in 1:m
-                        Q[k, par] = 0.0
-                        Q[k, ch] = u_buf[k] * inv_s
-                    end
-                else
+                is_rho_ev = (rho_idx > 0 && !isnothing(rho_pulses))
+                rp_cur = is_rho_ev ? rho_pulses[rho_idx] : nothing
+                if is_rho_ev && rp_cur.destructive
                     live = false
                     n_deaths_sample += 1
+                else
+                    for k in 1:m
+                        if hint > 0 && hint <= m && k != hint
+                            u_buf[k] = 0.0
+                            continue
+                        end
+                        rate_k = is_rho_ev ? _rho_for_deme(rp_cur, k) :
+                                 (model.ψ_param_idx[k] > 0 ? pvec[model.ψ_param_idx[k]] : 0.0)
+                        wk = (rate_k > 0.0 && X[inf_idx[k]] >= 1.0 - 1e-9) ? Q[k, par] * rate_k : 0.0
+                        u_buf[k] = wk
+                        tot_s += wk
+                    end
+                    if tot_s > 0.0
+                        ll_inc += log(tot_s)
+                        inv_s = 1.0 / tot_s
+                        for k in 1:m
+                            Q[k, par] = 0.0
+                            qk_new = u_buf[k] * inv_s
+                            Q[k, ch] = qk_new
+                            if is_rho_ev
+                                rho_sampled_k[k, p] += qk_new
+                            end
+                        end
+                        if is_rho_ev && rho_is_last
+                            for k in 1:m
+                                ρk = _rho_for_deme(rp_cur, k)
+                                n_unsamp = max(0.0, X[inf_idx[k]] - rho_sampled_k[k, p])
+                                rho_sampled_k[k, p] = 0.0
+                                if ρk >= 1.0
+                                    if n_unsamp > 1e-6
+                                        live = false
+                                        break
+                                    end
+                                elseif ρk > 0.0 && n_unsamp > 0.0
+                                    ll_inc += n_unsamp * log1p(-ρk)
+                                end
+                            end
+                            !live && (n_deaths_sample += 1)
+                        end
+                    else
+                        live = false
+                        n_deaths_sample += 1
+                    end
                 end
 
             elseif ev.type == MGP_TERMINAL_SAMPLE
                 par = ev.par_slot
+                is_rho_ev = (rho_idx > 0 && !isnothing(rho_pulses))
+                rp_cur = is_rho_ev ? rho_pulses[rho_idx] : nothing
                 w_nd_tot = 0.0
                 w_d_tot = 0.0
                 fill!(ell_buf, 0.0)
@@ -1910,8 +2048,16 @@ function _propagate_particle_chunk!(
                     nk = X[inf_idx[k]]
                     nk >= 1.0 - 1e-9 || continue
                     ℓk_post = ell_buf[k]
-                    ψk = model.ψ_param_idx[k] > 0 ? pvec[model.ψ_param_idx[k]] : 0.0
-                    χk = model.χ_param_idx[k] > 0 ? pvec[model.χ_param_idx[k]] : 0.0
+                    ψk = if is_rho_ev
+                        rp_cur.destructive ? 0.0 : _rho_for_deme(rp_cur, k)
+                    else
+                        model.ψ_param_idx[k] > 0 ? pvec[model.ψ_param_idx[k]] : 0.0
+                    end
+                    χk = if is_rho_ev
+                        rp_cur.destructive ? _rho_for_deme(rp_cur, k) : 0.0
+                    else
+                        model.χ_param_idx[k] > 0 ? pvec[model.χ_param_idx[k]] : 0.0
+                    end
                     (ψk > 0.0 || χk > 0.0) || continue
                     cap_post = floor(Int, nk - 1.0 + 1e-9)
                     if cap_post < 0
@@ -1945,7 +2091,11 @@ function _propagate_particle_chunk!(
                         end
                     end
                     if ψk > 0.0 && exp_nd > 0.0
-                        w_nd_tot += qk * ψk * exp_nd
+                        wk_nd = qk * ψk * exp_nd
+                        w_nd_tot += wk_nd
+                        if is_rho_ev && !rp_cur.destructive
+                            u_buf[k] = wk_nd
+                        end
                     end
                     if χk > 0.0 && feas_d > 0.0
                         wk_d = qk * χk * nk * feas_d
@@ -1956,6 +2106,14 @@ function _propagate_particle_chunk!(
                 tot_s = w_nd_tot + w_d_tot
                 if tot_s > 0.0
                     ll_inc += log(tot_s)
+                    if is_rho_ev && !rp_cur.destructive
+                        inv_nd = 1.0 / w_nd_tot
+                        for k in 1:m
+                            if u_buf[k] > 0.0
+                                rho_sampled_k[k, p] += u_buf[k] * inv_nd
+                            end
+                        end
+                    end
                     if w_d_tot > 0.0
                         p_dest = w_d_tot / tot_s
                         u_ts = if p_dest >= 1.0 && m == 1
@@ -1982,6 +2140,9 @@ function _propagate_particle_chunk!(
                                 if di > 0
                                     X[di] += 1.0
                                 end
+                                if in_case && !isnothing(case_data) && case_data.count_role == ROLE_REMOVAL
+                                    flux_arr[p] += 1.0
+                                end
                                 if m > 1 && n_act > 0
                                     cap_after = floor(Int, X[inf_idx[chosen_k]] + 1e-9)
                                     if cap_after < n_act
@@ -1994,6 +2155,21 @@ function _propagate_particle_chunk!(
                     end
                     for k in 1:m
                         Q[k, par] = 0.0
+                    end
+                    if live && is_rho_ev && rho_is_last
+                        for k in 1:m
+                            ρk = _rho_for_deme(rp_cur, k)
+                            n_unsamp = max(0.0, X[inf_idx[k]] - (rp_cur.destructive ? 0.0 : rho_sampled_k[k, p]))
+                            rho_sampled_k[k, p] = 0.0
+                            if ρk >= 1.0
+                                if n_unsamp > 1e-6
+                                    live = false
+                                    break
+                                end
+                            elseif ρk > 0.0 && n_unsamp > 0.0
+                                ll_inc += n_unsamp * log1p(-ρk)
+                            end
+                        end
                     end
                     !live && (n_deaths_sample += 1)
                 else
@@ -2199,6 +2375,9 @@ function _propagate_particle_chunk!(
                             for (si, st) in rx.nz_stoich
                                 X[si] += st
                             end
+                            if in_case && !isnothing(case_data) && rx.role == case_data.count_role
+                                flux_arr[p] += 1.0
+                            end
                             j_ll = _rb_apply_discrete_jump!(Q, rx, X, inf_idx, active_slots, m, pb_dp, pb_tmp, pb_q, pb_pref, pb_suf_cdf)
                             if isfinite(j_ll)
                                 ll_inc += j_ll
@@ -2333,6 +2512,9 @@ function _propagate_particle_chunk!(
                             for (si, st) in rx.nz_stoich
                                 X[si] += st * dN
                             end
+                            if in_case && !isnothing(case_data) && rx.role == case_data.count_role && dN > 0.0
+                                flux_arr[p] += dN
+                            end
                         end
 
                         for si in 1:n_sp
@@ -2352,6 +2534,40 @@ function _propagate_particle_chunk!(
                     end
                 end
                 !live && (n_deaths_interval += 1)
+            end
+
+            # End-of-interval zero-tip rho-pulse survival (e.g. pulse at tree.tf with 0 tips)
+            if live && rho_end_idx > 0 && !isnothing(rho_pulses)
+                rp_end = rho_pulses[rho_end_idx]
+                for k in 1:m
+                    ρk = _rho_for_deme(rp_end, k)
+                    ρk > 0.0 || continue
+                    n_unsamp = max(0.0, X[inf_idx[k]])
+                    if ρk >= 1.0
+                        if n_unsamp > 1e-6
+                            live = false
+                            break
+                        end
+                    elseif n_unsamp > 0.0
+                        ll_inc += n_unsamp * log1p(-ρk)
+                    end
+                end
+                !live && (n_deaths_sample += 1)
+            end
+
+            # End-of-bin epidemiological case-count observation likelihood
+            if live && case_bin_end > 0 && !isnothing(case_data)
+                p_rep = case_data.reporting_param_idx > 0 ? pvec[case_data.reporting_param_idx] : case_data.reporting_rate
+                μ_c = max(1e-12, p_rep * max(0.0, flux_arr[p]))
+                y_c = case_data.counts[case_bin_end]
+                if case_data.obs_model === :poisson
+                    ll_inc += logpdf(Poisson(μ_c), y_c)
+                else
+                    r_nb = case_data.dispersion
+                    p_nb = clamp(r_nb / (r_nb + μ_c), 1e-15, 1.0 - 1e-15)
+                    ll_inc += logpdf(NegativeBinomial(r_nb, p_nb), y_c)
+                end
+                flux_arr[p] = 0.0
             end
 
             if live && isfinite(ll_inc)
@@ -2387,8 +2603,11 @@ function _run_rb_pf_core(
     sort_scale::Symbol,
     parallel::Bool,
     record_ess::Bool,
+    skyline::SK,
+    rho_pulses::RP,
+    case_data::CD,
     t_start::UInt64,
-) where {DG, LG, NZ, RE, RNG<:AbstractRNG}
+) where {DG, LG, NZ, RE, SK, RP, CD, RNG<:AbstractRNG}
     n_sp = model.n_species
     m = model.n_demes
     inf_idx = model.infected_idx
@@ -2409,6 +2628,9 @@ function _run_rb_pf_core(
     ess_trace = ws.ess_trace
     was_cle = ws.was_cle
     was_cle_new = ws.was_cle_new
+    flux_arr = ws.flux_arr
+    flux_new = ws.flux_new
+    rho_sampled_k = ws.rho_sampled_k
     has_z_branch = !isnothing(noise) && !isempty(noise.Z_branch)
 
     uninf_idx = 0
@@ -2425,8 +2647,72 @@ function _run_rb_pf_core(
         end
         logw[p] = 0.0
         was_cle[p] = false
+        flux_arr[p] = 0.0
     end
     fill!(Q_arr, 0.0)
+    if !isnothing(rho_pulses)
+        fill!(rho_sampled_k, 0.0)
+    end
+
+    # Precompute event-level rho-pulse and case-count bin indices (zero alloc when unused)
+    ev_rho_idx = nothing
+    ev_rho_is_last = nothing
+    ev_rho_end_idx = nothing
+    if !isnothing(rho_pulses) && !isempty(rho_pulses)
+        ev_rho_idx = zeros(Int, n_ev)
+        ev_rho_is_last = falses(n_ev)
+        ev_rho_end_idx = zeros(Int, n_ev)
+        for (r_i, rp) in enumerate(rho_pulses)
+            last_match = 0
+            for (ei, ev) in enumerate(tree.events)
+                if abs(ev.tbeg - rp.time) <= 1e-9 &&
+                   (ev.type == MGP_TERMINAL_SAMPLE || ev.type == MGP_INLINE_SAMPLE || ev.type == MGP_EPOCH)
+                    ev_rho_idx[ei] = r_i
+                    last_match = ei
+                end
+            end
+            if last_match > 0
+                ev_rho_is_last[last_match] = true
+            else
+                # Zero-tip pulse landing on tree.tf (or interval endpoint with no event starting at rp.time)
+                for ei in n_ev:-1:1
+                    ev = tree.events[ei]
+                    if abs(ev.tend - rp.time) <= 1e-9
+                        ev_rho_end_idx[ei] = r_i
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    ev_in_case = nothing
+    ev_case_bin_end = nothing
+    if !isnothing(case_data)
+        ev_in_case = falses(n_ev)
+        ev_case_bin_end = zeros(Int, n_ev)
+        edges = case_data.t_edges
+        n_bins = length(case_data.counts)
+        for b in 1:n_bins
+            eb0 = edges[b]
+            eb1 = edges[b + 1]
+            # Only score bins contained within [tree.t0, tree.tf]
+            (eb0 >= tree.t0 - 1e-9 && eb1 <= tree.tf + 1e-9) || continue
+            last_in_bin = 0
+            for (ei, ev) in enumerate(tree.events)
+                if ev.tbeg >= eb0 - 1e-9 && ev.tend <= eb1 + 1e-9 &&
+                   (ev.tend > ev.tbeg + 1e-12 || ev.tbeg < eb1 - 1e-9)
+                    ev_in_case[ei] = true
+                    if abs(ev.tend - eb1) <= 1e-9
+                        last_in_bin = ei
+                    end
+                end
+            end
+            if last_in_bin > 0
+                ev_case_bin_end[last_in_bin] = b
+            end
+        end
+    end
 
     use_par = parallel && Threads.nthreads() > 1 && Np >= 8
     n_chunks = use_par ? min(Threads.nthreads(), Np) : 1
@@ -2448,6 +2734,12 @@ function _run_rb_pf_core(
     for (ev_i, ev) in enumerate(tree.events)
         active_slots = ev.active_slots
         n_act = length(active_slots)
+        pvec_ev = isnothing(skyline) ? pvec : skyline_params_at(skyline, ev.tbeg)
+        r_idx = isnothing(ev_rho_idx) ? 0 : ev_rho_idx[ev_i]
+        r_last = isnothing(ev_rho_is_last) ? false : ev_rho_is_last[ev_i]
+        r_end = isnothing(ev_rho_end_idx) ? 0 : ev_rho_end_idx[ev_i]
+        c_in = isnothing(ev_in_case) ? false : ev_in_case[ev_i]
+        c_end = isnothing(ev_case_bin_end) ? 0 : ev_case_bin_end[ev_i]
 
         if use_par
             base_sz, rem_sz = divrem(Np, n_chunks)
@@ -2455,10 +2747,12 @@ function _run_rb_pf_core(
                 p_lo = (ci - 1) * base_sz + min(ci - 1, rem_sz) + 1
                 p_hi = p_lo + base_sz + (ci <= rem_sz ? 1 : 0) - 1
                 chunk_stats[ci] = _propagate_particle_chunk!(
-                    p_lo, p_hi, ev_i, ev, model, pvec, X_arr, Q_arr, logw, was_cle,
+                    p_lo, p_hi, ev_i, ev, model, pvec_ev, X_arr, Q_arr, logw, was_cle,
+                    flux_arr, rho_sampled_k,
                     tr_rx_indices, uninf_idx, dg, lg, noise, has_z_branch,
                     chunk_scratches[ci], chunk_rngs[ci],
                     mode, hybrid_threshold, twist_strength, dt_max, n_cle_substeps,
+                    rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end,
                 )
             end
             for ci in 1:n_chunks
@@ -2473,10 +2767,12 @@ function _run_rb_pf_core(
             end
         else
             d_t, d_r, d_b, d_s, d_i, n_ho, n_cl = _propagate_particle_chunk!(
-                1, Np, ev_i, ev, model, pvec, X_arr, Q_arr, logw, was_cle,
+                1, Np, ev_i, ev, model, pvec_ev, X_arr, Q_arr, logw, was_cle,
+                flux_arr, rho_sampled_k,
                 tr_rx_indices, uninf_idx, dg, lg, noise, has_z_branch,
                 ws.serial_scratch, rng,
                 mode, hybrid_threshold, twist_strength, dt_max, n_cle_substeps,
+                rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end,
             )
             total_deaths += d_t
             n_deaths_root += d_r
@@ -2508,8 +2804,11 @@ function _run_rb_pf_core(
         ess_trace[ev_i] = ess
 
         is_last = (ev_i == n_ev)
+        in_mid_rho = (r_idx > 0 && !r_last)
         do_resamp = if is_last
             true
+        elseif in_mid_rho
+            false
         elseif !isnothing(resample_events)
             resample_events[ev_i]
         else
@@ -2564,6 +2863,7 @@ function _run_rb_pf_core(
                     @inbounds for p in 1:Np
                         a = ord[anc[p]]
                         was_cle_new[p] = was_cle[a]
+                        flux_new[p] = flux_arr[a]
                         for i in 1:n_sp
                             X_new[i, p] = X_arr[i, a]
                         end
@@ -2579,6 +2879,7 @@ function _run_rb_pf_core(
                     @inbounds for p in 1:Np
                         a = anc[p]
                         was_cle_new[p] = was_cle[a]
+                        flux_new[p] = flux_arr[a]
                         for i in 1:n_sp
                             X_new[i, p] = X_arr[i, a]
                         end
@@ -2593,9 +2894,11 @@ function _run_rb_pf_core(
                 X_arr, X_new = X_new, X_arr
                 Q_arr, Q_new = Q_new, Q_arr
                 was_cle, was_cle_new = was_cle_new, was_cle
+                flux_arr, flux_new = flux_new, flux_arr
                 ws.X_arr, ws.X_new = X_arr, X_new
                 ws.Q_arr, ws.Q_new = Q_arr, Q_new
                 ws.was_cle, ws.was_cle_new = was_cle, was_cle_new
+                ws.flux_arr, ws.flux_new = flux_arr, flux_new
                 fill!(logw, 0.0)
                 n_resamples += 1
             end
@@ -2631,7 +2934,7 @@ function run_rb_pf(
     model::StochasticPhyloModel,
     tree::PhyloTree,
     u0,
-    params;
+    params=nothing;
     t0::Real=0.0,
     tf::Union{Nothing, Real}=nothing,
     kwargs...,
