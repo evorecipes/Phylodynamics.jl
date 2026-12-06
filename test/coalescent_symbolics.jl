@@ -17,6 +17,13 @@ function sympy_expression(x)
         ex isa AbstractFloat && return string(ex)
         if ex isa Expr && ex.head === :call
             op = ex.args[1]
+            if op === Base.literal_pow
+                base = encode(ex.args[3])
+                p_arg = ex.args[4]
+                exp_val = p_arg isa Val ? first(typeof(p_arg).parameters) :
+                          (p_arg isa Expr && p_arg.head === :call && p_arg.args[1] === Val ? p_arg.args[2] : p_arg)
+                return "(" * base * "**" * string(exp_val) * ")"
+            end
             args = encode.(ex.args[2:end])
             op === (+) && return "(" * join(args, "+") * ")"
             op === (*) && return "(" * join(args, "*") * ")"
