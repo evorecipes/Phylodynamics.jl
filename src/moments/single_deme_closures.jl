@@ -98,11 +98,17 @@ end
 
 """
     solve_single_deme_moments(n::Int, lambda_fn, sgrid; closure=:NMC2,
+                              sample_times=nothing, sample_counts=nothing,
                               reltol=1e-9, abstol=1e-11, stiff_fallback=false, solver=nothing)
 
 Integrate single-deme coalescent moment-closure ODEs for the 5-state vector
 ``\\mathbf{X}(s) = (A, L, C, B, B_{\\text{ext}})`` under per-pair rate
 ``2\\lambda(s)`` (total coalescence rate ``\\lambda(s) A(A-1)``).
+
+Supports heterochronous (serial) sampling via `sample_times` (backward times `s_k > 0`)
+and `sample_counts` (integer/real cohort sizes added deterministically via
+`PresetTimeCallback`: `μ_A += n_k`, `μ_L += n_k`, with all covariances and 3rd
+cumulants strictly continuous).
 
 `closure` may be a `Symbol` (`:MF1`, `:MF1_corr`, `:LNA`, `:NMC2`, `:Gamma2`, `:LN2`,
 `:NB2`, `:NMC3`) or a [`MomentClosure`](@ref) instance (`MF1()`, `NB2()`, etc.).
@@ -110,17 +116,50 @@ Supports `ForwardDiff` differentiation through `lambda_fn`.
 """
 function solve_single_deme_moments(n::Int, lambda_fn, sgrid::AbstractVector{<:Real};
     closure::Union{Symbol,MomentClosure} = :NMC2,
+    sample_times::Union{Nothing,AbstractVector{<:Real}} = nothing,
+    sample_counts::Union{Nothing,AbstractVector{<:Real}} = nothing,
     reltol::Real = 1e-9, abstol::Real = 1e-11,
     stiff_fallback::Bool = false, solver = nothing)
     cmode = _normalize_closure(closure)
     sgrid_f = Float64.(sgrid)
     nt = length(sgrid_f)
     lam0 = lambda_fn(first(sgrid_f))
-    T = promote_type(Float64, typeof(lam0))
+    T = promote_type(Float64, typeof(lam0), sample_counts === nothing ? Float64 : eltype(sample_counts))
     alg = _choose_moment_solver(solver, stiff_fallback, T)
 
+    # Prepare optional heterochronous PresetTimeCallback
+    n_init = T(n)
+    cb = nothing
+    if sample_times !== nothing || sample_counts !== nothing
+        (sample_times !== nothing && sample_counts !== nothing) ||
+            throw(ArgumentError("Both `sample_times` and `sample_counts` must be provided together"))
+        length(sample_times) == length(sample_counts) ||
+            throw(ArgumentError("`sample_times` and `sample_counts` must have identical length"))
+        s0, s1 = first(sgrid_f), last(sgrid_f)
+        pulse_map = Dict{Float64,T}()
+        for (st_raw, sc_raw) in zip(sample_times, sample_counts)
+            st = Float64(st_raw)
+            sc = T(sc_raw)
+            _primal_val(sc) >= 0.0 || throw(ArgumentError("sample_counts must be nonnegative"))
+            _primal_val(sc) == 0.0 && continue
+            if st <= s0 + 1e-12
+                n_init += sc
+            elseif st <= s1 + 1e-12
+                pulse_map[st] = get(pulse_map, st, zero(T)) + sc
+            end
+        end
+        if !isempty(pulse_map)
+            ts_cb = sort!(collect(keys(pulse_map)))
+            cb = PresetTimeCallback(ts_cb, integrator -> begin
+                dn = pulse_map[Float64(integrator.t)]
+                integrator.u[1] += dn
+                integrator.u[2] += dn
+            end; save_positions = (false, false))
+        end
+    end
+
     if cmode === :MF1 || cmode === :MF1_corr
-        u0 = T[T(n), T(n), zero(T), zero(T), zero(T)]
+        u0 = T[n_init, n_init, zero(T), zero(T), zero(T)]
         function rhs_mf!(du, u, _, s)
             lam = T(lambda_fn(s))
             A, L, C, B, Bext = u
@@ -140,7 +179,7 @@ function solve_single_deme_moments(n::Int, lambda_fn, sgrid::AbstractVector{<:Re
             return nothing
         end
         prob = ODEProblem(rhs_mf!, u0, (first(sgrid_f), last(sgrid_f)))
-        sol = solve(prob, alg; saveat = sgrid_f, reltol = reltol, abstol = abstol)
+        sol = solve(prob, alg; saveat = sgrid_f, callback = cb, reltol = reltol, abstol = abstol)
         SciMLBase.successful_retcode(sol) ||
             error("solve_single_deme_moments ($cmode) ODE solve failed with retcode $(sol.retcode)")
         zeros_v = zeros(T, nt)
@@ -161,8 +200,8 @@ function solve_single_deme_moments(n::Int, lambda_fn, sgrid::AbstractVector{<:Re
     if cmode in (:LNA, :NMC2, :Gamma2, :LN2, :NB2)
         pair_idx = [(p, q) for p in 1:5 for q in p:5]
         u0 = zeros(T, 20)
-        u0[1] = T(n)
-        u0[2] = T(n)
+        u0[1] = n_init
+        u0[2] = n_init
 
         S_buf = zeros(T, 5, 5)
         J_buf = zeros(T, 5, 5)
@@ -244,7 +283,7 @@ function solve_single_deme_moments(n::Int, lambda_fn, sgrid::AbstractVector{<:Re
         end
 
         prob = ODEProblem(rhs2!, u0, (first(sgrid_f), last(sgrid_f)))
-        sol = solve(prob, alg; saveat = sgrid_f, reltol = reltol, abstol = abstol)
+        sol = solve(prob, alg; saveat = sgrid_f, callback = cb, reltol = reltol, abstol = abstol)
         SciMLBase.successful_retcode(sol) ||
             error("solve_single_deme_moments ($cmode) ODE solve failed with retcode $(sol.retcode)")
 
@@ -303,8 +342,8 @@ function solve_single_deme_moments(n::Int, lambda_fn, sgrid::AbstractVector{<:Re
         pair_idx = [(p, q) for p in 1:5 for q in p:5]
         triple_idx = [(p, q, r) for p in 1:5 for q in p:5 for r in q:5]
         u0 = zeros(T, 5 + 15 + 35)
-        u0[1] = T(n)
-        u0[2] = T(n)
+        u0[1] = n_init
+        u0[2] = n_init
 
         S = zeros(T, 5, 5)
         K3 = zeros(T, 5, 5, 5)
@@ -440,7 +479,7 @@ function solve_single_deme_moments(n::Int, lambda_fn, sgrid::AbstractVector{<:Re
         end
 
         prob = ODEProblem(rhs3!, u0, (first(sgrid_f), last(sgrid_f)))
-        sol = solve(prob, alg; saveat = sgrid_f, reltol = reltol, abstol = abstol)
+        sol = solve(prob, alg; saveat = sgrid_f, callback = cb, reltol = reltol, abstol = abstol)
         SciMLBase.successful_retcode(sol) ||
             error("solve_single_deme_moments ($cmode) ODE solve failed with retcode $(sol.retcode)")
 

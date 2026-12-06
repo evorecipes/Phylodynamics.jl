@@ -166,6 +166,10 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
     t0::Union{Nothing,Real} = nothing,
     sgrid::Union{Nothing,AbstractVector{<:Real}} = nothing,
     npoints::Int = 201,
+    sample_times::Union{Nothing,AbstractVector{<:Real}} = nothing,
+    sample_times_fwd::Union{Nothing,AbstractVector{<:Real}} = nothing,
+    sample_counts = nothing,
+    save_jacobians::Bool = false,
     reltol::Real = 1e-7,
     abstol::Real = 1e-9,
     stiff_fallback::Bool = false,
@@ -182,7 +186,14 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
     duration = T_s - t_0
     sgrid_f = sgrid === nothing ? collect(range(0.0, duration; length = npoints)) : Float64.(sgrid)
 
-    T = promote_type(Float64, eltype(tfgy.Ys[1]), eltype(tfgy.Fs[1]), eltype(tfgy.Gs[1]), eltype(samples))
+    sc_eltype = if sample_counts === nothing
+        Float64
+    elseif sample_counts isa AbstractMatrix
+        eltype(sample_counts)
+    else
+        isempty(sample_counts) ? Float64 : eltype(first(sample_counts))
+    end
+    T = promote_type(Float64, eltype(tfgy.Ys[1]), eltype(tfgy.Fs[1]), eltype(tfgy.Gs[1]), eltype(samples), sc_eltype)
     alg = _choose_moment_solver(solver, stiff_fallback, T)
 
     layout = _build_structured_layout(m, states, Int.(character_states))
@@ -209,6 +220,78 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
     has_bl = haskey(g, :branch_lengths)
     has_bext = haskey(g, :ext_branch_lengths)
     has_sackin = haskey(g, :sackin)
+
+    # Optional heterochronous sampling impulses via PresetTimeCallback
+    cb = nothing
+    if sample_times !== nothing || sample_times_fwd !== nothing || sample_counts !== nothing
+        (sample_times !== nothing && sample_times_fwd !== nothing) &&
+            throw(ArgumentError("Specify only one of `sample_times` (backward) or `sample_times_fwd` (forward)"))
+        st_bwd = sample_times !== nothing ? Float64.(sample_times) :
+                 (sample_times_fwd !== nothing ? (T_s .- Float64.(sample_times_fwd)) :
+                  throw(ArgumentError("`sample_counts` requires `sample_times` or `sample_times_fwd`")))
+        sample_counts !== nothing || throw(ArgumentError("`sample_times` requires `sample_counts`"))
+        n_pulses = length(st_bwd)
+        counts_vecs = if sample_counts isa AbstractMatrix
+            size(sample_counts) == (m, n_pulses) ||
+                throw(ArgumentError("Matrix `sample_counts` must have size ($m, $n_pulses)"))
+            [Vector{T}(sample_counts[:, j]) for j in 1:n_pulses]
+        else
+            length(sample_counts) == n_pulses ||
+                throw(ArgumentError("`sample_counts` length must equal `sample_times` length ($n_pulses)"))
+            [begin
+                length(v) == m || throw(ArgumentError("Each sample count vector must have length $m"))
+                Vector{T}(v)
+            end for v in sample_counts]
+        end
+        s0_g, s1_g = first(sgrid_f), last(sgrid_f)
+        pulse_map = Dict{Float64,Vector{T}}()
+        for j in 1:n_pulses
+            st = st_bwd[j]
+            cv = counts_vecs[j]
+            all(x -> _primal_val(x) >= 0.0, cv) || throw(ArgumentError("`sample_counts` must be nonnegative"))
+            if st <= s0_g + 1e-12
+                mu0[g[:lineages]] .+= cv
+                if has_ext
+                    for i in 1:m
+                        mu0[_ext_idx(layout, i, layout.character_states[i])] += cv[i]
+                    end
+                end
+                if has_sackin
+                    mu0[g[:descendants]] .+= cv
+                    mu0[g[:descendants_sq]] .+= cv
+                end
+            elseif st <= s1_g + 1e-12
+                if haskey(pulse_map, st)
+                    pulse_map[st] .+= cv
+                else
+                    pulse_map[st] = copy(cv)
+                end
+            end
+        end
+        if !isempty(pulse_map)
+            ts_cb = sort!(collect(keys(pulse_map)))
+            lin_r = g[:lineages]
+            cb = PresetTimeCallback(ts_cb, integrator -> begin
+                dn = pulse_map[Float64(integrator.t)]
+                u_int = integrator.u
+                @inbounds for i in 1:m
+                    u_int[lin_r[i]] += dn[i]
+                end
+                if has_ext
+                    @inbounds for i in 1:m
+                        u_int[_ext_idx(layout, i, layout.character_states[i])] += dn[i]
+                    end
+                end
+                if has_sackin
+                    xr = g[:descendants]; qr = g[:descendants_sq]
+                    @inbounds for i in 1:m
+                        u_int[xr[i]] += dn[i]
+                        u_int[qr[i]] += dn[i]
+                    end
+                end
+            end; save_positions = (false, false))
+        end
+    end
 
     jump_map = Dict{Tuple{Int,Int},Int}()
     if has_jumps
@@ -313,13 +396,13 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
             return nothing
         end
         prob = ODEProblem(rhs_mf!, mu0, (first(sgrid_f), last(sgrid_f)))
-        sol = solve(prob, alg; saveat = sgrid_f, reltol = reltol, abstol = abstol)
+        sol = solve(prob, alg; saveat = sgrid_f, callback = cb, reltol = reltol, abstol = abstol)
         SciMLBase.successful_retcode(sol) ||
             error("solve_structured_moments ($cmode) ODE solve failed with retcode $(sol.retcode)")
         nt = length(sgrid_f)
         mu_mat = hcat(sol.u...)
         Sigmas = [zeros(T, d, d) for _ in 1:nt]
-        return _pack_structured_result(cmode, layout, sgrid_f, T_s, mu_mat, Sigmas)
+        return _pack_structured_result(cmode, layout, sgrid_f, T_s, mu_mat, Sigmas, nothing)
     end
 
     pair_idx = [(p, q) for p in 1:d for q in p:d]
@@ -751,13 +834,15 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
     end
 
     prob = ODEProblem(rhs2!, u0, (first(sgrid_f), last(sgrid_f)))
-    sol = solve(prob, alg; saveat = sgrid_f, reltol = reltol, abstol = abstol)
+    sol = solve(prob, alg; saveat = sgrid_f, callback = cb, reltol = reltol, abstol = abstol)
     SciMLBase.successful_retcode(sol) ||
         error("solve_structured_moments ($cmode) ODE solve failed with retcode $(sol.retcode)")
 
     nt = length(sgrid_f)
     mu_mat = zeros(T, d, nt)
     Sigmas = Vector{Matrix{T}}(undef, nt)
+    J_traj = save_jacobians ? Vector{Matrix{T}}(undef, nt) : nothing
+    du_tmp = save_jacobians ? similar(u0) : nothing
     for (ti, u) in enumerate(sol.u)
         mu_mat[:, ti] .= u[1:d]
         Smat = zeros(T, d, d)
@@ -765,14 +850,19 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
             Smat[p, q] = Smat[q, p] = u[d + idx]
         end
         Sigmas[ti] = Smat
+        if save_jacobians
+            rhs2!(du_tmp, u, nothing, sgrid_f[ti])
+            J_traj[ti] = copy(J)
+        end
     end
 
-    return _pack_structured_result(cmode, layout, sgrid_f, T_s, mu_mat, Sigmas)
+    return _pack_structured_result(cmode, layout, sgrid_f, T_s, mu_mat, Sigmas, J_traj)
 end
 
 function _pack_structured_result(closure::Symbol, layout::StructuredMomentLayout,
     sgrid::Vector{Float64}, T_sample::Float64,
-    mu_mat::Matrix{T}, Sigmas::Vector{Matrix{T}}) where {T<:Real}
+    mu_mat::Matrix{T}, Sigmas::Vector{Matrix{T}},
+    J_traj::Union{Nothing,Vector{Matrix{T}}} = nothing) where {T<:Real}
     nt = length(sgrid)
     g = layout.groups
     m = layout.m
@@ -866,6 +956,10 @@ function _pack_structured_result(closure::Symbol, layout::StructuredMomentLayout
         out[:K_mean] = vec(mu_mat[ki, :])
         out[:K_var] = [Sigmas[ti][ki, ki] for ti in 1:nt]
         out[:K_std] = _mc_safe_sd.(out[:K_var], out[:K_mean])
+    end
+
+    if J_traj !== nothing
+        out[:J] = J_traj
     end
 
     return (; out...)
@@ -1073,4 +1167,210 @@ function normalized_sackin_moments(res, n::Int)
         K_norm_mean = (res.K_mean .- e_k) ./ sd_k,
         K_norm_std = res.K_std ./ sd_k,
     )
+end
+
+# Interpolate Jacobian J(s) linearly along saved grid res.s (AD-generic)
+function _interp_jac(J_traj::Vector{Matrix{T}}, sgrid::Vector{Float64}, s_val::Float64) where {T<:Real}
+    nt = length(sgrid)
+    s_val <= first(sgrid) && return J_traj[1]
+    s_val >= last(sgrid) && return J_traj[nt]
+    idx = clamp(searchsortedlast(sgrid, s_val), 1, nt - 1)
+    w = (s_val - sgrid[idx]) / (sgrid[idx + 1] - sgrid[idx])
+    return (1.0 - w) .* J_traj[idx] .+ w .* J_traj[idx + 1]
+end
+
+# Propagate fundamental transition matrix Φ from s_a to s_b along dΦ/ds = J(s) Φ via RK4 (AD-generic)
+function _propagate_phi(J_traj::Vector{Matrix{T}}, sgrid::Vector{Float64},
+                        s_a::Float64, s_b::Float64; n_sub_per_grid::Int = 2) where {T<:Real}
+    d = size(J_traj[1], 1)
+    Phi = Matrix{T}(I, d, d)
+    s_b <= s_a + 1e-14 && return Phi
+    # Collect grid knots strictly between s_a and s_b so piecewise-linear J(s) has no interior kinks
+    knots = Float64[s_a]
+    for sg in sgrid
+        if sg > s_a + 1e-12 && sg < s_b - 1e-12
+            push!(knots, sg)
+        end
+    end
+    push!(knots, s_b)
+    for ki in 1:(length(knots) - 1)
+        ta = knots[ki]; tb = knots[ki + 1]
+        h = (tb - ta) / n_sub_per_grid
+        for sub in 1:n_sub_per_grid
+            t0 = ta + (sub - 1) * h
+            tm = t0 + 0.5 * h
+            t1 = t0 + h
+            J0 = _interp_jac(J_traj, sgrid, t0)
+            Jm = _interp_jac(J_traj, sgrid, tm)
+            J1 = _interp_jac(J_traj, sgrid, t1)
+            k1 = J0 * Phi
+            k2 = Jm * (Phi .+ (0.5 * h) .* k1)
+            k3 = Jm * (Phi .+ (0.5 * h) .* k2)
+            k4 = J1 * (Phi .+ h .* k3)
+            Phi = Phi .+ (h / 6.0) .* (k1 .+ 2.0 .* k2 .+ 2.0 .* k3 .+ k4)
+        end
+    end
+    return Phi
+end
+
+# Element-type-generic lower-triangular Cholesky decomposition + quadratic form r' C^{-1} r and logdet(C)
+# Works seamlessly with Float64 and nested ForwardDiff.Dual numbers (gradient & Hessian).
+function _generic_cholesky_quad_logdet(r::AbstractVector{T}, C::AbstractMatrix{T}, ridge::Float64) where {T<:Real}
+    n = length(r)
+    L = zeros(T, n, n)
+    logdet_val = zero(T)
+    @inbounds for j in 1:n
+        s = C[j, j] + T(ridge)
+        for k in 1:(j - 1)
+            s -= L[j, k] * L[j, k]
+        end
+        _primal_val(s) > 0.0 || return (T(Inf), T(Inf), false)
+        ljj = sqrt(s)
+        L[j, j] = ljj
+        logdet_val += T(2) * log(ljj)
+        inv_ljj = one(T) / ljj
+        for i in (j + 1):n
+            sij = C[i, j]
+            for k in 1:(j - 1)
+                sij -= L[i, k] * L[j, k]
+            end
+            L[i, j] = sij * inv_ljj
+        end
+    end
+    # Forward solve L * y = r -> quad = y' * y
+    y = zeros(T, n)
+    quad = zero(T)
+    @inbounds for i in 1:n
+        s = r[i]
+        for k in 1:(i - 1)
+            s -= L[i, k] * y[k]
+        end
+        yi = s / L[i, i]
+        y[i] = yi
+        quad += yi * yi
+    end
+    return (quad, logdet_val, true)
+end
+
+"""
+    multi_time_moments(res, vars, s_times) -> NamedTuple
+
+Compute joint multi-time mean vector and cross-time covariance matrix across an
+increasing vector of backward times `s_times` using the linear-noise two-time
+propagator ``\\mathrm{Cov}(\\mathbf{X}(s_b), \\mathbf{X}(s_a)) = \\boldsymbol{\\Phi}(s_b, s_a) \\boldsymbol{\\Sigma}(s_a)``
+for ``s_b \\ge s_a``. Requires `res` computed with `save_jacobians = true` when
+`length(s_times) > 1`. Fully `ForwardDiff`-compatible.
+"""
+function multi_time_moments(res, vars, s_times::AbstractVector{<:Real})
+    s_vec = Float64.(s_times)
+    nt_q = length(s_vec)
+    nt_q >= 1 || throw(ArgumentError("s_times must be non-empty"))
+    issorted(s_vec) || throw(ArgumentError("s_times must be sorted in nondecreasing order"))
+    if nt_q > 1 && !hasproperty(res, :J)
+        throw(ArgumentError("multi_time_moments with multiple times requires `solve_structured_moments(...; save_jacobians = true)`"))
+    end
+    P, base_labels = _build_marginal_projection(res.layout, vars)
+    q = length(base_labels)
+    T = eltype(res.mu)
+    d = res.layout.nstates
+
+    # Extract interpolated (mu, Sigma) at each requested time
+    sgrid = res.s
+    nt_g = length(sgrid)
+    mus = Vector{Vector{T}}(undef, nt_q)
+    Sigs = Vector{Matrix{T}}(undef, nt_q)
+    for (ti, sv) in enumerate(s_vec)
+        if sv <= first(sgrid)
+            mus[ti] = Vector{T}(view(res.mu, :, 1))
+            Sigs[ti] = res.Sigma[1]
+        elseif sv >= last(sgrid)
+            mus[ti] = Vector{T}(view(res.mu, :, nt_g))
+            Sigs[ti] = res.Sigma[nt_g]
+        else
+            idx = clamp(searchsortedlast(sgrid, sv), 1, nt_g - 1)
+            w = (sv - sgrid[idx]) / (sgrid[idx + 1] - sgrid[idx])
+            mus[ti] = (1.0 - w) .* view(res.mu, :, idx) .+ w .* view(res.mu, :, idx + 1)
+            Sigs[ti] = (1.0 - w) .* res.Sigma[idx] .+ w .* res.Sigma[idx + 1]
+        end
+    end
+
+    # Precompute adjacent step propagators Φ(s_{a+1}, s_a)
+    step_phis = Vector{Matrix{T}}(undef, max(0, nt_q - 1))
+    for a in 1:(nt_q - 1)
+        step_phis[a] = _propagate_phi(res.J, sgrid, s_vec[a], s_vec[a + 1])
+    end
+
+    joint_mu = Vector{T}(undef, nt_q * q)
+    joint_cov = zeros(T, nt_q * q, nt_q * q)
+    joint_names = String[]
+    for a in 1:nt_q
+        ra = ((a - 1) * q + 1):(a * q)
+        joint_mu[ra] .= P * mus[a]
+        Caa = P * Sigs[a] * P'
+        joint_cov[ra, ra] .= T(0.5) .* (Caa .+ Caa')
+        for nm in base_labels
+            push!(joint_names, "$(nm)@s=$(round(s_vec[a], digits=3))")
+        end
+        Phi_ab = Matrix{T}(I, d, d)
+        for b in (a + 1):nt_q
+            Phi_ab = step_phis[b - 1] * Phi_ab
+            rb = ((b - 1) * q + 1):(b * q)
+            C_ba = P * (Phi_ab * Sigs[a]) * P'
+            joint_cov[rb, ra] .= C_ba
+            joint_cov[ra, rb] .= C_ba'
+        end
+    end
+    joint_sd = [_mc_safe_sd(joint_cov[i, i], joint_mu[i]) for i in 1:(nt_q * q)]
+    return (s_times = s_vec, names = joint_names, mean = joint_mu, cov = joint_cov, sd = joint_sd)
+end
+
+"""
+    multi_time_mahalanobis(obs, res, vars, s_times; ridge=1e-8) -> NamedTuple
+
+Joint multi-time Mahalanobis goodness-of-fit test comparing observed trajectory summary
+vector `obs` (ordered matching `multi_time_moments(res, vars, s_times).names`) against
+the structured coalescent moment-closure distribution.
+
+Returns `(stat, df, pvalue, z_scores, mean, cov, names)` where `pvalue = ccdf(Chisq(df), stat)`.
+"""
+function multi_time_mahalanobis(obs::AbstractVector{<:Real}, res, vars,
+                                s_times::AbstractVector{<:Real}; ridge::Real = 1e-8)
+    mt = multi_time_moments(res, vars, s_times)
+    p = length(mt.mean)
+    length(obs) == p || throw(DimensionMismatch("length(obs)=$(length(obs)) != expected $(p)"))
+    T = promote_type(eltype(mt.mean), eltype(obs))
+    r = T.(obs) .- T.(mt.mean)
+    quad, _, ok = _generic_cholesky_quad_logdet(r, Matrix{T}(mt.cov), Float64(ridge))
+    stat = ok ? quad : T(Inf)
+    pval = (ok && isfinite(_primal_val(stat))) ? ccdf(Chisq(p), max(0.0, _primal_val(stat))) : 0.0
+    z_scores = [_primal_val(mt.sd[i]) > 0.0 ? r[i] / mt.sd[i] : zero(T) for i in 1:p]
+    return (
+        stat = stat,
+        df = p,
+        pvalue = pval,
+        z_scores = z_scores,
+        mean = mt.mean,
+        cov = mt.cov,
+        names = mt.names,
+    )
+end
+
+"""
+    gaussian_synthetic_loglik(obs, res, vars; s=nothing, ridge=1e-8)
+
+`ForwardDiff`-compatible Gaussian Synthetic Log-Likelihood (Price et al. 2018) evaluated
+from a [`solve_structured_moments`](@ref) result `res` for observable subset `vars` at
+either a single backward time (`s = nothing` for terminal time, or `s::Real`) or a
+multi-time trajectory (`s::AbstractVector{<:Real}`, requiring `save_jacobians = true`).
+"""
+function gaussian_synthetic_loglik(obs::AbstractVector{<:Real}, res, vars;
+                                   s = nothing, ridge::Real = 1e-8)
+    mom = s isa AbstractVector ? multi_time_moments(res, vars, s) : marginal(res, vars; s = s)
+    p = length(mom.mean)
+    length(obs) == p || throw(DimensionMismatch("length(obs)=$(length(obs)) != expected $(p)"))
+    T = promote_type(eltype(mom.mean), eltype(obs))
+    r = T.(obs) .- T.(mom.mean)
+    quad, logdet_c, ok = _generic_cholesky_quad_logdet(r, Matrix{T}(mom.cov), Float64(ridge))
+    ok || return T(-Inf)
+    return T(-0.5) * (T(p) * log(T(2π)) + logdet_c + quad)
 end

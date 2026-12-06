@@ -249,6 +249,163 @@ using StableRNGs
         @test all(isfinite, g_s_ad)
         @test isapprox(g_s_ad, g_s_fd; rtol = 1e-4, atol = 1e-4)
     end
+
+    @testset "Milestone 4: Heterochronous closures, multi-time Mahalanobis & AD GSL" begin
+        # 1. Single-deme heterochronous impulse: A_mean & L_mean jump by +dn while A_var stays continuous
+        sgrid_h = sort!(unique(vcat(collect(range(0.0, 5.0; length = 51)), [0.999, 1.001, 2.499, 2.501])))
+        r_het1 = solve_single_deme_moments(10, _ -> 0.5, sgrid_h;
+                                           closure = NB2(),
+                                           sample_times = [1.0, 2.5],
+                                           sample_counts = [8, 6])
+        @test !r_het1.has_negative_variance
+        idx_pre = findfirst(==(0.999), sgrid_h)
+        idx_post = findfirst(==(1.001), sgrid_h)
+        @test isapprox(r_het1.A_mean[idx_post] - r_het1.A_mean[idx_pre], 8.0; atol = 0.25)
+        @test isapprox(r_het1.L_mean[idx_post] - r_het1.L_mean[idx_pre], 8.0; atol = 0.25)
+        # Variance is continuous across deterministic pulse (no jump in Var(A))
+        @test abs(r_het1.A_var[idx_post] - r_het1.A_var[idx_pre]) < 0.25
+
+        # 2. Multi-deme heterochronous validation against exact serially sampled 2-deme coalescent ensemble
+        F_mc = [25.0 3.0; 2.0 20.0]
+        G_mc = [0.0 2.0; 1.5 0.0]
+        Y_mc = [50.0, 50.0]
+        D_mc = [1.0, 1.0]
+        T_end_mc = 5.0
+        tf_mc = TFGY{Float64}([T_end_mc, 0.0], [F_mc, F_mc], [G_mc, G_mc], [Y_mc, Y_mc], [D_mc, D_mc], ["D1", "D2"])
+        res_het2 = solve_structured_moments(
+            tf_mc, [8, 8];
+            states = (:lineages, :cherries, :branch_lengths, :sackin),
+            closure = NB2(),
+            sample_times_fwd = [3.5],
+            sample_counts = [[6, 6]],
+            npoints = 101,
+        )
+        @test !res_het2.has_negative_variance
+        # Exact Gillespie structured coalescent with serial pulse at s = 1.5 (t_fwd = 3.5)
+        rng_mc = StableRNG(4041)
+        n_rep_mc = 300
+        a_end_s = Float64[]; c_end_s = Float64[]; b_end_s = Float64[]
+        w11 = F_mc[1, 1] / Y_mc[1]^2; w22 = F_mc[2, 2] / Y_mc[2]^2
+        w12 = F_mc[1, 2] / (Y_mc[1] * Y_mc[2]); w21 = F_mc[2, 1] / (Y_mc[1] * Y_mc[2])
+        tr12 = (F_mc[1, 2] + G_mc[1, 2]) / Y_mc[2]; tr21 = (F_mc[2, 1] + G_mc[2, 1]) / Y_mc[1]
+        for _ in 1:n_rep_mc
+            a1, a2, l1, l2, ch = 8, 8, 8, 8, 0
+            b_tot = 0.0
+            s_cur = 0.0
+            pulsed = false
+            while s_cur < T_end_mc
+                s_next_lim = (!pulsed && s_cur < 1.5) ? 1.5 : T_end_mc
+                r11 = w11 * a1 * (a1 - 1)
+                r22 = w22 * a2 * (a2 - 1)
+                r12 = w12 * a1 * a2
+                r21 = w21 * a2 * a1
+                j12 = max(0.0, tr12 - w12 * a1) * a2
+                j21 = max(0.0, tr21 - w21 * a2) * a1
+                rtot = r11 + r22 + r12 + r21 + j12 + j21
+                dt = rtot > 0.0 ? (-log(rand(rng_mc)) / rtot) : Inf
+                if s_cur + dt >= s_next_lim
+                    b_tot += (a1 + a2) * (s_next_lim - s_cur)
+                    s_cur = s_next_lim
+                    if !pulsed && s_cur >= 1.5 - 1e-12
+                        a1 += 6; a2 += 6; l1 += 6; l2 += 6
+                        pulsed = true
+                    end
+                    continue
+                end
+                b_tot += (a1 + a2) * dt
+                s_cur += dt
+                u = rand(rng_mc) * rtot
+                if (u -= r11) <= 0.0
+                    # Same-deme 1 coalescence
+                    p_tt = (l1 * (l1 - 1)) / (a1 * (a1 - 1))
+                    p_ti = (2 * l1 * (a1 - l1)) / (a1 * (a1 - 1))
+                    v = rand(rng_mc)
+                    if v < p_tt; l1 -= 2; ch += 1; elseif v < p_tt + p_ti; l1 -= 1; end
+                    a1 -= 1
+                elseif (u -= r22) <= 0.0
+                    p_tt = (l2 * (l2 - 1)) / (a2 * (a2 - 1))
+                    p_ti = (2 * l2 * (a2 - l2)) / (a2 * (a2 - 1))
+                    v = rand(rng_mc)
+                    if v < p_tt; l2 -= 2; ch += 1; elseif v < p_tt + p_ti; l2 -= 1; end
+                    a2 -= 1
+                elseif (u -= r12) <= 0.0
+                    t1 = rand(rng_mc) < (l1 / a1); t2 = rand(rng_mc) < (l2 / a2)
+                    t1 && (l1 -= 1); t2 && (l2 -= 1); (t1 && t2) && (ch += 1)
+                    a2 -= 1
+                elseif (u -= r21) <= 0.0
+                    t1 = rand(rng_mc) < (l1 / a1); t2 = rand(rng_mc) < (l2 / a2)
+                    t1 && (l1 -= 1); t2 && (l2 -= 1); (t1 && t2) && (ch += 1)
+                    a1 -= 1
+                elseif (u -= j12) <= 0.0
+                    if rand(rng_mc) < (l2 / a2); l2 -= 1; l1 += 1; end
+                    a2 -= 1; a1 += 1
+                else
+                    if rand(rng_mc) < (l1 / a1); l1 -= 1; l2 += 1; end
+                    a1 -= 1; a2 += 1
+                end
+            end
+            push!(a_end_s, Float64(a1 + a2))
+            push!(c_end_s, Float64(ch))
+            push!(b_end_s, b_tot)
+        end
+        emp_b_mean = sum(b_end_s) / n_rep_mc
+        emp_b_sd = sqrt(sum((x - emp_b_mean)^2 for x in b_end_s) / (n_rep_mc - 1))
+        emp_c_mean = sum(c_end_s) / n_rep_mc
+        emp_c_sd = sqrt(sum((x - emp_c_mean)^2 for x in c_end_s) / (n_rep_mc - 1))
+        @test isapprox(res_het2.B_tot_mean[end], emp_b_mean; atol = max(0.5, 3.5 * emp_b_sd / sqrt(n_rep_mc)))
+        @test isapprox(res_het2.C_tot_mean[end], emp_c_mean; atol = max(0.5, 3.5 * emp_c_sd / sqrt(n_rep_mc)))
+        @test isapprox(res_het2.C_tot_std[end], emp_c_sd; rtol = 0.25)
+
+        # 3. Multi-time moments, Mahalanobis test, and AD-compatible Gaussian Synthetic Likelihood
+        res_jac = solve_structured_moments(
+            tf_mc, [10, 10];
+            states = (:lineages, :cherries, :branch_lengths),
+            closure = NB2(),
+            npoints = 51,
+            save_jacobians = true,
+        )
+        s_pts = [1.0, 2.5, 4.0]
+        mt = multi_time_moments(res_jac, (:A_tot, :C_tot), s_pts)
+        @test length(mt.mean) == 6
+        @test size(mt.cov) == (6, 6)
+        @test isapprox(mt.cov, mt.cov'; atol = 1e-12)
+        # Positive temporal autocorrelation of A_tot between s=1.0 (idx 1) and s=2.5 (idx 3)
+        @test mt.cov[1, 3] > 0.0
+        # Diagonal blocks match single-time marginal()
+        m1 = marginal(res_jac, (:A_tot, :C_tot); s = 1.0)
+        @test isapprox(mt.mean[1:2], m1.mean; atol = 1e-12)
+        @test isapprox(mt.cov[1:2, 1:2], m1.cov; atol = 1e-12)
+
+        # Mahalanobis test: exact 0 at obs == mean, strongly rejected under large shift
+        mh0 = multi_time_mahalanobis(mt.mean, res_jac, (:A_tot, :C_tot), s_pts)
+        @test isapprox(mh0.stat, 0.0; atol = 1e-12)
+        @test isapprox(mh0.pvalue, 1.0; atol = 1e-12)
+        mh_bad = multi_time_mahalanobis(mt.mean .+ 6.0 .* mt.sd, res_jac, (:A_tot, :C_tot), s_pts)
+        @test mh_bad.stat > 20.0 && mh_bad.pvalue < 1e-3
+
+        # ForwardDiff gradient through multi-time gaussian_synthetic_loglik
+        obs_gsl = mt.mean .+ 0.3 .* mt.sd
+        function f_gsl_ad(θ)
+            T = eltype(θ)
+            f11 = exp(θ[1]); g12 = exp(θ[2])
+            Fm = T[f11 3.0; 2.0 20.0]
+            Gm = T[0.0 g12; 1.5 0.0]
+            Ym = T[50.0, 50.0]
+            Dm = T[1.0, 1.0]
+            tf_a = TFGY{T}([T_end_mc, 0.0], [Fm, Fm], [Gm, Gm], [Ym, Ym], [Dm, Dm], ["D1", "D2"])
+            r_a = solve_structured_moments(tf_a, [10, 10];
+                                           states = (:lineages, :cherries, :branch_lengths),
+                                           closure = NB2(), npoints = 31,
+                                           save_jacobians = true, reltol = 1e-8, abstol = 1e-10)
+            return gaussian_synthetic_loglik(obs_gsl, r_a, (:A_tot, :C_tot); s = s_pts, ridge = 1e-6)
+        end
+        θ_g = [log(25.0), log(2.0)]
+        g_gsl_ad = ForwardDiff.gradient(f_gsl_ad, θ_g)
+        eps_g = 1e-5
+        g_gsl_fd = [(f_gsl_ad(θ_g .+ eps_g .* (1:2 .== j)) - f_gsl_ad(θ_g .- eps_g .* (1:2 .== j))) / (2 * eps_g) for j in 1:2]
+        @test all(isfinite, g_gsl_ad)
+        @test isapprox(g_gsl_ad, g_gsl_fd; rtol = 5e-4, atol = 5e-4)
+    end
 end
 
 end
