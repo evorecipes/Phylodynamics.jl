@@ -62,7 +62,9 @@ mutable struct StochasticPhyloLogLik{RNG<:AbstractRNG}
     dt_max::Float64
     n_cle_substeps::Int
     resample_threshold::Float64
+    resample_events::Union{Nothing, BitVector}
     sort_resample::Bool
+    sort_mode::Symbol
     rng::RNG
 end
 
@@ -79,7 +81,9 @@ function StochasticPhyloLogLik(
     dt_max::Float64=0.1,
     n_cle_substeps::Int=0,
     resample_threshold::Float64=0.5,
+    resample_events::Union{Nothing, BitVector}=nothing,
     sort_resample::Bool=false,
+    sort_mode::Symbol=:hilbert,
     use_crn::Bool=false,
     rng::AbstractRNG=Random.default_rng(),
 )
@@ -88,11 +92,27 @@ function StochasticPhyloLogLik(
     p_map = Dict{Symbol, Int}(nm => i for (i, nm) in enumerate(model.param_names))
     infer_idx = [p_map[s] for s in infer_params]
     ws = RBParticleFilterWorkspace(model, tree, Np)
-    nz = use_crn ? PFNoise(Np, length(tree.events), length(model.reactions), max(1, n_cle_substeps); rng=rng) : nothing
+    # Size CRN noise substeps accurately for both fixed n_cle_substeps > 0 and adaptive dt_max (n_cle_substeps == 0)
+    n_sub_noise = if n_cle_substeps > 0
+        n_cle_substeps
+    elseif isempty(tree.events)
+        1
+    else
+        max_sub = 1
+        for ev in tree.events
+            dt_ev = ev.tend - ev.tbeg
+            if dt_ev > 0.0
+                ns = max(1, ceil(Int, dt_ev / dt_max))
+                ns > max_sub && (max_sub = ns)
+            end
+        end
+        max_sub
+    end
+    nz = use_crn ? PFNoise(Np, length(tree.events), length(model.reactions), n_sub_noise; rng=rng) : nothing
     return StochasticPhyloLogLik(
         model, tree, u0_f, base_pv, infer_idx, copy(base_pv),
         ws, nz, Np, mode, hybrid_threshold, twist_strength, dt_max,
-        n_cle_substeps, resample_threshold, sort_resample, rng,
+        n_cle_substeps, resample_threshold, resample_events, sort_resample, sort_mode, rng,
     )
 end
 
@@ -120,7 +140,10 @@ function (obj::StochasticPhyloLogLik)(θ_log::AbstractVector{<:Real}; noise::Uni
         twist_strength=obj.twist_strength, dt_max=obj.dt_max,
         n_cle_substeps=obj.n_cle_substeps,
         resample_threshold=obj.resample_threshold,
+        resample_events=obj.resample_events,
         sort_resample=obj.sort_resample,
+        sort_mode=obj.sort_mode,
+        record_ess=false,
         noise=noise,
         workspace=obj.workspace,
         rng=obj.rng,
@@ -261,18 +284,22 @@ function run_cpm_pmmh(
     dt_max::Float64=0.1,
     twist_strength::Float64=1.0,
     resample_threshold::Float64=0.5,
+    resample_events::Union{Nothing, BitVector}=nothing,
     sort_resample::Union{Nothing, Bool}=nothing,
+    sort_mode::Symbol=:hilbert,
+    adapt_cov::Bool=false,
+    adapt_scale::Float64=2.0,
     rng::AbstractRNG=Random.default_rng(),
 )
     t_start = time_ns()
     d = length(infer_params)
 
     L_prop = if !isnothing(proposal_cov)
-        cholesky(Symmetric(proposal_cov)).L
+        Matrix{Float64}(cholesky(Symmetric(proposal_cov)).L)
     elseif proposal_sd isa Float64
-        Diagonal(fill(proposal_sd, d))
+        Matrix{Float64}(Diagonal(fill(proposal_sd, d)))
     else
-        Diagonal(proposal_sd)
+        Matrix{Float64}(Diagonal(proposal_sd))
     end
 
     use_crn = (ρ > 0.0)
@@ -285,7 +312,9 @@ function run_cpm_pmmh(
         twist_strength=twist_strength, dt_max=dt_max,
         n_cle_substeps=n_cle_substeps,
         resample_threshold=resample_threshold,
+        resample_events=resample_events,
         sort_resample=do_sort,
+        sort_mode=sort_mode,
         use_crn=use_crn,
         rng=rng,
     )
@@ -309,6 +338,7 @@ function run_cpm_pmmh(
     accepted = falses(n_iter)
     z_step = Vector{Float64}(undef, d)
     step_buf = Vector{Float64}(undef, d)
+    adapt_start = max(60, div(burnin, 4))
 
     for it in 1:n_iter
         randn!(rng, z_step)
@@ -345,6 +375,23 @@ function run_cpm_pmmh(
         end
         ll_trace[it] = cur_ll
         lp_trace[it] = cur_lpost
+
+        # Haario-style burn-in empirical covariance adaptation (STRICTLY FROZEN after it == burnin!)
+        if adapt_cov && burnin >= adapt_start && it >= adapt_start && it <= burnin &&
+           (it == burnin || it % 50 == 0)
+            w_start = max(1, div(it, 3))
+            if it - w_start + 1 >= max(30, 5 * d)
+                C_emp = cov(@view log_chain[w_start:it, :])
+                if all(isfinite, C_emp)
+                    s_fac = (adapt_scale * adapt_scale) / d
+                    C_prop = Symmetric(s_fac .* C_emp .+ 1e-6 .* Matrix{Float64}(I, d, d))
+                    chol = cholesky(C_prop; check=false)
+                    if issuccess(chol)
+                        L_prop = Matrix{Float64}(chol.L)
+                    end
+                end
+            end
+        end
     end
 
     rt_sec = (time_ns() - t_start) / 1e9

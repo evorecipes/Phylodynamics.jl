@@ -319,6 +319,64 @@ end
         @test isapprox(m_coef.reactions[1].rate_scale, 2.0; atol=1e-12)
         @test isapprox(m_coef.reactions[2].rate_scale, 0.5; atol=1e-12)
 
+        # Brute-force verification of Poisson-binomial removal capacity conditioning `_rb_condition_le_cap!`
+        q_test = [0.25 0.60 0.80 0.35; 0.75 0.40 0.20 0.65]
+        cap = 2
+        Z_bf = 0.0
+        marg_bf = zeros(4)
+        for mask in 0:15
+            cnt = count_ones(mask)
+            cnt <= cap || continue
+            pr = 1.0
+            for j in 1:4
+                in1 = ((mask >> (j - 1)) & 1) == 1
+                pr *= in1 ? q_test[1, j] : (1.0 - q_test[1, j])
+            end
+            Z_bf += pr
+            for j in 1:4
+                if ((mask >> (j - 1)) & 1) == 1
+                    marg_bf[j] += pr
+                end
+            end
+        end
+        marg_bf ./= Z_bf
+        q_mut = copy(q_test)
+        dp_buf = zeros(6); tmp_buf = zeros(6); ldp_buf = zeros(6)
+        p_dp = Phylodynamics._rb_condition_le_cap!(q_mut, 1, [1, 2, 3, 4], cap, 2, dp_buf, tmp_buf, ldp_buf)
+        @test isapprox(exp(p_dp), Z_bf; atol=1e-12)
+        @test isapprox(q_mut[1, :], marg_bf; atol=1e-12)
+        @test isapprox(q_mut[2, :], 1.0 .- marg_bf; atol=1e-12)
+
+        # Hilbert 2D spatial locality & bijectivity property test
+        h_vals = [Phylodynamics._hilbert_index_2d(x, y) for x in 0:15 for y in 0:15]
+        @test length(unique(h_vals)) == 256
+        adj_diffs = [abs(Int(Phylodynamics._hilbert_index_2d(x, y)) - Int(Phylodynamics._hilbert_index_2d(x + 1, y))) for x in 0:14 for y in 0:15]
+        append!(adj_diffs, [abs(Int(Phylodynamics._hilbert_index_2d(x, y)) - Int(Phylodynamics._hilbert_index_2d(x, y + 1))) for x in 0:15 for y in 0:14])
+        rng_h = StableRNG(8381)
+        rand_diffs = [abs(Int(Phylodynamics._hilbert_index_2d(rand(rng_h, 0:15), rand(rng_h, 0:15))) -
+                          Int(Phylodynamics._hilbert_index_2d(rand(rng_h, 0:15), rand(rng_h, 0:15)))) for _ in 1:500]
+        @test mean(adj_diffs) < 0.25 * mean(rand_diffs)
+
+        # Destructive sampling feasibility guard (B2-2) + hybrid re-entry guard (B2-3) + fixed resample_events
+        t_dest2 = parse_mgp_newick("([&&PhyloPOMP type=sample]:0.5,[&&PhyloPOMP type=sample]:0.8)[&&PhyloPOMP type=node]:0.3;", t0=0.0, time=1.1)
+        ll_dest2 = run_rb_pf(m_2ch, t_dest2, (S=50.0, I1=2.0, I2=8.0, R=0.0),
+                             (β1=1.2, β2=1.2, γ1=0.3, γ2=0.3, pop=60.0, ψ=0.0, χ=0.4);
+                             Np=128, mode=:exact_jump, twist_strength=0.0, rng=StableRNG(8382))
+        @test isfinite(ll_dest2.loglik) && ll_dest2.survival_rate > 0.0
+
+        seir_m_re = make_seir_model(; destruct_to_R=true)
+        t_re = parse_mgp_newick("(([&&PhyloPOMP type=sample]:0.8,[&&PhyloPOMP type=sample]:1.0)[&&PhyloPOMP type=node]:0.5,[&&PhyloPOMP type=sample]:1.2)[&&PhyloPOMP type=node]:0.3;", t0=0.0, time=1.8)
+        res_re = run_rb_pf(seir_m_re, t_re, (S=180.0, E=12.0, I=12.0, R=0.0),
+                           (β=0.5, σ=0.4, γ=0.8, ω=0.0, ψ=0.0, χ=0.05, pop=204.0);
+                           Np=64, mode=:hybrid, hybrid_threshold=10.0, n_cle_substeps=4, twist_strength=0.0, rng=StableRNG(8383))
+        @test isfinite(res_re.loglik) && res_re.survival_rate > 0.5
+
+        sched = falses(length(t_re.events)); sched[2] = true; sched[4] = true
+        res_sched = run_rb_pf(seir_m_re, t_re, (S=180.0, E=12.0, I=12.0, R=0.0),
+                              (β=0.5, σ=0.4, γ=0.8, ω=0.0, ψ=0.0, χ=0.05, pop=204.0);
+                              Np=64, mode=:cle, n_cle_substeps=4, resample_events=sched, twist_strength=0.0, rng=StableRNG(8384))
+        @test isfinite(res_sched.loglik) && res_sched.n_resamples == 2
+
         # Exact LBDP multi-branch check vs lbdp_exact
         t_lb = parse_mgp_newick("(((:0.3,:0.5):0.4,(:0.2,:0):0.6):0.3,:0.9):0.2;", t0=0.0, time=1.6)
         lbdp_m = make_lbdp_model()
@@ -388,6 +446,23 @@ end
         end
         @test split_rhat(ch_mat) < 1.15
         @test isapprox(mean(ch_mat), ex_mean; atol=0.40 * ex_sd)
+
+        # B2-1 fix: dt_max CRN noise sizing + burn-in adapt_cov check
+        ll_dt_crn = StochasticPhyloLogLik(
+            sir_m, t_syn, u0_big, (ω=0.0, ψ=0.0, χ=0.05, pop=5000.0), [:β, :γ];
+            Np=32, mode=:cle, dt_max=0.05, n_cle_substeps=0, use_crn=true, rng=StableRNG(8411),
+        )
+        max_dt_syn = maximum(ev.tend - ev.tbeg for ev in t_syn.events)
+        @test ll_dt_crn.noise.n_substeps == max(1, ceil(Int, max_dt_syn / 0.05)) && ll_dt_crn.noise.n_substeps > 1
+        @test isfinite(ll_dt_crn([log(2.2), log(2.0)]))
+
+        res_adp = run_cpm_pmmh(
+            sir_m, t_syn, u0_big, (ω=0.0, ψ=0.0, χ=0.05, pop=5000.0), [:β, :γ], [2.2, 2.0],
+            θ -> logpdf(LogNormal(log(2.2), 0.5), θ[1]) + logpdf(LogNormal(log(2.0), 0.5), θ[2]);
+            n_iter=160, burnin=100, Np=32, ρ=0.90, proposal_sd=0.1, mode=:cle, n_cle_substeps=4,
+            adapt_cov=true, rng=StableRNG(8412),
+        )
+        @test all(isfinite, res_adp.loglik_trace) && res_adp.accept_rate > 0.05
 
         # Direct PhyloTree dispatch on run_rb_pf
         rn_sir = @reaction_network SIR_Dispatch begin

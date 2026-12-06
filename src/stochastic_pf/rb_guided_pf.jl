@@ -1235,8 +1235,10 @@ function run_rb_pf(
     dt_max::Float64=0.1,
     n_cle_substeps::Int=0,
     resample_threshold::Float64=0.5,
+    resample_events::Union{Nothing, BitVector}=nothing,
     sort_resample::Bool=false,
     sort_mode::Symbol=:hilbert,
+    record_ess::Bool=true,
     noise::Union{Nothing, PFNoise}=nothing,
     workspace::Union{Nothing, RBParticleFilterWorkspace}=nothing,
     doob_guide::Union{Nothing, DoobGuide}=nothing,
@@ -1255,6 +1257,10 @@ function run_rb_pf(
     ws.n_ev == length(tree.events) || throw(DimensionMismatch("Workspace n_ev=$(ws.n_ev) != length(tree.events)=$(length(tree.events))"))
     ws.n_rxns == length(model.reactions) || throw(DimensionMismatch("Workspace n_rxns=$(ws.n_rxns) != length(model.reactions)=$(length(model.reactions))"))
     length(u0_f) == model.n_species || throw(DimensionMismatch("length(u0)=$(length(u0_f)) != model.n_species=$(model.n_species)"))
+    if !isnothing(resample_events)
+        length(resample_events) == length(tree.events) ||
+            throw(DimensionMismatch("length(resample_events)=$(length(resample_events)) != length(tree.events)=$(length(tree.events))"))
+    end
     if !isnothing(noise)
         noise.Np >= Np || throw(DimensionMismatch("PFNoise Np=$(noise.Np) < requested Np=$Np"))
         noise.n_events >= length(tree.events) || throw(DimensionMismatch("PFNoise n_events=$(noise.n_events) < length(tree.events)=$(length(tree.events))"))
@@ -1276,7 +1282,8 @@ function run_rb_pf(
     return _run_rb_pf_core(
         model, tree, u0_f, pvec, ws, dg, lg, noise, rng,
         Np, mode, hybrid_threshold, twist_strength, dt_max,
-        n_cle_substeps, resample_threshold, sort_resample, sort_mode, t_start,
+        n_cle_substeps, resample_threshold, resample_events,
+        sort_resample, sort_mode, record_ess, t_start,
     )
 end
 
@@ -1297,10 +1304,12 @@ function _run_rb_pf_core(
     dt_max::Float64,
     n_cle_substeps::Int,
     resample_threshold::Float64,
+    resample_events::RE,
     sort_resample::Bool,
     sort_mode::Symbol,
+    record_ess::Bool,
     t_start::UInt64,
-) where {DG, LG, NZ, RNG<:AbstractRNG}
+) where {DG, LG, NZ, RE, RNG<:AbstractRNG}
     n_sp = model.n_species
     m = model.n_demes
     inf_idx = model.infected_idx
@@ -1591,15 +1600,18 @@ function _run_rb_pf_core(
                 par = ev.parlin
                 w_nd_tot = 0.0
                 w_d_tot = 0.0
+                fill!(ell_buf, 0.0)
+                for lid in alllins
+                    for k in 1:m
+                        ell_buf[k] += Q[k, lid]
+                    end
+                end
                 for k in 1:m
                     qk = Q[k, par]
                     qk > 0.0 || continue
                     nk = X[inf_idx[k]]
                     nk >= 1.0 - 1e-9 || continue
-                    ℓk_post = 0.0
-                    for lid in alllins
-                        ℓk_post += Q[k, lid]
-                    end
+                    ℓk_post = ell_buf[k]
                     ψk = model.ψ_param_idx[k] > 0 ? pvec[model.ψ_param_idx[k]] : 0.0
                     χk = model.χ_param_idx[k] > 0 ? pvec[model.χ_param_idx[k]] : 0.0
                     w_nd_tot += qk * ψk * max(0.0, nk - ℓk_post)
@@ -1613,20 +1625,27 @@ function _run_rb_pf_core(
                         u_ts = isnothing(noise) ? rand(rng) : _pf_normcdf(noise.Z_branch[ev_i, p])
                         if u_ts < p_dest
                             r_d = rand(rng) * w_d_tot
-                            chosen_k = 1
+                            chosen_k = 0
                             for k in 1:m
+                                qk = Q[k, par]
+                                qk > 0.0 || continue
+                                nk = X[inf_idx[k]]
+                                nk >= 1.0 - 1e-9 || continue
+                                nk - 1.0 >= ell_buf[k] - 1e-6 || continue
                                 χk = model.χ_param_idx[k] > 0 ? pvec[model.χ_param_idx[k]] : 0.0
-                                wk = Q[k, par] * χk * X[inf_idx[k]]
+                                wk = qk * χk * nk
                                 if wk > 0.0
                                     chosen_k = k
                                     r_d -= wk
                                     r_d <= 0.0 && break
                                 end
                             end
-                            X[inf_idx[chosen_k]] = max(0.0, X[inf_idx[chosen_k]] - 1.0)
-                            di = model.destruct_target_idx[chosen_k]
-                            if di > 0
-                                X[di] += 1.0
+                            if chosen_k > 0
+                                X[inf_idx[chosen_k]] = max(0.0, X[inf_idx[chosen_k]] - 1.0)
+                                di = model.destruct_target_idx[chosen_k]
+                                if di > 0
+                                    X[di] += 1.0
+                                end
                             end
                         end
                     end
@@ -1661,9 +1680,6 @@ function _run_rb_pf_core(
                 end
 
                 if !use_cle
-                    for si in 1:n_sp
-                        X[si] = max(0.0, round(X[si]))
-                    end
                     if m == 1
                         ell_buf[1] = Float64(n_act)
                     else
@@ -1675,7 +1691,23 @@ function _run_rb_pf_core(
                             end
                         end
                     end
-                    while t_cur < tf_int
+                    for si in 1:n_sp
+                        X[si] = max(0.0, round(X[si]))
+                    end
+                    # Feasibility guard on hybrid CLE -> exact-jump re-entry:
+                    # rounding X_k must not drop below the active lineage mass ceil(ℓ_k).
+                    for k in 1:m
+                        min_req = ceil(ell_buf[k] - 1e-9)
+                        if X[inf_idx[k]] < min_req
+                            if X[inf_idx[k]] + 0.5 >= ell_buf[k] - 1e-9
+                                X[inf_idx[k]] = min_req
+                            else
+                                live = false
+                                break
+                            end
+                        end
+                    end
+                    while live && t_cur < tf_int
                         if mode == :hybrid
                             all_big = true
                             for k in 1:m
@@ -1926,7 +1958,8 @@ function _run_rb_pf_core(
         lse = _pf_logsumexp(logw)
         if !isfinite(lse)
             rt = (time_ns() - t_start) / 1e6
-            return PFResult(-Inf, ess_trace[1:n_ess_recorded], 0.0, 0.0, 0.0, total_deaths, n_resamples, rt, Np,
+            et_dead = record_ess ? copy(view(ess_trace, 1:n_ess_recorded)) : Float64[]
+            return PFResult(-Inf, et_dead, 0.0, 0.0, 0.0, total_deaths, n_resamples, rt, Np,
                             "Catalyst_RBPF_$(mode)")
         end
 
@@ -1941,7 +1974,14 @@ function _run_rb_pf_core(
         ess_trace[ev_i] = ess
 
         is_last = (ev_i == n_ev)
-        if is_last || (ess < resample_threshold * Np)
+        do_resamp = if is_last
+            true
+        elseif !isnothing(resample_events)
+            resample_events[ev_i]
+        else
+            ess < resample_threshold * Np
+        end
+        if do_resamp
             total_ll += lse - log(Np)
             if !is_last
                 u0_r = isnothing(noise) ? rand(rng) : _pf_normcdf(noise.Z_resamp[ev_i])
@@ -2020,8 +2060,17 @@ function _run_rb_pf_core(
     rt = (time_ns() - t_start) / 1e6
     surv = 1.0 - total_deaths / (Np * max(1, n_ev))
     mname = "Catalyst_RBPF_$(mode)" * (twist_strength > 0.0 ? "_twisted" : "_untwisted")
-    et = copy(ess_trace)
-    return PFResult(total_ll, et, minimum(et), mean(et), surv, total_deaths, n_resamples, rt, Np, mname)
+    min_e = Inf
+    sum_e = 0.0
+    @inbounds for i in 1:n_ess_recorded
+        ei = ess_trace[i]
+        ei < min_e && (min_e = ei)
+        sum_e += ei
+    end
+    mean_e = n_ess_recorded > 0 ? sum_e / n_ess_recorded : 0.0
+    min_e = n_ess_recorded > 0 ? min_e : 0.0
+    et = record_ess ? copy(view(ess_trace, 1:n_ess_recorded)) : Float64[]
+    return PFResult(total_ll, et, min_e, mean_e, surv, total_deaths, n_resamples, rt, Np, mname)
 end
 
 

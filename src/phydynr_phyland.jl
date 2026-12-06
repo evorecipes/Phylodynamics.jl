@@ -954,7 +954,7 @@ end
 
 Compute the structured coalescent log-likelihood given a `DatedTree` and a `TFGY` demographic history
 (ported from `phydynR/R/colik.pik0.R` and `colikModular.R`).
-Supports `likelihood = :PL2` (default), `:PL1`, `:QL`, and `:MASCOT` (exact Müller et al. 2018 Eq. 2
+Supports `likelihood = :PL2` (default), `:PL1`, `:QL`, and `:MASCOT` (Müller et al. 2018 Eq. 2
 adaptive ODE), and generic element types `TFGY{T}` (including `ForwardDiff.Dual`).
 """
 function colik_pik_fgy(
@@ -973,7 +973,10 @@ function colik_pik_fgy(
     rtol::Float64 = 1e-4,
     atol::Float64 = 1e-6,
     min_y::Float64 = 1e-6,
-    record_branch_kernels::Bool = false
+    record_branch_kernels::Bool = false,
+    eventTimes::Union{Nothing,Vector{Float64}} = nothing,
+    extantAtEvent_list::Union{Nothing,Vector{Vector{Int}}} = nothing,
+    nodesAtHeight::Union{Nothing,Vector{Vector{Int}}} = nothing
 ) where {T<:Real}
     T_eff = sampleStates === nothing ? T : promote_type(T, eltype(sampleStates))
     if T_eff !== Float64
@@ -999,7 +1002,10 @@ function colik_pik_fgy(
             sampleStates=sampleStates,
             rtol=rtol,
             atol=atol,
-            min_y=min_y
+            min_y=min_y,
+            eventTimes=eventTimes,
+            extantAtEvent_list=extantAtEvent_list,
+            nodesAtHeight=nodesAtHeight
         )
     end
 
@@ -1049,11 +1055,13 @@ function colik_pik_fgy(
     bdt.mstates .= bdt.lstates
     fill!(bdt.ustates, 0.0)
 
-    eventTimes = sort!(unique(bdt.heights))
-    if isfinite(maxHeight)
-        filter!(h -> h <= maxHeight, eventTimes)
+    if eventTimes === nothing || extantAtEvent_list === nothing || nodesAtHeight === nothing
+        eventTimes = sort!(unique(bdt.heights))
+        if isfinite(maxHeight)
+            filter!(h -> h <= maxHeight, eventTimes)
+        end
+        extantAtEvent_list, nodesAtHeight = eventTimes2extant(eventTimes, bdt.heights, bdt.parentheight)
     end
-    extantAtEvent_list, nodesAtHeight = eventTimes2extant(eventTimes, bdt.heights, bdt.parentheight)
 
     A_trace = Vector{Float64}[]
     empty!(bdt.lnS)

@@ -603,16 +603,19 @@ function solvePikMASCOT(
     end
 
     hres = length(tfgy.times)
-    treeT = abs(tfgy.times[1] - tfgy.times[end])
     dt_grid = hres > 1 ? abs(tfgy.times[2] - tfgy.times[1]) : dt_tot
 
-    idx0 = _fgy_index_at_height(h0, hres, treeT)
-    idx1 = _fgy_index_at_height(h1, hres, treeT)
+    lo_const = 1
     is_const = true
-    if idx0 != idx1
-        lo, hi = minmax(idx0, idx1)
-        F0, G0, Y0 = tfgy.Fs[lo], tfgy.Gs[lo], tfgy.Ys[lo]
-        for idx in (lo + 1):hi
+    if hres > 1
+        t_start = tfgy.times[1] - h0
+        t_end = tfgy.times[1] - h1
+        i0 = clamp(searchsortedlast(tfgy.times, t_start; rev = true), 1, hres - 1)
+        i1 = clamp(searchsortedlast(tfgy.times, t_end; rev = true), 1, hres - 1)
+        lo_const = min(i0, i1)
+        hi_const = min(hres, max(i0, i1) + 1)
+        F0, G0, Y0 = tfgy.Fs[lo_const], tfgy.Gs[lo_const], tfgy.Ys[lo_const]
+        for idx in (lo_const + 1):hi_const
             if tfgy.Fs[idx] != F0 || tfgy.Gs[idx] != G0 || tfgy.Ys[idx] != Y0
                 is_const = false
                 break
@@ -657,9 +660,8 @@ function solvePikMASCOT(
 
     B_mats = (record_kernels && T === Float64) ? [Matrix{Float64}(I, m, m) for _ in 1:n] : nothing
 
-    last_idx = idx0
     is_diag = is_const ?
-        _load_mascot_rates!(R, phi_sym, tfgy, last_idx, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur) :
+        _load_mascot_rates!(R, phi_sym, tfgy, lo_const, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur) :
         _load_mascot_rates_at_height!(R, phi_sym, tfgy, h0, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
 
     # Fast path: constant diagonal TFGY on [h0, h1]
@@ -827,7 +829,7 @@ function solvePikMASCOT(
             end
 
             if h < h1 - h_eps
-                if max_corr <= 1e-12 && (is_const || _fgy_index_at_height(h, hres, treeT) == last_idx)
+                if max_corr <= 1e-12
                     @inbounds for z in 1:n, k in 1:m
                         k1[k, z] = k7[k, z]
                     end
