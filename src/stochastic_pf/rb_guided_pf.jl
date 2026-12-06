@@ -1419,7 +1419,12 @@ function _run_rb_pf_core(
                 ch = ev.chillins[1]
                 tot_r = 0.0
                 n_prev = n_act - 1
+                hint = ev.deme_hint
                 for k in 1:m
+                    if hint > 0 && hint <= m && k != hint
+                        u_buf[k] = 0.0
+                        continue
+                    end
                     xk = X[inf_idx[k]]
                     cap_prev = floor(Int, xk - 1.0 + 1e-9)
                     if cap_prev < 0
@@ -1614,7 +1619,12 @@ function _run_rb_pf_core(
                 par = ev.parlin
                 ch = ev.chillins[1]
                 tot_s = 0.0
+                hint = ev.deme_hint
                 for k in 1:m
+                    if hint > 0 && hint <= m && k != hint
+                        u_buf[k] = 0.0
+                        continue
+                    end
                     ψk = model.ψ_param_idx[k] > 0 ? pvec[model.ψ_param_idx[k]] : 0.0
                     wk = (ψk > 0.0 && X[inf_idx[k]] >= 1.0 - 1e-9) ? Q[k, par] * ψk : 0.0
                     u_buf[k] = wk
@@ -1641,8 +1651,12 @@ function _run_rb_pf_core(
                         ell_buf[k] += Q[k, lid]
                     end
                 end
+                hint = ev.deme_hint
                 for k in 1:m
                     u_buf[k] = 0.0
+                    if hint > 0 && hint <= m && k != hint
+                        continue
+                    end
                     qk = Q[k, par]
                     qk > 0.0 || continue
                     nk = X[inf_idx[k]]
@@ -1699,7 +1713,7 @@ function _run_rb_pf_core(
                         p_dest = w_d_tot / tot_s
                         u_ts = isnothing(noise) ? rand(rng) : min(_pf_normcdf(noise.Z_branch[ev_i, p]), 1.0 - 1e-15)
                         if u_ts < p_dest
-                            r_d = rand(rng) * w_d_tot
+                            r_d = (u_ts / p_dest) * w_d_tot
                             chosen_k = 0
                             for k in 1:m
                                 wk = u_buf[k]
@@ -1718,7 +1732,8 @@ function _run_rb_pf_core(
                                 if m > 1 && n_act > 0
                                     cap_after = floor(Int, X[inf_idx[chosen_k]] + 1e-9)
                                     if cap_after < n_act
-                                        _rb_condition_le_cap!(Q, chosen_k, alllins, cap_after, m, pb_dp, pb_tmp, pb_q)
+                                        c_ll = _rb_condition_le_cap!(Q, chosen_k, alllins, cap_after, m, pb_dp, pb_tmp, pb_q)
+                                        isfinite(c_ll) || (live = false)
                                     end
                                 end
                             end

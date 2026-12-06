@@ -558,6 +558,17 @@ end
                               (β=0.8, σ=0.5, γ=0.1, ω=0.0, ψ=0.5, χ=0.0, pop=55.0);
                               Np=128, mode=:exact_jump, rng=StableRNG(8423))
         @test isfinite(res_nd_pb.loglik) && res_nd_pb.survival_rate > 0.0
+
+        # 5. Round 7 freeze check: ev.deme_hint enforced in _run_rb_pf_core likelihood (matching FSMarkovGuide)
+        tr_hint_E = parse_mgp_newick("[&&PhyloPOMP type=sample deme=E]:0.2;"; t0=0.0, time=0.2, deme_names=["E", "I"])
+        tr_hint_I = parse_mgp_newick("[&&PhyloPOMP type=sample deme=I]:0.2;"; t0=0.0, time=0.2, deme_names=["E", "I"])
+        res_hE = run_rb_pf(seir_m2, tr_hint_E, (S=50.0, E=5.0, I=5.0, R=0.0),
+                           (β=0.8, σ=0.5, γ=0.1, ω=0.0, ψ=0.0, χ=0.5, pop=60.0);
+                           Np=32, mode=:exact_jump, rng=StableRNG(8424))
+        res_hI = run_rb_pf(seir_m2, tr_hint_I, (S=50.0, E=5.0, I=5.0, R=0.0),
+                           (β=0.8, σ=0.5, γ=0.1, ω=0.0, ψ=0.0, χ=0.5, pop=60.0);
+                           Np=32, mode=:exact_jump, rng=StableRNG(8424))
+        @test res_hE.loglik == -Inf && isfinite(res_hI.loglik)
     end
 
 end
