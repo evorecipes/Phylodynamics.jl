@@ -65,6 +65,7 @@ mutable struct StochasticPhyloLogLik{RNG<:AbstractRNG}
     resample_events::Union{Nothing, BitVector}
     sort_resample::Bool
     sort_mode::Symbol
+    sort_scale::Symbol
     rng::RNG
 end
 
@@ -84,6 +85,7 @@ function StochasticPhyloLogLik(
     resample_events::Union{Nothing, BitVector}=nothing,
     sort_resample::Bool=false,
     sort_mode::Symbol=:hilbert,
+    sort_scale::Symbol=:minmax,
     use_crn::Bool=false,
     rng::AbstractRNG=Random.default_rng(),
 )
@@ -108,11 +110,15 @@ function StochasticPhyloLogLik(
         end
         max_sub
     end
-    nz = use_crn ? PFNoise(Np, length(tree.events), length(model.reactions), n_sub_noise; rng=rng) : nothing
+    has_ψ = any(k -> model.ψ_param_idx[k] > 0 && (base_pv[model.ψ_param_idx[k]] > 0.0 || model.ψ_param_idx[k] in infer_idx), 1:model.n_demes)
+    has_χ = any(k -> model.χ_param_idx[k] > 0 && (base_pv[model.χ_param_idx[k]] > 0.0 || model.χ_param_idx[k] in infer_idx), 1:model.n_demes)
+    need_br = (model.n_demes > 1) || (has_ψ && has_χ)
+    nz = use_crn ? PFNoise(Np, length(tree.events), length(model.reactions), n_sub_noise;
+                           need_branch=need_br, rng=rng) : nothing
     return StochasticPhyloLogLik(
         model, tree, u0_f, base_pv, infer_idx, copy(base_pv),
         ws, nz, Np, mode, hybrid_threshold, twist_strength, dt_max,
-        n_cle_substeps, resample_threshold, resample_events, sort_resample, sort_mode, rng,
+        n_cle_substeps, resample_threshold, resample_events, sort_resample, sort_mode, sort_scale, rng,
     )
 end
 
@@ -143,6 +149,7 @@ function (obj::StochasticPhyloLogLik)(θ_log::AbstractVector{<:Real}; noise::Uni
         resample_events=obj.resample_events,
         sort_resample=obj.sort_resample,
         sort_mode=obj.sort_mode,
+        sort_scale=obj.sort_scale,
         record_ess=false,
         noise=noise,
         workspace=obj.workspace,
@@ -287,6 +294,7 @@ function run_cpm_pmmh(
     resample_events::Union{Nothing, BitVector}=nothing,
     sort_resample::Union{Nothing, Bool}=nothing,
     sort_mode::Symbol=:hilbert,
+    sort_scale::Symbol=:minmax,
     adapt_cov::Bool=false,
     adapt_scale::Float64=2.0,
     rng::AbstractRNG=Random.default_rng(),
@@ -315,6 +323,7 @@ function run_cpm_pmmh(
         resample_events=resample_events,
         sort_resample=do_sort,
         sort_mode=sort_mode,
+        sort_scale=sort_scale,
         use_crn=use_crn,
         rng=rng,
     )

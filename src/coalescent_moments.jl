@@ -174,24 +174,40 @@ function _coalescent_moment_initial(layout, samples)
 end
 
 function _coalescent_moment_rhs!(du, u, F, G, Y, layout;
-    descendant_mean = (x, a) -> iszero(a) ? zero(x) : x / a)
+    descendant_mean = (x, a) -> iszero(a) ? zero(x) : x / a,
+    p_buf = nothing,
+    means_buf = nothing)
     fill!(du, 0)
     m, k, groups = layout.m, layout.k, layout.groups
     A = view(u, groups[:lineages])
     dA = view(du, groups[:lineages])
-    p = A ./ Y
-    for i in 1:m, j in 1:m
-        coal = F[i, j] * p[i] * p[j]
-        transfer = (F[i, j] * (1 - p[i]) + G[i, j]) * p[j]
+    if p_buf === nothing
+        p = A ./ Y
+    else
+        @inbounds for i in 1:m
+            p_buf[i] = A[i] / Y[i]
+        end
+        p = p_buf
+    end
+    has_jumps = haskey(groups, :jumps)
+    has_coal = haskey(groups, :coalescences)
+    @inbounds for j in 1:m, i in 1:m
+        Fij = F[i, j]
+        Gij = G[i, j]
+        if iszero(Fij) && iszero(Gij)
+            continue
+        end
+        coal = Fij * p[i] * p[j]
+        transfer = (Fij * (1 - p[i]) + Gij) * p[j]
         dA[j] -= coal
         if i != j
             dA[i] += transfer
             dA[j] -= transfer
         end
-        if haskey(groups, :jumps) && i != j
-            du[groups[:jumps][i + (j - 1) * m]] = (F[i, j] + G[i, j]) * p[j]
+        if has_jumps && i != j
+            du[groups[:jumps][i + (j - 1) * m]] = (Fij + Gij) * p[j]
         end
-        if haskey(groups, :coalescences)
+        if has_coal
             du[groups[:coalescences][i + (j - 1) * m]] = coal
         end
     end
@@ -201,34 +217,63 @@ function _coalescent_moment_rhs!(du, u, F, G, Y, layout;
     if haskey(groups, :external)
         L = reshape(view(u, groups[:external]), m, k)
         dL = reshape(view(du, groups[:external]), m, k)
-        for i in 1:m, j in 1:m
+        ch_rng = groups[:cherries]
+        @inbounds for j in 1:m, i in 1:m
+            Fij = F[i, j]
+            Gij = G[i, j]
+            if iszero(Fij) && iszero(Gij)
+                continue
+            end
+            invYi = 1 / Y[i]
+            invYj = 1 / Y[j]
+            has_F = !iszero(Fij)
             for a in 1:k
-                dL[i, a] -= F[i, j] * (L[i, a] / Y[i]) * p[j]
-                dL[j, a] -= F[i, j] * p[i] * (L[j, a] / Y[j])
+                if has_F
+                    dL[i, a] -= Fij * (L[i, a] * invYi) * p[j]
+                    dL[j, a] -= Fij * p[i] * (L[j, a] * invYj)
+                end
                 if i != j
-                    transfer = (F[i, j] * (1 - p[i]) + G[i, j]) * L[j, a] / Y[j]
+                    transfer = (Fij * (1 - p[i]) + Gij) * (L[j, a] * invYj)
                     dL[i, a] += transfer
                     dL[j, a] -= transfer
                 end
             end
-            for (index, (a, b)) in enumerate(layout.cherry_pairs)
-                rate = L[i, a] * L[j, b]
-                a != b && (rate += L[i, b] * L[j, a])
-                du[groups[:cherries][index]] += F[i, j] * rate / (Y[i] * Y[j])
+            if has_F
+                f_yy = Fij * invYi * invYj
+                for (index, (a, b)) in enumerate(layout.cherry_pairs)
+                    rate = L[i, a] * L[j, b]
+                    a != b && (rate += L[i, b] * L[j, a])
+                    du[ch_rng[index]] += f_yy * rate
+                end
             end
         end
     end
     if haskey(groups, :descendants)
         X = view(u, groups[:descendants])
         dX = view(du, groups[:descendants])
-        means = descendant_mean.(X, A)
-        for i in 1:m, j in 1:m
+        if means_buf === nothing
+            means = descendant_mean.(X, A)
+        else
+            @inbounds for i in 1:m
+                means_buf[i] = descendant_mean(X[i], A[i])
+            end
+            means = means_buf
+        end
+        s_idx = only(groups[:sackin])
+        @inbounds for j in 1:m, i in 1:m
+            Fij = F[i, j]
+            Gij = G[i, j]
+            if iszero(Fij) && iszero(Gij)
+                continue
+            end
             if i != j
-                transfer = (F[i, j] + G[i, j]) * p[j] * means[j]
+                transfer = (Fij + Gij) * p[j] * means[j]
                 dX[i] += transfer
                 dX[j] -= transfer
             end
-            du[only(groups[:sackin])] += F[i, j] * p[i] * p[j] * (means[i] + means[j])
+            if !iszero(Fij)
+                du[s_idx] += Fij * p[i] * p[j] * (means[i] + means[j])
+            end
         end
     end
     for (name, program) in layout.programs
@@ -238,22 +283,46 @@ function _coalescent_moment_rhs!(du, u, F, G, Y, layout;
         score = only(groups[Symbol(name, :_score)])
         lengths = Symbol(name, :_lengths)
         if haskey(groups, lengths)
-            du[groups[lengths]] .= vec(sum(H; dims=1))
+            lrng = groups[lengths]
+            @inbounds for a in 1:n
+                s_col = zero(eltype(du))
+                for i in 1:m
+                    s_col += H[i, a]
+                end
+                du[lrng[a]] = s_col
+            end
         end
-        for i in 1:m, j in 1:m
+        @inbounds for j in 1:m, i in 1:m
+            Fij = F[i, j]
+            Gij = G[i, j]
+            if iszero(Fij) && iszero(Gij)
+                continue
+            end
+            invYj = 1 / Y[j]
             if i != j
+                tr_coef = (Fij * (1 - p[i]) + Gij) * invYj
                 for b in 1:n
-                    transfer = (F[i, j] * (1 - p[i]) + G[i, j]) * H[j, b] / Y[j]
+                    transfer = tr_coef * H[j, b]
                     dH[i, b] += transfer
                     dH[j, b] -= transfer
                 end
             end
-            for a in 1:n, b in 1:n
-                rate = F[i, j] * (H[i, a] / Y[i]) * (H[j, b] / Y[j])
-                dH[i, a] -= rate
-                dH[j, b] -= rate
-                dH[i, program.parent[a, b]] += rate
-                du[score] += program.increments[a, b] * rate
+            if !iszero(Fij)
+                f_yy = Fij / (Y[i] * Y[j])
+                for b in 1:n
+                    hjb = H[j, b]
+                    iszero(hjb) && continue
+                    f_hjb = f_yy * hjb
+                    for a in 1:n
+                        hia = H[i, a]
+                        iszero(hia) && continue
+                        rate = f_hjb * hia
+                        dH[i, a] -= rate
+                        dH[j, b] -= rate
+                        dH[i, program.parent[a, b]] += rate
+                        du[score] += program.increments[a, b] * rate
+                    end
+                end
             end
         end
     end
@@ -288,6 +357,25 @@ function _moment_fgy_at(tfgy, t)
     return (w .* tfgy.Fs[h] .+ (1 - w) .* tfgy.Fs[h + 1],
         w .* tfgy.Gs[h] .+ (1 - w) .* tfgy.Gs[h + 1],
         w .* tfgy.Ys[h] .+ (1 - w) .* tfgy.Ys[h + 1])
+end
+
+function _moment_fgy_at!(F_buf::Matrix{Float64}, G_buf::Matrix{Float64}, Y_buf::Vector{Float64}, tfgy::TFGY, t::Float64)
+    times = tfgy.times
+    h = clamp(searchsortedlast(times, t; rev=true), 1, length(times) - 1)
+    w = (t - times[h + 1]) / (times[h] - times[h + 1])
+    omw = 1.0 - w
+    Fh = tfgy.Fs[h]; Fh1 = tfgy.Fs[h + 1]
+    Gh = tfgy.Gs[h]; Gh1 = tfgy.Gs[h + 1]
+    Yh = tfgy.Ys[h]; Yh1 = tfgy.Ys[h + 1]
+    m = length(Y_buf)
+    @inbounds for j in 1:m
+        Y_buf[j] = w * Yh[j] + omw * Yh1[j]
+        for i in 1:m
+            F_buf[i, j] = w * Fh[i, j] + omw * Fh1[i, j]
+            G_buf[i, j] = w * Gh[i, j] + omw * Gh1[i, j]
+        end
+    end
+    return nothing
 end
 
 function _moment_cherry_matrix(values, layout)
@@ -360,9 +448,14 @@ function solve_coalescent_odes(tfgy::TFGY, samples::AbstractVector{<:Real};
     layout = _coalescent_moment_layout(m, states, character_states, costs;
         max_states, max_parsimony_classes)
     u0 = _coalescent_moment_initial(layout, samples)
+    F_buf = zeros(Float64, m, m)
+    G_buf = zeros(Float64, m, m)
+    Y_buf = zeros(Float64, m)
+    p_buf = zeros(Float64, m)
+    means_buf = zeros(Float64, m)
     function rhs!(du, u, p, s)
-        F, G, Y = _moment_fgy_at(tfgy, clamp(T_sample - s, t0, T_sample))
-        _coalescent_moment_rhs!(du, u, F, G, Y, layout)
+        _moment_fgy_at!(F_buf, G_buf, Y_buf, tfgy, Float64(clamp(T_sample - s, t0, T_sample)))
+        _coalescent_moment_rhs!(du, u, F_buf, G_buf, Y_buf, layout; p_buf=p_buf, means_buf=means_buf)
     end
     duration = Float64(T_sample - t0)
     grid = collect(0.0:Float64(dt):duration)

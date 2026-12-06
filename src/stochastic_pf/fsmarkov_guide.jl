@@ -96,15 +96,33 @@ function build_fsmarkov_guide(
 end
 
 """
+    PFDiagnostics
+
+Structured particle-filter diagnostics attached to [`PFResult`](@ref):
+- `n_deaths_root`, `n_deaths_branch`, `n_deaths_sample`, `n_deaths_interval`:
+  particle extinction counts broken down by event phase,
+- `n_hybrid_handoffs`: number of mid-interval SSA→CLE or CLE→SSA handoffs,
+- `n_cle_clips`: number of CLE compartment zero-clipping events,
+- `resample_frac`: fraction of non-terminal events triggering resampling.
+"""
+struct PFDiagnostics
+    n_deaths_root::Int
+    n_deaths_branch::Int
+    n_deaths_sample::Int
+    n_deaths_interval::Int
+    n_hybrid_handoffs::Int
+    n_cle_clips::Int
+    resample_frac::Float64
+end
+
+PFDiagnostics() = PFDiagnostics(0, 0, 0, 0, 0, 0, 0.0)
+
+"""
     PFResult
 
 Output diagnostics returned by `run_rb_pf`: log marginal likelihood estimate
-`loglik` (logarithm of the importance-weighted particle-filter likelihood estimator,
-which is unbiased on the likelihood scale for exact single-deme and `ℓ ≤ 1`
-multi-deme MGP targets, and targets the assumed-density / clipped EM-CLE
-likelihood in multi-lineage multi-deme and CLE modes), event-by-event effective
-sample size `ess_trace`, summary ESS statistics, per-step survival rate,
-death/resampling counts, and runtime.
+`loglik`, event-by-event effective sample size `ess_trace`, summary ESS statistics,
+per-step survival rate, death/resampling counts, runtime, and structured `diagnostics`.
 """
 struct PFResult
     loglik::Float64
@@ -117,6 +135,14 @@ struct PFResult
     runtime_ms::Float64
     n_particles::Int
     method::String
+    diagnostics::PFDiagnostics
+end
+
+function PFResult(loglik::Float64, ess_trace::Vector{Float64}, min_ess::Float64,
+                  mean_ess::Float64, survival_rate::Float64, n_deaths::Int,
+                  n_resamples::Int, runtime_ms::Float64, n_particles::Int, method::String)
+    return PFResult(loglik, ess_trace, min_ess, mean_ess, survival_rate,
+                    n_deaths, n_resamples, runtime_ms, n_particles, method, PFDiagnostics())
 end
 
 @inline function _pf_logsumexp(v::AbstractVector{Float64})::Float64

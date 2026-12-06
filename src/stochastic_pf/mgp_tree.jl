@@ -34,7 +34,9 @@ struct MGPEvent
     parlin::Int
     chillins::Vector{Int}
     alllins::Vector{Int}
-    linmap::Dict{Int, Int}
+    par_slot::Int
+    child_slots::Vector{Int}
+    active_slots::Vector{Int}
     deme_hint::Int
 end
 
@@ -53,6 +55,7 @@ struct MGPTree
     n_inline::Int
     n_terminal::Int
     n_lineages::Int
+    max_slots::Int
 end
 
 mutable struct _MGPRawNode
@@ -73,7 +76,7 @@ function _mgp_scan_length(s::AbstractString)::Float64
     m = match(r"^(?:\[.*?\])?([^\[\]]+?)(?:\[.*?\])?$", strip(s))
     isnothing(m) && return 0.0
     val = parse(Float64, strip(m.captures[1]))
-    val >= 0.0 || error("Negative branch length detected: $val")
+    val >= 0.0 || throw(ArgumentError("Negative branch length detected: $val"))
     return val
 end
 
@@ -108,7 +111,7 @@ and zero-length inline sample branches `:0`) into an `MGPTree`.
 function parse_mgp_newick(input::AbstractString; t0::Real=0.0, time::Union{Nothing, Real}=nothing,
                           deme_names::Vector{String}=String[])
     s = strip(replace(String(input), '\n' => "", '\r' => ""))
-    !isempty(s) && s[end] == ';' || error("Invalid Newick: must end with ';'")
+    !isempty(s) && s[end] == ';' || throw(ArgumentError("Invalid Newick: must end with ';'"))
     deme_map = Dict{String, Int}(lowercase(nm) => i for (i, nm) in enumerate(deme_names))
 
     nodes = _MGPRawNode[]
@@ -123,9 +126,9 @@ function parse_mgp_newick(input::AbstractString; t0::Real=0.0, time::Union{Nothi
 
     while b >= f
         c = s[b]
-        c != '[' || error("Unbalanced square brackets in Newick")
+        c != '[' || throw(ArgumentError("Unbalanced square brackets in Newick"))
         if c == ';'
-            stack == 0 || error("Unbalanced parentheses in Newick")
+            stack == 0 || throw(ArgumentError("Unbalanced parentheses in Newick"))
             if open
                 _mgp_scan_branch!(nodes, s[(b+1):e], p, bl, deme_map)
             end
@@ -135,7 +138,7 @@ function parse_mgp_newick(input::AbstractString; t0::Real=0.0, time::Union{Nothi
             open = true
             bl = 0.0
         elseif c == ')'
-            open || error("Missing comma or semicolon in Newick")
+            open || throw(ArgumentError("Missing comma or semicolon in Newick"))
             _mgp_scan_branch!(nodes, s[(b+1):e], p, bl, deme_map)
             p = length(nodes)
             stack += 1
@@ -151,7 +154,7 @@ function parse_mgp_newick(input::AbstractString; t0::Real=0.0, time::Union{Nothi
             stack -= 1
             open = false
         elseif c == ','
-            stack > 0 || error("Misplaced comma in Newick")
+            stack > 0 || throw(ArgumentError("Misplaced comma in Newick"))
             if open
                 _mgp_scan_branch!(nodes, s[(b+1):e], p, bl, deme_map)
             end
@@ -168,17 +171,17 @@ function parse_mgp_newick(input::AbstractString; t0::Real=0.0, time::Union{Nothi
                     sqstack -= 1
                 end
             end
-            sqstack == 0 || error("Unbalanced square brackets in Newick")
+            sqstack == 0 || throw(ArgumentError("Unbalanced square brackets in Newick"))
             b = prevind(s, b)
         elseif c == ':'
-            open || error("Misplaced colon in Newick")
+            open || throw(ArgumentError("Misplaced colon in Newick"))
             bl = _mgp_scan_length(s[(b+1):e])
             e = b = prevind(s, b)
         else
             b = prevind(s, b)
         end
     end
-    stack == 0 || error("Unbalanced parentheses in Newick")
+    stack == 0 || throw(ArgumentError("Unbalanced parentheses in Newick"))
     if open
         _mgp_scan_branch!(nodes, s[f:e], p, bl, deme_map)
     end
@@ -268,6 +271,9 @@ function parse_mgp_newick(input::AbstractString; t0::Real=0.0, time::Union{Nothi
     n_terminal = 0
 
     active = Int[]
+    slot_of_lin = zeros(Int, n_ev)
+    free_slots = Int[]
+    max_slots = 0
     for i in 1:n_ev
         nd = sorted[i]
         tbeg = nd.time
@@ -295,28 +301,52 @@ function parse_mgp_newick(input::AbstractString; t0::Real=0.0, time::Union{Nothi
             MGP_BRANCH
         end
 
+        par_slot = ev_type == MGP_ROOT ? 0 : slot_of_lin[parlin]
+        # Allocate slots for children BEFORE returning par_slot so par_slot is never overwritten in-place
+        child_slots = Vector{Int}(undef, length(chillins))
+        for (ci, ch) in enumerate(chillins)
+            sl = if isempty(free_slots)
+                max_slots += 1
+                max_slots
+            else
+                pop!(free_slots)
+            end
+            slot_of_lin[ch] = sl
+            child_slots[ci] = sl
+        end
+
         if ev_type != MGP_ROOT
             filter!(x -> x != parlin, active)
+            par_slot > 0 && push!(free_slots, par_slot)
         end
         append!(active, chillins)
         sort!(active)
         alllins = copy(active)
-        linmap = Dict{Int, Int}(lin => idx for (idx, lin) in enumerate(alllins))
+        active_slots = Int[slot_of_lin[lid] for lid in alllins]
 
-        events[i] = MGPEvent(ev_type, i, tbeg, tend, parlin, chillins, alllins, linmap, nd.deme_hint)
+        events[i] = MGPEvent(ev_type, i, tbeg, tend, parlin, chillins, alllins,
+                             par_slot, child_slots, active_slots, nd.deme_hint)
     end
 
-    return MGPTree(t0f, tf, events, n_roots, n_branches, n_inline, n_terminal, n_ev)
+    return MGPTree(t0f, tf, events, n_roots, n_branches, n_inline, n_terminal, n_ev, max(1, max_slots))
 end
 
 """
-    mgp_tree(tree::PhyloTree; t0=0.0, tf=nothing, root_stem=true) -> MGPTree
+    mgp_tree(tree::PhyloTree; t0=0.0, tf=nothing, root_stem=true,
+             use_tip_states=false, deme_names=String[]) -> MGPTree
 
 Convert a native `Phylodynamics.PhyloTree` (e.g., from `ReMASTERStepper`,
 `ForwardSSAStepper`, `CoalescentStepper`, or `read_newick`) into an `MGPTree`.
+
+Pass `use_tip_states = true` (or a non-empty `deme_names` vector) to propagate
+`tree.tip_state` into `MGPEvent.deme_hint` so the particle filter conditions
+terminal samples on their observed demes.
 """
-function mgp_tree(tree::PhyloTree; t0::Real=0.0, tf::Union{Nothing, Real}=nothing, root_stem::Bool=true)
+function mgp_tree(tree::PhyloTree; t0::Real=0.0, tf::Union{Nothing, Real}=nothing,
+                  root_stem::Bool=true, use_tip_states::Bool=false,
+                  deme_names::AbstractVector{<:AbstractString}=String[])
     n_nodes = length(tree.node_time)
+    n_tips = length(tree.tip_label)
     children = [Int[] for _ in 1:n_nodes]
     has_parent = falses(n_nodes)
     for row in axes(tree.edge, 1)
@@ -329,7 +359,7 @@ function mgp_tree(tree::PhyloTree; t0::Real=0.0, tf::Union{Nothing, Real}=nothin
     if isempty(root_ids)
         root_ids = findall(!, has_parent)
     end
-    isempty(root_ids) && error("Could not identify root in PhyloTree")
+    isempty(root_ids) && throw(ArgumentError("Could not identify root in PhyloTree"))
 
     # Descend past any degree-1 root chain so root times reflect first branching or tip
     root_ids = [begin
@@ -343,9 +373,19 @@ function mgp_tree(tree::PhyloTree; t0::Real=0.0, tf::Union{Nothing, Real}=nothin
     t0f = Float64(t0)
     min_root_t = minimum(Float64(tree.node_time[r]) for r in root_ids)
     if root_stem && min_root_t < t0f - 1e-12
-        error("Earliest root time $min_root_t is earlier than t0=$t0f")
+        throw(ArgumentError("Earliest root time $min_root_t is earlier than t0=$t0f"))
     end
     t0_eff = root_stem ? t0f : min_root_t
+
+    emit_demes = use_tip_states || !isempty(deme_names)
+    dnames_str = if !isempty(deme_names)
+        String.(deme_names)
+    elseif emit_demes
+        max_st = isempty(tree.tip_state) ? 0 : maximum(tree.tip_state)
+        ["deme$k" for k in 1:max_st]
+    else
+        String[]
+    end
 
     function build_sub(u::Int, par_time::Float64)
         chs = children[u]
@@ -356,6 +396,12 @@ function mgp_tree(tree::PhyloTree; t0::Real=0.0, tf::Union{Nothing, Real}=nothin
         end
         bl = max(0.0, Float64(tree.node_time[u]) - par_time)
         if isempty(chs)
+            if emit_demes && 1 <= u <= n_tips && u <= length(tree.tip_state)
+                st = tree.tip_state[u]
+                if 1 <= st <= length(dnames_str)
+                    return "[&&PhyloPOMP type=sample deme=$(dnames_str[st])]:$(repr(bl))"
+                end
+            end
             return "[&&PhyloPOMP type=sample]:$(repr(bl))"
         else
             inner = join([build_sub(c, Float64(tree.node_time[u])) for c in chs], ",")
@@ -365,7 +411,7 @@ function mgp_tree(tree::PhyloTree; t0::Real=0.0, tf::Union{Nothing, Real}=nothin
 
     nwk = join([build_sub(r, t0_eff) * ";" for r in root_ids], "")
     tf_val = isnothing(tf) ? maximum(Float64.(tree.node_time)) : Float64(tf)
-    return parse_mgp_newick(nwk; t0 = t0_eff, time = tf_val)
+    return parse_mgp_newick(nwk; t0 = t0_eff, time = tf_val, deme_names = dnames_str)
 end
 
 """

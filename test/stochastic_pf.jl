@@ -569,6 +569,61 @@ end
                            (β=0.8, σ=0.5, γ=0.1, ω=0.0, ψ=0.0, χ=0.5, pop=60.0);
                            Np=32, mode=:exact_jump, rng=StableRNG(8424))
         @test res_hE.loglik == -Inf && isfinite(res_hI.loglik)
+
+        # Milestone 2 hot-path & ergonomics checks:
+        # (a) Prefix/suffix O(ell * cap) _rb_condition_le_cap! matches brute-force exact to < 1e-12
+        q_ps_orig = [0.25 0.60 0.80 0.35; 0.75 0.40 0.20 0.65]
+        cap_ps = 2
+        Z_bf_ps = 0.0
+        marg_bf_ps = zeros(4)
+        for mask in 0:15
+            count_ones(mask) <= cap_ps || continue
+            pr = 1.0
+            for j in 1:4
+                in1 = ((mask >> (j - 1)) & 1) == 1
+                pr *= in1 ? q_ps_orig[1, j] : (1.0 - q_ps_orig[1, j])
+            end
+            Z_bf_ps += pr
+            for j in 1:4
+                ((mask >> (j - 1)) & 1) == 1 && (marg_bf_ps[j] += pr)
+            end
+        end
+        marg_bf_ps ./= Z_bf_ps
+        q_ps = copy(q_ps_orig)
+        dp_ps = zeros(6); tmp_ps = zeros(6); qv_ps = zeros(6)
+        pb_pref_t = zeros(6, 5); pb_scdf_t = zeros(6)
+        p_ps = Phylodynamics._rb_condition_le_cap!(q_ps, 1, [1, 2, 3, 4], cap_ps, 2, dp_ps, tmp_ps, qv_ps, pb_pref_t, pb_scdf_t)
+        @test isapprox(exp(p_ps), Z_bf_ps; atol=1e-12)
+        @test isapprox(q_ps[1, :], marg_bf_ps; atol=1e-12)
+        @test isapprox(q_ps[2, :], 1.0 .- marg_bf_ps; atol=1e-12)
+
+        # (b) Zero-alloc Padé(6,6) in-place exp for m = 4 matches LinearAlgebra.exp to < 1e-13
+        A4 = [-1.4 0.5 0.3 0.2; 0.6 -1.2 0.4 0.1; 0.4 0.3 -1.1 0.5; 0.4 0.4 0.4 -0.8]
+        pbufs = ntuple(_ -> zeros(4, 4), 8)
+        Phylodynamics._exp_pade6_inplace!(pbufs[1], A4, 0.35, pbufs[2], pbufs[3], pbufs[4], pbufs[5], pbufs[6], pbufs[7], pbufs[8])
+        @test maximum(abs.(pbufs[1] .- exp(0.35 * A4))) < 1e-13
+        @test (@allocated Phylodynamics._exp_pade6_inplace!(pbufs[1], A4, 0.35, pbufs[2], pbufs[3], pbufs[4], pbufs[5], pbufs[6], pbufs[7], pbufs[8])) == 0
+
+        # (c) Compact active-slot pooling (max_slots < n_lineages on serial tree), tip_state propagation & ArgumentError
+        t_ser_pool = parse_mgp_newick("(((:0.3,:0.5):0.4,(:0.2,:0):0.6):0.3,:0.9):0.2;", t0=0.0, time=1.6)
+        @test t_ser_pool.max_slots < t_ser_pool.n_lineages
+        pt_typed = PhyloTree([3 1; 3 2], [0.4, 0.6], ["t1", "t2"], [1, 2]; node_time=[0.6, 0.8, 0.2], nnode=1)
+        mt_typed = mgp_tree(pt_typed; t0=0.0, tf=0.8, use_tip_states=true, deme_names=["E", "I"])
+        term_hints = sort([ev.deme_hint for ev in mt_typed.events if ev.type == MGP_TERMINAL_SAMPLE])
+        @test term_hints == [1, 2]
+        @test_throws ArgumentError parse_mgp_newick("not_a_newick")
+        @test_throws ArgumentError parse_mgp_newick("(: -1.0);")
+
+        # (d) Structured PFDiagnostics, sort_scale = :xref, and m=1 need_branch=false PFNoise
+        @test res_hI.diagnostics isa PFDiagnostics
+        @test res_hE.diagnostics.n_deaths_sample > 0
+        t_xr = parse_mgp_newick("(([&&PhyloPOMP type=sample]:0.8,[&&PhyloPOMP type=sample]:1.0)[&&PhyloPOMP type=node]:0.5,[&&PhyloPOMP type=sample]:1.2)[&&PhyloPOMP type=node]:0.3;", t0=0.0, time=1.8)
+        res_xref = run_rb_pf(seir_m2, t_xr, (S=180.0, E=12.0, I=12.0, R=0.0),
+                             (β=0.5, σ=0.4, γ=0.8, ω=0.0, ψ=0.0, χ=0.05, pop=204.0);
+                             Np=64, mode=:cle, n_cle_substeps=4, sort_resample=true, sort_mode=:hilbert,
+                             sort_scale=:xref, rng=StableRNG(8425))
+        @test isfinite(res_xref.loglik) && 0.0 <= res_xref.diagnostics.resample_frac <= 1.0
+        @test isempty(ll_obj.noise.Z_branch)
     end
 
 end

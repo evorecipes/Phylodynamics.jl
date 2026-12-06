@@ -32,6 +32,7 @@ struct CompiledReaction
     reactant_idx::Vector{Int}
     reactant_stoich::Vector{Int}
     net_stoich::Vector{Int}
+    nz_stoich::Vector{Tuple{Int, Int}}
 end
 
 """
@@ -189,10 +190,11 @@ function compile_catalyst_model(
         same_d = (role == ROLE_TRANSMISSION) && (src_d == dst_d)
 
         rname = Symbol("rxn_", r_i, "_", lowercase(string(spec.role)))
+        nz_st = [(si, net[si]) for si in 1:n_sp if net[si] != 0]
         push!(compiled, CompiledReaction(
             rname, role, src_d, dst_d, same_d,
             rate_idx, rate_scale, div_pop, pop_idx,
-            r_idx, r_st, net,
+            r_idx, r_st, net, nz_st,
         ))
     end
 
@@ -303,11 +305,8 @@ function solve_deterministic_reference(
         @inbounds for rx in rxns
             a = eval_propensity(rx, u, p)
             if a > 0.0
-                for i in 1:n_sp
-                    s = rx.net_stoich[i]
-                    if s != 0
-                        du[i] += s * a
-                    end
+                for (si, st) in rx.nz_stoich
+                    du[si] += st * a
                 end
             end
         end

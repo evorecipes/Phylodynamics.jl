@@ -90,11 +90,8 @@ end
     @inbounds for rx in rxns
         a = eval_propensity(rx, u, pvec)
         if a > 0.0
-            for i in 1:n_sp
-                s = rx.net_stoich[i]
-                if s != 0
-                    du[i] += s * a
-                end
+            for (si, st) in rx.nz_stoich
+                du[si] += st * a
             end
         end
     end
@@ -345,6 +342,17 @@ end
     @inbounds return (1.0 - α) * dg.log_g[k, idx] + α * dg.log_g[k, idx + 1]
 end
 
+@inline function _interp_x_ref(dg::DoobGuide, sp_idx::Int, t::Float64)::Float64
+    tg = dg.t_grid
+    n = dg.n_grid
+    t <= tg[1] && return @inbounds dg.X_ref[sp_idx, 1]
+    t >= tg[n] && return @inbounds dg.X_ref[sp_idx, n]
+    frac = (t - tg[1]) / (tg[n] - tg[1]) * (n - 1)
+    idx = clamp(floor(Int, frac) + 1, 1, n - 1)
+    α = frac - (idx - 1)
+    @inbounds return (1.0 - α) * dg.X_ref[sp_idx, idx] + α * dg.X_ref[sp_idx, idx + 1]
+end
+
 # ---------------------------------------------------------------------------
 # Fast In-Place Backward Lineage Guide Updater (for m > 1 multi-deme models)
 # ---------------------------------------------------------------------------
@@ -532,12 +540,14 @@ mutable struct PFNoise
     Z_branch::Matrix{Float64}       # (n_events, Np) -> u = Φ(Z) for cross-deme branch / term sample choice
 end
 
-function PFNoise(Np::Int, n_events::Int, n_rxns::Int, n_substeps::Int; rng::AbstractRNG=Random.default_rng())
+function PFNoise(Np::Int, n_events::Int, n_rxns::Int, n_substeps::Int;
+                 need_branch::Bool=true, rng::AbstractRNG=Random.default_rng())
+    Z_br = need_branch ? randn(rng, n_events, Np) : Matrix{Float64}(undef, 0, 0)
     return PFNoise(
         Np, n_events, n_rxns, n_substeps,
         randn(rng, n_rxns, n_substeps, n_events, Np),
         randn(rng, n_events),
-        randn(rng, n_events, Np),
+        Z_br,
     )
 end
 
@@ -545,31 +555,38 @@ function Base.copy(n::PFNoise)
     return PFNoise(n.Np, n.n_events, n.n_rxns, n.n_substeps, copy(n.Z_cle), copy(n.Z_resamp), copy(n.Z_branch))
 end
 
+@inline function _cn_refresh_array!(dest::AbstractArray{Float64}, src::AbstractArray{Float64},
+                                    ρ::Float64, s::Float64, rng::AbstractRNG)
+    isempty(dest) && return nothing
+    if dest === src
+        @inbounds for i in eachindex(dest)
+            dest[i] = muladd(ρ, src[i], s * randn(rng))
+        end
+    else
+        randn!(rng, dest)
+        @inbounds @simd for i in eachindex(dest)
+            dest[i] = muladd(ρ, src[i], s * dest[i])
+        end
+    end
+    return nothing
+end
+
 """
     propose_correlated_noise!(dest::PFNoise, src::PFNoise, ρ::Float64, rng::AbstractRNG) -> PFNoise
 
-Zero-allocation in-place Crank-Nicolson correlated Gaussian proposal preserving N(0, I).
+Zero-allocation vectorized Crank-Nicolson correlated Gaussian proposal preserving N(0, I).
 """
 function propose_correlated_noise!(dest::PFNoise, src::PFNoise, ρ::Float64, rng::AbstractRNG)
     if ρ <= 0.0
         randn!(rng, dest.Z_cle)
         randn!(rng, dest.Z_resamp)
-        randn!(rng, dest.Z_branch)
+        !isempty(dest.Z_branch) && randn!(rng, dest.Z_branch)
         return dest
     end
     s = sqrt(max(0.0, 1.0 - ρ * ρ))
-    Zc_d, Zc_s = dest.Z_cle, src.Z_cle
-    @inbounds for i in eachindex(Zc_d)
-        Zc_d[i] = ρ * Zc_s[i] + s * randn(rng)
-    end
-    Zr_d, Zr_s = dest.Z_resamp, src.Z_resamp
-    @inbounds for i in eachindex(Zr_d)
-        Zr_d[i] = ρ * Zr_s[i] + s * randn(rng)
-    end
-    Zb_d, Zb_s = dest.Z_branch, src.Z_branch
-    @inbounds for i in eachindex(Zb_d)
-        Zb_d[i] = ρ * Zb_s[i] + s * randn(rng)
-    end
+    _cn_refresh_array!(dest.Z_cle, src.Z_cle, ρ, s, rng)
+    _cn_refresh_array!(dest.Z_resamp, src.Z_resamp, ρ, s, rng)
+    _cn_refresh_array!(dest.Z_branch, src.Z_branch, ρ, s, rng)
     return dest
 end
 
@@ -603,28 +620,36 @@ mutable struct RBParticleFilterWorkspace
     n_sp::Int
     m::Int
     n_lin::Int
+    max_slots::Int
     n_ev::Int
     n_rxns::Int
     X_arr::Matrix{Float64}          # n_sp x Np
     X_new::Matrix{Float64}          # n_sp x Np
-    Q_arr::Array{Float64, 3}        # m x n_lin x Np
-    Q_new::Array{Float64, 3}        # m x n_lin x Np
+    Q_arr::Array{Float64, 3}        # m x max_slots x Np (compact active-slot storage)
+    Q_new::Array{Float64, 3}        # m x max_slots x Np
     logw::Vector{Float64}
     w::Vector{Float64}
     w_sorted::Vector{Float64}
     anc::Vector{Int}
     ord::Vector{Int}
     sort_keys::Vector{Float64}
+    sort_keys_u32::Vector{UInt32}
     a_raw::Vector{Float64}
     a_prop::Vector{Float64}
     theta_vec::Vector{Float64}
     A_buf::Matrix{Float64}
     u_buf::Vector{Float64}
     ell_buf::Vector{Float64}
+    sum_q_buf::Vector{Float64}
+    sum_q2_buf::Vector{Float64}
+    log_g_buf::Vector{Float64}
     X_old::Vector{Float64}
     pb_dp::Vector{Float64}
     pb_tmp::Vector{Float64}
     pb_q::Vector{Float64}
+    pb_pref::Matrix{Float64}
+    pb_suf_cdf::Vector{Float64}
+    pade_bufs::NTuple{8, Matrix{Float64}}
     tr_rx_indices::Vector{Int}
     br_rx::Vector{Int}
     br_d1::Vector{Int}
@@ -648,6 +673,7 @@ function RBParticleFilterWorkspace(
     n_sp = model.n_species
     m = model.n_demes
     n_lin = tree.n_lineages
+    max_slots = max(1, tree.max_slots)
     n_ev = length(tree.events)
     n_rxns = length(model.reactions)
     tr_rx_indices = [r_i for r_i in 1:n_rxns if model.reactions[r_i].role == ROLE_TRANSMISSION]
@@ -660,28 +686,37 @@ function RBParticleFilterWorkspace(
         model.can_sample,
         model.can_branch,
     )
+    pm = m >= 3 ? m : 0
+    pade_bufs = ntuple(_ -> zeros(Float64, pm, pm), 8)
     return RBParticleFilterWorkspace(
-        Np, n_sp, m, n_lin, n_ev, n_rxns,
+        Np, n_sp, m, n_lin, max_slots, n_ev, n_rxns,
         zeros(Float64, n_sp, Np),
         zeros(Float64, n_sp, Np),
-        zeros(Float64, m, n_lin, Np),
-        zeros(Float64, m, n_lin, Np),
+        zeros(Float64, m, max_slots, Np),
+        zeros(Float64, m, max_slots, Np),
         zeros(Float64, Np),
         zeros(Float64, Np),
         zeros(Float64, Np),
         Vector{Int}(undef, Np),
         collect(1:Np),
         zeros(Float64, Np),
+        zeros(UInt32, Np),
         zeros(Float64, n_rxns),
         zeros(Float64, n_rxns),
         zeros(Float64, n_rxns),
         zeros(Float64, m, m),
         zeros(Float64, m),
         zeros(Float64, m),
+        zeros(Float64, m),
+        zeros(Float64, m),
+        zeros(Float64, m),
         zeros(Float64, n_sp),
-        zeros(Float64, n_lin + 1),
-        zeros(Float64, n_lin + 1),
-        zeros(Float64, n_lin),
+        zeros(Float64, max_slots + 1),
+        zeros(Float64, max_slots + 1),
+        zeros(Float64, max_slots),
+        zeros(Float64, max_slots + 1, max_slots),
+        zeros(Float64, max_slots + 1),
+        pade_bufs,
         tr_rx_indices,
         zeros(Int, max_br_opts),
         zeros(Int, max_br_opts),
@@ -695,6 +730,97 @@ function RBParticleFilterWorkspace(
         fill(false, Np),
         fill(false, Np),
     )
+end
+
+# Zero-allocation scaling-and-squaring diagonal Padé(6,6) matrix exponential R = exp(h * A)
+# for m >= 3, using in-place pivoted Gaussian elimination (0 heap bytes per call).
+function _exp_pade6_inplace!(
+    R::Matrix{Float64},
+    A::Matrix{Float64},
+    h::Float64,
+    B::Matrix{Float64},
+    B2::Matrix{Float64},
+    B4::Matrix{Float64},
+    B6::Matrix{Float64},
+    U::Matrix{Float64},
+    V::Matrix{Float64},
+    W::Matrix{Float64},
+)
+    m = size(A, 1)
+    nrm = 0.0
+    @inbounds for j in 1:m
+        cs = 0.0
+        for i in 1:m
+            cs += abs(h * A[i, j])
+        end
+        cs > nrm && (nrm = cs)
+    end
+    s = (isfinite(nrm) && nrm > 0.25) ? min(30, ceil(Int, log2(nrm / 0.25))) : 0
+    scale = ldexp(h, -s)
+    @inbounds for j in 1:m, i in 1:m
+        B[i, j] = scale * A[i, j]
+    end
+    mul!(B2, B, B)
+    mul!(B4, B2, B2)
+    mul!(B6, B4, B2)
+
+    @inbounds for j in 1:m, i in 1:m
+        W[i, j] = 42.0 * B4[i, j] + 10080.0 * B2[i, j] + (i == j ? 332640.0 : 0.0)
+    end
+    mul!(U, B, W)
+    @inbounds for j in 1:m, i in 1:m
+        v_ij = B6[i, j] + 840.0 * B4[i, j] + 75600.0 * B2[i, j] + (i == j ? 665280.0 : 0.0)
+        V[i, j] = v_ij
+        W[i, j] = v_ij - U[i, j]
+        R[i, j] = v_ij + U[i, j]
+    end
+
+    # In-place partial-pivoting Gaussian elimination solving W * X = R into R
+    @inbounds for k in 1:m
+        piv = k
+        maxv = abs(W[k, k])
+        for i in (k + 1):m
+            v = abs(W[i, k])
+            if v > maxv
+                maxv = v
+                piv = i
+            end
+        end
+        if piv != k
+            for j in k:m
+                W[k, j], W[piv, j] = W[piv, j], W[k, j]
+            end
+            for j in 1:m
+                R[k, j], R[piv, j] = R[piv, j], R[k, j]
+            end
+        end
+        inv_piv = 1.0 / W[k, k]
+        for i in (k + 1):m
+            fac = W[i, k] * inv_piv
+            for j in (k + 1):m
+                W[i, j] -= fac * W[k, j]
+            end
+            for j in 1:m
+                R[i, j] -= fac * R[k, j]
+            end
+        end
+    end
+    @inbounds for k in m:-1:1
+        inv_diag = 1.0 / W[k, k]
+        for j in 1:m
+            acc = R[k, j]
+            for i in (k + 1):m
+                acc -= W[k, i] * R[i, j]
+            end
+            R[k, j] = acc * inv_diag
+        end
+    end
+
+    for _ in 1:s
+        mul!(W, R, R)
+        copyto!(R, W)
+    end
+    return R
 end
 
 """
@@ -775,6 +901,8 @@ function _rb_condition_le_cap!(
     pb_dp::Vector{Float64},
     pb_tmp::Vector{Float64},
     pb_q::Vector{Float64},
+    pb_pref::Union{Nothing, Matrix{Float64}}=nothing,
+    pb_suf_cdf::Union{Nothing, Vector{Float64}}=nothing,
 )::Float64
     n_act = length(alllins)
     cap < 0 && return -Inf
@@ -803,12 +931,18 @@ function _rb_condition_le_cap!(
         pb_q[j] = clamp(Q[k, alllins[j]], 0.0, 1.0)
     end
 
-    # Forward DP for P(L_k = c), c = 0..cap
+    use_ps = !isnothing(pb_pref) && !isnothing(pb_suf_cdf)
+    # Forward DP for P(L_k = c), c = 0..cap (recording prefix distributions when pb_pref is provided)
     @inbounds for c in 1:(cap + 1)
         pb_dp[c] = 0.0
     end
     @inbounds pb_dp[1] = 1.0
     @inbounds for j in 1:n_act
+        if use_ps
+            for c in 1:(cap + 1)
+                pb_pref[c, j] = pb_dp[c]
+            end
+        end
         q = pb_q[j]
         omq = 1.0 - q
         for c in (cap + 1):-1:2
@@ -822,56 +956,100 @@ function _rb_condition_le_cap!(
     end
     z > 1e-300 || return -Inf
 
-    # Update each lineage j with 0 < q_j < 1 via exact leave-one-out probabilities
-    @inbounds for j in 1:n_act
-        lid = alllins[j]
-        q = pb_q[j]
-        if q <= 0.0 || q >= 1.0
-            continue
+    if use_ps
+        # Exact subtraction-free O(n_act * cap) prefix/suffix leave-one-out conditioning
+        @inbounds for c in 1:(cap + 1)
+            pb_tmp[c] = 0.0
         end
-        if q <= 0.5
-            # Stable O(cap) deconvolution since 1 - q >= 0.5
-            inv_omq = 1.0 / (1.0 - q)
-            prev = pb_dp[1] * inv_omq
-            sum_le_cm1 = prev
-            for c in 1:(cap - 1)
-                cur = max(0.0, (pb_dp[c + 1] - q * prev) * inv_omq)
-                sum_le_cm1 += cur
-                prev = cur
-            end
-            last_c = max(0.0, (pb_dp[cap + 1] - q * prev) * inv_omq)
-            sum_le_c = sum_le_cm1 + last_c
-        else
-            # Cancellation-free skip-j DP in pb_tmp using snapshotted pb_q
-            for c in 1:(cap + 1)
-                pb_tmp[c] = 0.0
-            end
-            pb_tmp[1] = 1.0
-            for j2 in 1:n_act
-                j2 == j && continue
-                q2 = pb_q[j2]
-                omq2 = 1.0 - q2
-                for c in (cap + 1):-1:2
-                    pb_tmp[c] = pb_tmp[c] * omq2 + pb_tmp[c - 1] * q2
+        @inbounds pb_tmp[1] = 1.0
+        @inbounds for j in n_act:-1:1
+            lid = alllins[j]
+            q = pb_q[j]
+            if q > 0.0 && q < 1.0
+                acc_s = 0.0
+                for c in 1:(cap + 1)
+                    acc_s += pb_tmp[c]
+                    pb_suf_cdf[c] = acc_s
                 end
-                pb_tmp[1] *= omq2
-            end
-            sum_le_cm1 = 0.0
-            for c in 1:cap
-                sum_le_cm1 += pb_tmp[c]
-            end
-            sum_le_c = sum_le_cm1 + pb_tmp[cap + 1]
-        end
+                sum_le_cm1 = 0.0
+                sum_le_c = 0.0
+                for a in 0:(cap - 1)
+                    pa = pb_pref[a + 1, j]
+                    sum_le_cm1 += pa * pb_suf_cdf[cap - a]
+                    sum_le_c += pa * pb_suf_cdf[cap + 1 - a]
+                end
+                sum_le_c += pb_pref[cap + 1, j] * pb_suf_cdf[1]
 
-        w_in = q * max(0.0, sum_le_cm1)
-        w_out = (1.0 - q) * max(0.0, sum_le_c)
-        s_tot = w_in + w_out
-        if s_tot > 0.0
-            Q[k, lid] = w_in / s_tot
-            scale_out = max(0.0, sum_le_c) / s_tot
-            for d in 1:m
-                if d != k
-                    Q[d, lid] *= scale_out
+                w_in = q * max(0.0, sum_le_cm1)
+                w_out = (1.0 - q) * max(0.0, sum_le_c)
+                s_tot = w_in + w_out
+                if s_tot > 0.0
+                    Q[k, lid] = w_in / s_tot
+                    scale_out = max(0.0, sum_le_c) / s_tot
+                    for d in 1:m
+                        if d != k
+                            Q[d, lid] *= scale_out
+                        end
+                    end
+                end
+            end
+            # Incorporate j into suffix DP for j - 1
+            omq = 1.0 - q
+            for c in (cap + 1):-1:2
+                pb_tmp[c] = pb_tmp[c] * omq + pb_tmp[c - 1] * q
+            end
+            pb_tmp[1] *= omq
+        end
+    else
+        # Fallback when called directly without pb_pref workspace
+        @inbounds for j in 1:n_act
+            lid = alllins[j]
+            q = pb_q[j]
+            if q <= 0.0 || q >= 1.0
+                continue
+            end
+            if q <= 0.5
+                inv_omq = 1.0 / (1.0 - q)
+                prev = pb_dp[1] * inv_omq
+                sum_le_cm1 = prev
+                for c in 1:(cap - 1)
+                    cur = max(0.0, (pb_dp[c + 1] - q * prev) * inv_omq)
+                    sum_le_cm1 += cur
+                    prev = cur
+                end
+                last_c = max(0.0, (pb_dp[cap + 1] - q * prev) * inv_omq)
+                sum_le_c = sum_le_cm1 + last_c
+            else
+                for c in 1:(cap + 1)
+                    pb_tmp[c] = 0.0
+                end
+                pb_tmp[1] = 1.0
+                for j2 in 1:n_act
+                    j2 == j && continue
+                    q2 = pb_q[j2]
+                    omq2 = 1.0 - q2
+                    for c in (cap + 1):-1:2
+                        pb_tmp[c] = pb_tmp[c] * omq2 + pb_tmp[c - 1] * q2
+                    end
+                    pb_tmp[1] *= omq2
+                end
+                sum_le_cm1 = 0.0
+                for c in 1:cap
+                    sum_le_cm1 += pb_tmp[c]
+                end
+                sum_le_c = sum_le_cm1 + pb_tmp[cap + 1]
+            end
+
+            w_in = q * max(0.0, sum_le_cm1)
+            w_out = (1.0 - q) * max(0.0, sum_le_c)
+            s_tot = w_in + w_out
+            if s_tot > 0.0
+                Q[k, lid] = w_in / s_tot
+                scale_out = max(0.0, sum_le_c) / s_tot
+                for d in 1:m
+                    if d != k
+                        Q[d, lid] *= scale_out
+                    end
                 end
             end
         end
@@ -893,6 +1071,8 @@ function _rb_apply_discrete_jump!(
     pb_dp::Vector{Float64},
     pb_tmp::Vector{Float64},
     pb_q::Vector{Float64},
+    pb_pref::Union{Nothing, Matrix{Float64}}=nothing,
+    pb_suf_cdf::Union{Nothing, Vector{Float64}}=nothing,
 )::Float64
     n_act = length(alllins)
     n_act == 0 && return 0.0
@@ -906,7 +1086,7 @@ function _rb_apply_discrete_jump!(
         if m == 1
             return cap >= n_act ? 0.0 : -Inf
         end
-        return _rb_condition_le_cap!(Q, k, alllins, cap, m, pb_dp, pb_tmp, pb_q)
+        return _rb_condition_le_cap!(Q, k, alllins, cap, m, pb_dp, pb_tmp, pb_q, pb_pref, pb_suf_cdf)
 
     elseif rx.role == ROLE_TRANSMISSION && rx.same_deme
         k = rx.src_deme
@@ -1088,7 +1268,11 @@ function _rb_cle_lineage_step!(
     a_vec::Vector{Float64},
     pvec::Vector{Float64},
     alllins::Vector{Int},
-    h::Float64,
+    h::Float64;
+    sum_q_buf::Union{Nothing, Vector{Float64}}=nothing,
+    sum_q2_buf::Union{Nothing, Vector{Float64}}=nothing,
+    ell_out::Union{Nothing, Vector{Float64}}=nothing,
+    pade_bufs::Union{Nothing, NTuple{8, Matrix{Float64}}}=nothing,
 )::Float64
     m = model.n_demes
     inf_idx = model.infected_idx
@@ -1101,11 +1285,15 @@ function _rb_cle_lineage_step!(
         ll -= h * (ψk + χk) * max(0.0, X[inf_idx[k]])
     end
 
-    n_act == 0 && return ll
+    if n_act == 0
+        !isnothing(ell_out) && fill!(ell_out, 0.0)
+        return ll
+    end
 
     if m == 1
         nk = X[inf_idx[1]]
         nk >= n_act - 1e-6 || return -Inf
+        !isnothing(ell_out) && (@inbounds ell_out[1] = Float64(n_act))
         if n_act >= 2
             @inbounds for (r_i, rx) in enumerate(model.reactions)
                 if rx.role == ROLE_TRANSMISSION && rx.same_deme
@@ -1116,13 +1304,23 @@ function _rb_cle_lineage_step!(
         return ll
     end
 
-    @inbounds for k in 1:m
-        ℓk = 0.0
-        for j in 1:n_act
-            ℓk += Q[k, alllins[j]]
+    # Use pre-swept sum_q_buf / sum_q2_buf when provided; otherwise compute in one fused pass
+    have_pre = !isnothing(sum_q_buf) && !isnothing(sum_q2_buf)
+    if have_pre
+        @inbounds for k in 1:m
+            if X[inf_idx[k]] < sum_q_buf[k] - 0.5
+                return -Inf
+            end
         end
-        if X[inf_idx[k]] < ℓk - 0.5
-            return -Inf
+    else
+        @inbounds for k in 1:m
+            ℓk = 0.0
+            for j in 1:n_act
+                ℓk += Q[k, alllins[j]]
+            end
+            if X[inf_idx[k]] < ℓk - 0.5
+                return -Inf
+            end
         end
     end
 
@@ -1138,30 +1336,32 @@ function _rb_cle_lineage_step!(
             rate_d = ar / nd
             A_buf[kd, kd] -= rate_d
             A_buf[kd, ks] += rate_d
-            # Exact forward-MGP product-measure non-coalescence hazard for cross-deme transmission
-            # ks -> (kd, ks): summing off-tree (n_d+1 - ℓ_d)/(n_d+1) plus swaps ℓ_s(n_s - (ℓ_s - 1))/((n_d+1)n_s)
-            # gives W = 1 + (ℓ_s - ℓ_d)/(n_d+1) - ℓ_s(ℓ_s - 1)/((n_d+1)n_s). Since A_buf integrates
-            # (ℓ_s - ℓ_d)/(n_d+1), the remaining pair defect is E[ℓ_s(ℓ_s - 1)] = sum_{a != b} q_{a,ks} q_{b,ks}.
-            sum_qs = 0.0
-            sum_qs2 = 0.0
-            for j in 1:n_act
-                qs = Q[ks, alllins[j]]
-                sum_qs += qs
-                sum_qs2 += qs * qs
+            if have_pre
+                sq = sum_q_buf[ks]; sq2 = sum_q2_buf[ks]
+                pairs_s = max(0.0, sq * sq - sq2)
+            else
+                sum_qs = 0.0; sum_qs2 = 0.0
+                for j in 1:n_act
+                    qs = Q[ks, alllins[j]]
+                    sum_qs += qs; sum_qs2 += qs * qs
+                end
+                pairs_s = max(0.0, sum_qs * sum_qs - sum_qs2)
             end
-            pairs_s = max(0.0, sum_qs * sum_qs - sum_qs2)
             ll -= h * ar * pairs_s / (nd * ns)
         elseif rx.role == ROLE_TRANSMISSION && rx.same_deme
             ks = rx.src_deme
             ns = max(1.0, X[inf_idx[ks]])
-            sum_qs = 0.0
-            sum_qs2 = 0.0
-            for j in 1:n_act
-                qs = Q[ks, alllins[j]]
-                sum_qs += qs
-                sum_qs2 += qs * qs
+            if have_pre
+                sq = sum_q_buf[ks]; sq2 = sum_q2_buf[ks]
+                pairs_s = max(0.0, sq * sq - sq2)
+            else
+                sum_qs = 0.0; sum_qs2 = 0.0
+                for j in 1:n_act
+                    qs = Q[ks, alllins[j]]
+                    sum_qs += qs; sum_qs2 += qs * qs
+                end
+                pairs_s = max(0.0, sum_qs * sum_qs - sum_qs2)
             end
-            pairs_s = max(0.0, sum_qs * sum_qs - sum_qs2)
             ll -= h * ar * pairs_s / (ns * (ns + 1.0))
         elseif rx.role == ROLE_MIGRATION
             ks = rx.src_deme
@@ -1205,6 +1405,8 @@ function _rb_cle_lineage_step!(
             p21 = etr * a21
             p22 = etr * (1.0 + d22)
         end
+        e1 = 0.0
+        e2 = 0.0
         @inbounds for j in 1:n_act
             lid = alllins[j]
             q1 = Q[1, lid]
@@ -1215,11 +1417,25 @@ function _rb_cle_lineage_step!(
             s_col > 0.0 || return -Inf
             ll += log(s_col)
             inv_s = 1.0 / s_col
-            Q[1, lid] = v1 * inv_s
-            Q[2, lid] = v2 * inv_s
+            nq1 = v1 * inv_s
+            nq2 = v2 * inv_s
+            Q[1, lid] = nq1
+            Q[2, lid] = nq2
+            e1 += nq1
+            e2 += nq2
+        end
+        if !isnothing(ell_out)
+            @inbounds ell_out[1] = e1
+            @inbounds ell_out[2] = e2
         end
     else
-        P_step = exp(h * A_buf)
+        P_step = if !isnothing(pade_bufs) && size(pade_bufs[1], 1) == m
+            _exp_pade6_inplace!(pade_bufs[1], A_buf, h, pade_bufs[2], pade_bufs[3],
+                                pade_bufs[4], pade_bufs[5], pade_bufs[6], pade_bufs[7], pade_bufs[8])
+        else
+            exp(h * A_buf)
+        end
+        !isnothing(ell_out) && fill!(ell_out, 0.0)
         @inbounds for j in 1:n_act
             lid = alllins[j]
             s_col = 0.0
@@ -1235,8 +1451,16 @@ function _rb_cle_lineage_step!(
             s_col > 0.0 || return -Inf
             ll += log(s_col)
             inv_s = 1.0 / s_col
-            for d in 1:m
-                Q[d, lid] = u_buf[d] * inv_s
+            if !isnothing(ell_out)
+                for d in 1:m
+                    nq = u_buf[d] * inv_s
+                    Q[d, lid] = nq
+                    ell_out[d] += nq
+                end
+            else
+                for d in 1:m
+                    Q[d, lid] = u_buf[d] * inv_s
+                end
             end
         end
     end
@@ -1263,6 +1487,7 @@ function run_rb_pf(
     resample_events::Union{Nothing, BitVector}=nothing,
     sort_resample::Bool=false,
     sort_mode::Symbol=:hilbert,
+    sort_scale::Symbol=:minmax,
     record_ess::Bool=true,
     noise::Union{Nothing, PFNoise}=nothing,
     workspace::Union{Nothing, RBParticleFilterWorkspace}=nothing,
@@ -1278,7 +1503,7 @@ function run_rb_pf(
     ws.Np >= Np || throw(DimensionMismatch("Workspace Np=$(ws.Np) < requested Np=$Np"))
     ws.n_sp == model.n_species || throw(DimensionMismatch("Workspace n_sp=$(ws.n_sp) != model.n_species=$(model.n_species)"))
     ws.m == model.n_demes || throw(DimensionMismatch("Workspace m=$(ws.m) != model.n_demes=$(model.n_demes)"))
-    ws.n_lin == tree.n_lineages || throw(DimensionMismatch("Workspace n_lin=$(ws.n_lin) != tree.n_lineages=$(tree.n_lineages)"))
+    ws.max_slots >= tree.max_slots || throw(DimensionMismatch("Workspace max_slots=$(ws.max_slots) < tree.max_slots=$(tree.max_slots)"))
     ws.n_ev == length(tree.events) || throw(DimensionMismatch("Workspace n_ev=$(ws.n_ev) != length(tree.events)=$(length(tree.events))"))
     ws.n_rxns == length(model.reactions) || throw(DimensionMismatch("Workspace n_rxns=$(ws.n_rxns) != length(model.reactions)=$(length(model.reactions))"))
     length(u0_f) == model.n_species || throw(DimensionMismatch("length(u0)=$(length(u0_f)) != model.n_species=$(model.n_species)"))
@@ -1293,7 +1518,8 @@ function run_rb_pf(
         noise.n_substeps >= 1 || throw(DimensionMismatch("PFNoise n_substeps=$(noise.n_substeps) < 1"))
     end
 
-    dg = if twist_strength > 0.0
+    need_dg = (twist_strength > 0.0) || (sort_resample && sort_scale === :xref)
+    dg = if need_dg
         isnothing(doob_guide) ? build_doob_guide!(ws.doob_guide, model, u0_f, pvec, tree.t0, tree.tf) : doob_guide
     else
         nothing
@@ -1308,7 +1534,7 @@ function run_rb_pf(
         model, tree, u0_f, pvec, ws, dg, lg, noise, rng,
         Np, mode, hybrid_threshold, twist_strength, dt_max,
         n_cle_substeps, resample_threshold, resample_events,
-        sort_resample, sort_mode, record_ess, t_start,
+        sort_resample, sort_mode, sort_scale, record_ess, t_start,
     )
 end
 
@@ -1332,6 +1558,7 @@ function _run_rb_pf_core(
     resample_events::RE,
     sort_resample::Bool,
     sort_mode::Symbol,
+    sort_scale::Symbol,
     record_ess::Bool,
     t_start::UInt64,
 ) where {DG, LG, NZ, RE, RNG<:AbstractRNG}
@@ -1341,7 +1568,6 @@ function _run_rb_pf_core(
     rxns = model.reactions
     n_rxns = length(rxns)
     n_ev = length(tree.events)
-    n_lin = tree.n_lineages
 
     tr_rx_indices = ws.tr_rx_indices
     n_tr_rx = length(tr_rx_indices)
@@ -1357,16 +1583,23 @@ function _run_rb_pf_core(
     anc = ws.anc
     ord = ws.ord
     sort_keys = ws.sort_keys
+    sort_keys_u32 = ws.sort_keys_u32
     a_raw = ws.a_raw
     a_prop = ws.a_prop
     theta_vec = ws.theta_vec
     A_buf = ws.A_buf
     u_buf = ws.u_buf
     ell_buf = ws.ell_buf
+    sum_q_buf = ws.sum_q_buf
+    sum_q2_buf = ws.sum_q2_buf
+    log_g_buf = ws.log_g_buf
     X_old = ws.X_old
     pb_dp = ws.pb_dp
     pb_tmp = ws.pb_tmp
     pb_q = ws.pb_q
+    pb_pref = ws.pb_pref
+    pb_suf_cdf = ws.pb_suf_cdf
+    pade_bufs = ws.pade_bufs
     br_rx = ws.br_rx
     br_d1 = ws.br_d1
     br_d2 = ws.br_d2
@@ -1375,6 +1608,8 @@ function _run_rb_pf_core(
     ess_trace = ws.ess_trace
     was_cle = ws.was_cle
     was_cle_new = ws.was_cle_new
+    has_z_branch = !isnothing(noise) && !isempty(noise.Z_branch)
+
     uninf_idx = 0
     for si in 1:n_sp
         if !(si in inf_idx)
@@ -1395,12 +1630,18 @@ function _run_rb_pf_core(
 
     total_ll = 0.0
     total_deaths = 0
+    n_deaths_root = 0
+    n_deaths_branch = 0
+    n_deaths_sample = 0
+    n_deaths_interval = 0
+    n_hybrid_handoffs = 0
+    n_cle_clips = 0
     n_resamples = 0
     n_ess_recorded = 0
 
     for (ev_i, ev) in enumerate(tree.events)
-        alllins = ev.alllins
-        n_act = length(alllins)
+        active_slots = ev.active_slots
+        n_act = length(active_slots)
         dt = ev.tend - ev.tbeg
 
         @inbounds for p in 1:Np
@@ -1416,7 +1657,7 @@ function _run_rb_pf_core(
             # A. Singular event at ev.tbeg
             # ---------------------------------------------------------------
             if ev.type == MGP_ROOT
-                ch = ev.chillins[1]
+                ch = ev.child_slots[1]
                 tot_r = 0.0
                 n_prev = n_act - 1
                 hint = ev.deme_hint
@@ -1432,14 +1673,13 @@ function _run_rb_pf_core(
                     elseif n_prev == 0 || cap_prev >= n_prev
                         feas = 1.0
                     else
-                        # Exact Poisson-binomial P(L_{k, prev} <= floor(xk) - 1) over alllins \ {ch}
                         for c in 1:(cap_prev + 1)
                             pb_dp[c] = 0.0
                         end
                         pb_dp[1] = 1.0
-                        for lid in alllins
-                            lid == ch && continue
-                            q = clamp(Q[k, lid], 0.0, 1.0)
+                        for sl in active_slots
+                            sl == ch && continue
+                            q = clamp(Q[k, sl], 0.0, 1.0)
                             omq = 1.0 - q
                             for c in (cap_prev + 1):-1:2
                                 pb_dp[c] = pb_dp[c] * omq + pb_dp[c - 1] * q
@@ -1462,11 +1702,12 @@ function _run_rb_pf_core(
                     end
                 else
                     live = false
+                    n_deaths_root += 1
                 end
 
             elseif ev.type == MGP_BRANCH
-                par = ev.parlin
-                c1, c2 = ev.chillins[1], ev.chillins[2]
+                par = ev.par_slot
+                c1, c2 = ev.child_slots[1], ev.child_slots[2]
                 if n_tr_rx == 0
                     live = false
                 elseif n_tr_rx == 1
@@ -1476,19 +1717,19 @@ function _run_rb_pf_core(
                     q_par = Q[ks, par]
                     rate = eval_propensity(tr_rx, X, pvec)
                     if q_par > 0.0 && rate > 0.0
-                        for si in 1:n_sp
-                            X[si] += tr_rx.net_stoich[si]
-                        end
                         ok_sp = true
-                        for si in 1:n_sp
-                            if X[si] < -1e-9
+                        for (si, st) in tr_rx.nz_stoich
+                            nv = X[si] + st
+                            if nv < -1e-9
                                 ok_sp = false
                                 break
-                            elseif X[si] < 0.0
-                                X[si] = 0.0
                             end
                         end
                         if ok_sp
+                            for (si, st) in tr_rx.nz_stoich
+                                nv = X[si] + st
+                                X[si] = nv < 0.0 ? 0.0 : nv
+                            end
                             if tr_rx.same_deme
                                 ns = X[inf_idx[ks]]
                                 if ns >= 2.0 && (m > 1 || ns >= n_act - 1e-6)
@@ -1511,7 +1752,7 @@ function _run_rb_pf_core(
                                     w2 = pres[ks, 1] * pres[kd, 2]
                                     sw = w1 + w2
                                     p_opt1 = sw > 0.0 ? (w1 / sw) : 0.5
-                                    u_br = isnothing(noise) ? rand(rng) : min(_pf_normcdf(noise.Z_branch[ev_i, p]), 1.0 - 1e-15)
+                                    u_br = has_z_branch ? min(_pf_normcdf(noise.Z_branch[ev_i, p]), 1.0 - 1e-15) : rand(rng)
                                     if p_opt1 >= 1.0 || (p_opt1 > 0.0 && u_br < p_opt1)
                                         d1, d2, p_ch = kd, ks, p_opt1
                                     else
@@ -1535,7 +1776,6 @@ function _run_rb_pf_core(
                         live = false
                     end
                 else
-                    # Multi-transmission-channel MGP_BRANCH: sum/sample over ALL compatible channels
                     n_opts = 0
                     sum_prop_br = 0.0
                     pres = isnothing(lg) ? nothing : lg.present[ev_i]
@@ -1548,10 +1788,9 @@ function _run_rb_pf_core(
                         q_par > 0.0 || continue
                         rate = eval_propensity(rx_t, X, pvec)
                         rate > 0.0 || continue
-                        # Check post-reaction state feasibility without mutating X
                         ok_sp = true
-                        for si in 1:n_sp
-                            if X[si] + rx_t.net_stoich[si] < -1e-9
+                        for (si, st) in rx_t.nz_stoich
+                            if X[si] + st < -1e-9
                                 ok_sp = false
                                 break
                             end
@@ -1586,7 +1825,7 @@ function _run_rb_pf_core(
                         end
                     end
                     if n_opts > 0 && sum_prop_br > 0.0
-                        u_br = isnothing(noise) ? rand(rng) : min(_pf_normcdf(noise.Z_branch[ev_i, p]), 1.0 - 1e-15)
+                        u_br = has_z_branch ? min(_pf_normcdf(noise.Z_branch[ev_i, p]), 1.0 - 1e-15) : rand(rng)
                         target_u = u_br * sum_prop_br
                         chosen = n_opts
                         for oi in 1:n_opts
@@ -1601,8 +1840,8 @@ function _run_rb_pf_core(
                         rx_ch = rxns[br_rx[chosen]]
                         d1 = br_d1[chosen]
                         d2 = br_d2[chosen]
-                        for si in 1:n_sp
-                            X[si] = max(0.0, X[si] + rx_ch.net_stoich[si])
+                        for (si, st) in rx_ch.nz_stoich
+                            X[si] = max(0.0, X[si] + st)
                         end
                         ll_inc += log(w_ch / p_ch)
                         for d in 1:m
@@ -1614,10 +1853,11 @@ function _run_rb_pf_core(
                         live = false
                     end
                 end
+                !live && (n_deaths_branch += 1)
 
             elseif ev.type == MGP_INLINE_SAMPLE
-                par = ev.parlin
-                ch = ev.chillins[1]
+                par = ev.par_slot
+                ch = ev.child_slots[1]
                 tot_s = 0.0
                 hint = ev.deme_hint
                 for k in 1:m
@@ -1639,16 +1879,17 @@ function _run_rb_pf_core(
                     end
                 else
                     live = false
+                    n_deaths_sample += 1
                 end
 
             elseif ev.type == MGP_TERMINAL_SAMPLE
-                par = ev.parlin
+                par = ev.par_slot
                 w_nd_tot = 0.0
                 w_d_tot = 0.0
                 fill!(ell_buf, 0.0)
-                for lid in alllins
+                for sl in active_slots
                     for k in 1:m
-                        ell_buf[k] += Q[k, lid]
+                        ell_buf[k] += Q[k, sl]
                     end
                 end
                 hint = ev.deme_hint
@@ -1676,13 +1917,12 @@ function _run_rb_pf_core(
                         feas_d = (nk - 1.0 >= ℓk_post - 1e-6) ? 1.0 : 0.0
                         exp_nd = feas_d > 0.0 ? max(0.0, nk - ℓk_post) : 0.0
                     else
-                        # Exact Poisson-binomial distribution over L_{k, post} <= floor(nk) - 1
                         for c in 1:(cap_post + 1)
                             pb_dp[c] = 0.0
                         end
                         pb_dp[1] = 1.0
-                        for lid in alllins
-                            ql = clamp(Q[k, lid], 0.0, 1.0)
+                        for sl in active_slots
+                            ql = clamp(Q[k, sl], 0.0, 1.0)
                             omq = 1.0 - ql
                             for c in (cap_post + 1):-1:2
                                 pb_dp[c] = pb_dp[c] * omq + pb_dp[c - 1] * ql
@@ -1711,7 +1951,13 @@ function _run_rb_pf_core(
                     ll_inc += log(tot_s)
                     if w_d_tot > 0.0
                         p_dest = w_d_tot / tot_s
-                        u_ts = isnothing(noise) ? rand(rng) : min(_pf_normcdf(noise.Z_branch[ev_i, p]), 1.0 - 1e-15)
+                        u_ts = if p_dest >= 1.0 && m == 1
+                            0.0
+                        elseif has_z_branch
+                            min(_pf_normcdf(noise.Z_branch[ev_i, p]), 1.0 - 1e-15)
+                        else
+                            rand(rng)
+                        end
                         if u_ts < p_dest
                             r_d = (u_ts / p_dest) * w_d_tot
                             chosen_k = 0
@@ -1732,7 +1978,7 @@ function _run_rb_pf_core(
                                 if m > 1 && n_act > 0
                                     cap_after = floor(Int, X[inf_idx[chosen_k]] + 1e-9)
                                     if cap_after < n_act
-                                        c_ll = _rb_condition_le_cap!(Q, chosen_k, alllins, cap_after, m, pb_dp, pb_tmp, pb_q)
+                                        c_ll = _rb_condition_le_cap!(Q, chosen_k, active_slots, cap_after, m, pb_dp, pb_tmp, pb_q, pb_pref, pb_suf_cdf)
                                         isfinite(c_ll) || (live = false)
                                     end
                                 end
@@ -1742,8 +1988,10 @@ function _run_rb_pf_core(
                     for k in 1:m
                         Q[k, par] = 0.0
                     end
+                    !live && (n_deaths_sample += 1)
                 else
                     live = false
+                    n_deaths_sample += 1
                 end
             end
 
@@ -1775,15 +2023,14 @@ function _run_rb_pf_core(
                     else
                         fill!(ell_buf, 0.0)
                         for j in 1:n_act
-                            lid = alllins[j]
+                            sl = active_slots[j]
                             for k in 1:m
-                                ell_buf[k] += Q[k, lid]
+                                ell_buf[k] += Q[k, sl]
                             end
                         end
                     end
-                    # Only apply rounding & feasibility guard on genuine hybrid CLE -> exact-jump re-entry;
-                    # pure :exact_jump particles and SSA-resident hybrid particles are never mutated.
                     if was_cle[p]
+                        n_hybrid_handoffs += 1
                         tot_pre = 0.0
                         for si in 1:n_sp
                             tot_pre += X[si]
@@ -1811,7 +2058,6 @@ function _run_rb_pf_core(
                                 end
                                 delta_tot = round(tot_post - tot_pre)
                                 if delta_tot != 0.0
-                                    # Absorb residual into the largest uninfected compartment to preserve mass
                                     abs_idx = uninf_idx
                                     best_val = -1.0
                                     for si in 1:n_sp
@@ -1844,7 +2090,14 @@ function _run_rb_pf_core(
                             end
                             if all_big
                                 use_cle = true
+                                n_hybrid_handoffs += 1
                                 break
+                            end
+                        end
+
+                        if twist_strength > 0.0 && !isnothing(dg)
+                            for k in 1:m
+                                log_g_buf[k] = _interp_log_g(dg, k, t_cur)
                             end
                         end
 
@@ -1868,11 +2121,9 @@ function _run_rb_pf_core(
                                 if m == 1
                                     pi_feas = (nk > ℓk) ? (1.0 - ℓk / nk) : 0.0
                                 else
-                                    # Zero support mismatch: removal has positive target mass whenever
-                                    # nk exceeds the number of lineages strictly forced into deme k
                                     n_cert = 0
                                     for j_l in 1:n_act
-                                        if Q[k, alllins[j_l]] >= 1.0 - 1e-12
+                                        if Q[k, active_slots[j_l]] >= 1.0 - 1e-12
                                             n_cert += 1
                                         end
                                     end
@@ -1903,7 +2154,7 @@ function _run_rb_pf_core(
                                         excess_frac = max(0.0, xk - ℓk) / (xk + 2.0)
                                         gap = max(0.5, xk - ℓk)
                                         barrier = (ℓk > 0.0 && gap < 6.0) ? (0.4 / (gap + 0.5)) : 0.0
-                                        th += νk * (0.5 * excess_frac * _interp_log_g(dg, k, t_cur) + barrier)
+                                        th += νk * (0.5 * excess_frac * log_g_buf[k] + barrier)
                                     end
                                 end
                                 th = clamp(twist_strength * th, -2.0, 2.0)
@@ -1938,18 +2189,18 @@ function _run_rb_pf_core(
                             end
                             rx = rxns[rk]
                             ll_inc += log(a_raw[rk] / a_prop[rk])
-                            for si in 1:n_sp
-                                X[si] += rx.net_stoich[si]
+                            for (si, st) in rx.nz_stoich
+                                X[si] += st
                             end
-                            j_ll = _rb_apply_discrete_jump!(Q, rx, X, inf_idx, alllins, m, pb_dp, pb_tmp, pb_q)
+                            j_ll = _rb_apply_discrete_jump!(Q, rx, X, inf_idx, active_slots, m, pb_dp, pb_tmp, pb_q, pb_pref, pb_suf_cdf)
                             if isfinite(j_ll)
                                 ll_inc += j_ll
                                 if m > 1 && rx.role != ROLE_DEMOGRAPHIC
                                     fill!(ell_buf, 0.0)
                                     for j in 1:n_act
-                                        lid = alllins[j]
+                                        sl = active_slots[j]
                                         for k in 1:m
-                                            ell_buf[k] += Q[k, lid]
+                                            ell_buf[k] += Q[k, sl]
                                         end
                                     end
                                 end
@@ -1986,7 +2237,23 @@ function _run_rb_pf_core(
                             a_raw[r_i] = eval_propensity(rxns[r_i], X_old, pvec)
                         end
 
-                        # Precompute substep-start same-deme thinning probability p_coal from Q(t) before Q is updated
+                        # Fused 1-pass sweep over active_slots accumulating sum_q_buf & sum_q2_buf once
+                        if m > 1 && n_act > 0
+                            for k in 1:m
+                                sum_q_buf[k] = 0.0
+                                sum_q2_buf[k] = 0.0
+                            end
+                            for j in 1:n_act
+                                sl = active_slots[j]
+                                for k in 1:m
+                                    qk = Q[k, sl]
+                                    sum_q_buf[k] += qk
+                                    sum_q2_buf[k] += qk * qk
+                                end
+                            end
+                        end
+
+                        # Precompute substep-start same-deme thinning probability p_coal in O(1) per reaction
                         for r_i in 1:n_rxns
                             theta_vec[r_i] = 0.0
                             ar = a_raw[r_i]
@@ -1998,31 +2265,28 @@ function _run_rb_pf_core(
                                 if m == 1
                                     theta_vec[r_i] = nk > 0.0 ? min(1.0, (n_act * (n_act - 1.0)) / (nk * (nk + 1.0))) : 1.0
                                 else
-                                    sq = 0.0; sq2 = 0.0
-                                    for lid in alllins
-                                        qk = Q[ks, lid]; sq += qk; sq2 += qk * qk
-                                    end
+                                    sq = sum_q_buf[ks]; sq2 = sum_q2_buf[ks]
                                     theta_vec[r_i] = nk > 0.0 ? min(1.0, max(0.0, sq * sq - sq2) / (nk * (nk + 1.0))) : 1.0
                                 end
                             end
                         end
 
-                        sub_ll = _rb_cle_lineage_step!(Q, A_buf, u_buf, model, X_old, a_raw, pvec, alllins, h)
+                        sub_ll = _rb_cle_lineage_step!(
+                            Q, A_buf, u_buf, model, X_old, a_raw, pvec, active_slots, h;
+                            sum_q_buf = (m > 1 && n_act > 0) ? sum_q_buf : nothing,
+                            sum_q2_buf = (m > 1 && n_act > 0) ? sum_q2_buf : nothing,
+                            ell_out = ell_buf,
+                            pade_bufs = m >= 3 ? pade_bufs : nothing,
+                        )
                         if !isfinite(sub_ll)
                             live = false
                             break
                         end
                         ll_inc += sub_ll
 
-                        if m == 1
-                            ell_buf[1] = Float64(n_act)
-                        else
-                            fill!(ell_buf, 0.0)
-                            for j in 1:n_act
-                                lid = alllins[j]
-                                for k in 1:m
-                                    ell_buf[k] += Q[k, lid]
-                                end
+                        if twist_strength > 0.0 && !isnothing(dg)
+                            for k in 1:m
+                                log_g_buf[k] = _interp_log_g(dg, k, t_mid)
                             end
                         end
 
@@ -2046,10 +2310,9 @@ function _run_rb_pf_core(
                                         xk = X_old[inf_idx[k]]
                                         ℓk = ell_buf[k]
                                         excess_frac = max(0.0, xk - ℓk) / (xk + 2.0)
-                                        lg_k = _interp_log_g(dg, k, t_mid)
                                         gap = max(0.5, xk - ℓk)
                                         barrier = (ℓk > 0.0 && gap < 6.0) ? (0.4 / (gap + 0.5)) : 0.0
-                                        dv += νk * (0.5 * excess_frac * lg_k + barrier)
+                                        dv += νk * (0.5 * excess_frac * log_g_buf[k] + barrier)
                                     end
                                 end
                                 η = clamp(twist_strength * sq_ar * dv, -eta_max, eta_max)
@@ -2060,17 +2323,15 @@ function _run_rb_pf_core(
                                 ll_inc += -η * sqh * z - 0.5 * η * η * h
                             end
                             dN = ar_eff * h + sq_ar * (η * h + sqh * z)
-                            for si in 1:n_sp
-                                st = rx.net_stoich[si]
-                                if st != 0
-                                    X[si] += st * dN
-                                end
+                            for (si, st) in rx.nz_stoich
+                                X[si] += st * dN
                             end
                         end
 
                         for si in 1:n_sp
                             if X[si] < 0.0
                                 X[si] = 0.0
+                                n_cle_clips += 1
                             end
                         end
                         cle_floor_tol = (m == 1) ? 1e-6 : 0.5
@@ -2083,6 +2344,7 @@ function _run_rb_pf_core(
                         live || break
                     end
                 end
+                !live && (n_deaths_interval += 1)
             end
 
             if live && isfinite(ll_inc)
@@ -2097,8 +2359,10 @@ function _run_rb_pf_core(
         if !isfinite(lse)
             rt = (time_ns() - t_start) / 1e6
             et_dead = record_ess ? copy(view(ess_trace, 1:n_ess_recorded)) : Float64[]
+            diag_dead = PFDiagnostics(n_deaths_root, n_deaths_branch, n_deaths_sample, n_deaths_interval,
+                                      n_hybrid_handoffs, n_cle_clips, n_resamples / max(1, n_ev - 1))
             return PFResult(-Inf, et_dead, 0.0, 0.0, 0.0, total_deaths, n_resamples, rt, Np,
-                            "Catalyst_RBPF_$(mode)")
+                            "Catalyst_RBPF_$(mode)", diag_dead)
         end
 
         sw2 = 0.0
@@ -2125,22 +2389,31 @@ function _run_rb_pf_core(
                 u0_r = isnothing(noise) ? rand(rng) : _pf_normcdf(noise.Z_resamp[ev_i])
                 if sort_resample
                     if m == 2 && sort_mode === :hilbert
-                        # 2D Hilbert curve sorting (Gerber & Chopin 2015) over infected compartments
                         i1, i2 = inf_idx[1], inf_idx[2]
-                        lo1 = Inf; hi1 = -Inf; lo2 = Inf; hi2 = -Inf
-                        @inbounds for p in 1:Np
-                            x1 = X_arr[i1, p]; x2 = X_arr[i2, p]
-                            x1 < lo1 && (lo1 = x1); x1 > hi1 && (hi1 = x1)
-                            x2 < lo2 && (lo2 = x2); x2 > hi2 && (hi2 = x2)
+                        if sort_scale === :xref && !isnothing(dg)
+                            xr1 = max(1.0, _interp_x_ref(dg, i1, ev.tend))
+                            xr2 = max(1.0, _interp_x_ref(dg, i2, ev.tend))
+                            half1 = max(4.0, 4.0 * sqrt(xr1))
+                            half2 = max(4.0, 4.0 * sqrt(xr2))
+                            lo1 = max(0.0, xr1 - half1); hi1 = xr1 + half1
+                            lo2 = max(0.0, xr2 - half2); hi2 = xr2 + half2
+                        else
+                            lo1 = Inf; hi1 = -Inf; lo2 = Inf; hi2 = -Inf
+                            @inbounds for p in 1:Np
+                                x1 = X_arr[i1, p]; x2 = X_arr[i2, p]
+                                x1 < lo1 && (lo1 = x1); x1 > hi1 && (hi1 = x1)
+                                x2 < lo2 && (lo2 = x2); x2 > hi2 && (hi2 = x2)
+                            end
                         end
                         s1 = hi1 > lo1 ? 65535.0 / (hi1 - lo1) : 0.0
                         s2 = hi2 > lo2 ? 65535.0 / (hi2 - lo2) : 0.0
                         @inbounds for p in 1:Np
-                            ix = round(Int, (X_arr[i1, p] - lo1) * s1)
-                            iy = round(Int, (X_arr[i2, p] - lo2) * s2)
-                            sort_keys[p] = Float64(_hilbert_index_2d(ix, iy))
+                            ix = clamp(round(Int, (X_arr[i1, p] - lo1) * s1), 0, 65535)
+                            iy = clamp(round(Int, (X_arr[i2, p] - lo2) * s2), 0, 65535)
+                            sort_keys_u32[p] = _hilbert_index_2d(ix, iy)
                             ord[p] = p
                         end
+                        sortperm!(ord, sort_keys_u32)
                     else
                         @inbounds for p in 1:Np
                             sk = 0.0
@@ -2150,8 +2423,8 @@ function _run_rb_pf_core(
                             sort_keys[p] = sk
                             ord[p] = p
                         end
+                        sortperm!(ord, sort_keys)
                     end
-                    sortperm!(ord, sort_keys)
                     @inbounds for i in 1:Np
                         w_sorted[i] = w[ord[i]]
                     end
@@ -2162,12 +2435,10 @@ function _run_rb_pf_core(
                         for i in 1:n_sp
                             X_new[i, p] = X_arr[i, a]
                         end
-                        # Copy ONLY active lineage columns + future/current needed columns?
-                        # Actually copying all active columns of Q_arr[:, :, a] is super fast!
                         for j in 1:n_act
-                            lid = alllins[j]
+                            sl = active_slots[j]
                             for k in 1:m
-                                Q_new[k, lid, p] = Q_arr[k, lid, a]
+                                Q_new[k, sl, p] = Q_arr[k, sl, a]
                             end
                         end
                     end
@@ -2180,9 +2451,9 @@ function _run_rb_pf_core(
                             X_new[i, p] = X_arr[i, a]
                         end
                         for j in 1:n_act
-                            lid = alllins[j]
+                            sl = active_slots[j]
                             for k in 1:m
-                                Q_new[k, lid, p] = Q_arr[k, lid, a]
+                                Q_new[k, sl, p] = Q_arr[k, sl, a]
                             end
                         end
                     end
@@ -2212,7 +2483,9 @@ function _run_rb_pf_core(
     mean_e = n_ess_recorded > 0 ? sum_e / n_ess_recorded : 0.0
     min_e = n_ess_recorded > 0 ? min_e : 0.0
     et = record_ess ? copy(view(ess_trace, 1:n_ess_recorded)) : Float64[]
-    return PFResult(total_ll, et, min_e, mean_e, surv, total_deaths, n_resamples, rt, Np, mname)
+    diag = PFDiagnostics(n_deaths_root, n_deaths_branch, n_deaths_sample, n_deaths_interval,
+                         n_hybrid_handoffs, n_cle_clips, n_resamples / max(1, n_ev - 1))
+    return PFResult(total_ll, et, min_e, mean_e, surv, total_deaths, n_resamples, rt, Np, mname, diag)
 end
 
 
