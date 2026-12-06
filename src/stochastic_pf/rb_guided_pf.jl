@@ -130,11 +130,17 @@ end
         st = rx.reactant_stoich[idx_r]
         if sp == src_sp && !used_src
             used_src = true
-            if st > 1
+            if st == 2
+                rate *= 0.5 * max(0.0, u_t[sp] - 1.0)
+            elseif st > 2
                 rate *= max(0.0, u_t[sp])^(st - 1)
             end
         else
-            rate *= max(0.0, u_t[sp])^st
+            if st == 2
+                rate *= 0.5 * max(0.0, u_t[sp]) * max(0.0, u_t[sp] - 1.0)
+            else
+                rate *= max(0.0, u_t[sp])^st
+            end
         end
     end
     return rate
@@ -185,7 +191,7 @@ end
 
 Zero-allocation in-place RK4 solver computing both the forward deterministic ODE
 reference trajectory `X_ref` and the backward Riccati Doob-h survival function `g(t)`.
-Automatically sub-steps if stiffness (max per-capita rate * dt_grid > 0.35) is detected.
+Automatically sub-steps if stiffness (max per-capita rate * dt_grid > 0.30) is detected.
 """
 function build_doob_guide!(
     dg::DoobGuide,
@@ -227,7 +233,7 @@ function build_doob_guide!(
                 r /= pop_val
             end
         end
-        if length(rx.reactant_idx) >= 2
+        if length(rx.reactant_idx) >= 2 || any(>(1), rx.reactant_stoich)
             max_u = 1.0
             for ri in rx.reactant_idx
                 ui = max(0.0, u0[ri])
@@ -359,11 +365,11 @@ function update_model_fsmarkov_guide!(
     fill!(lg.Q, 0.0)
     @inbounds for rx in model.reactions
         if rx.role == ROLE_MIGRATION
-            rate = rx.rate_param_idx > 0 ? max(0.05, pvec[rx.rate_param_idx]) : 1.0
+            rate = rx.rate_param_idx > 0 ? max(0.05, pvec[rx.rate_param_idx] * rx.rate_scale) : max(0.05, rx.rate_scale)
             lg.Q[rx.src_deme, rx.dst_deme] += rate
             lg.Q[rx.dst_deme, rx.src_deme] += rate
         elseif rx.role == ROLE_TRANSMISSION && !rx.same_deme
-            rate = rx.rate_param_idx > 0 ? max(0.05, pvec[rx.rate_param_idx]) : 1.0
+            rate = rx.rate_param_idx > 0 ? max(0.05, pvec[rx.rate_param_idx] * rx.rate_scale) : max(0.05, rx.rate_scale)
             lg.Q[rx.src_deme, rx.dst_deme] += 0.5 * rate
             lg.Q[rx.dst_deme, rx.src_deme] += 0.5 * rate
         end
@@ -1527,7 +1533,7 @@ function _run_rb_pf_core(
                     # Multi-transmission-channel MGP_BRANCH: sum/sample over ALL compatible channels
                     n_opts = 0
                     sum_prop_br = 0.0
-                    pres = lg.present[ev_i]
+                    pres = isnothing(lg) ? nothing : lg.present[ev_i]
                     for ti in 1:n_tr_rx
                         r_i = tr_rx_indices[ti]
                         rx_t = rxns[r_i]
@@ -1551,7 +1557,7 @@ function _run_rb_pf_core(
                         if rx_t.same_deme
                             (ns_post >= 2.0 && (m > 1 || ns_post >= n_act - 1e-6)) || continue
                             w_t = q_par * rate * (2.0 / (ns_post * (ns_post - 1.0)))
-                            g_t = max(1e-12, pres[ks, 1] * pres[ks, 2])
+                            g_t = isnothing(pres) ? 1.0 : max(1e-12, pres[ks, 1] * pres[ks, 2])
                             n_opts += 1
                             br_rx[n_opts] = r_i
                             br_d1[n_opts] = ks
@@ -1562,8 +1568,8 @@ function _run_rb_pf_core(
                         else
                             (nd_post >= 1.0 && ns_post >= 1.0) || continue
                             w_t = q_par * rate * (1.0 / (nd_post * ns_post))
-                            g1 = max(1e-12, pres[kd, 1] * pres[ks, 2])
-                            g2 = max(1e-12, pres[ks, 1] * pres[kd, 2])
+                            g1 = isnothing(pres) ? 0.5 : max(1e-12, pres[kd, 1] * pres[ks, 2])
+                            g2 = isnothing(pres) ? 0.5 : max(1e-12, pres[ks, 1] * pres[kd, 2])
                             n_opts += 1
                             br_rx[n_opts] = r_i; br_d1[n_opts] = kd; br_d2[n_opts] = ks
                             br_wt[n_opts] = w_t; br_prop[n_opts] = w_t * g1
@@ -1644,35 +1650,44 @@ function _run_rb_pf_core(
                     ℓk_post = ell_buf[k]
                     ψk = model.ψ_param_idx[k] > 0 ? pvec[model.ψ_param_idx[k]] : 0.0
                     χk = model.χ_param_idx[k] > 0 ? pvec[model.χ_param_idx[k]] : 0.0
-                    w_nd_tot += qk * ψk * max(0.0, nk - ℓk_post)
-                    if χk > 0.0
-                        cap_post = floor(Int, nk - 1.0 + 1e-9)
-                        if cap_post < 0
-                            feas_d = 0.0
-                        elseif n_act == 0 || cap_post >= n_act
-                            feas_d = 1.0
-                        elseif m == 1
-                            feas_d = (nk - 1.0 >= ℓk_post - 1e-6) ? 1.0 : 0.0
-                        else
-                            # Exact Poisson-binomial P(L_{k, post} <= floor(nk) - 1) over alllins
-                            for c in 1:(cap_post + 1)
-                                pb_dp[c] = 0.0
-                            end
-                            pb_dp[1] = 1.0
-                            for lid in alllins
-                                ql = clamp(Q[k, lid], 0.0, 1.0)
-                                omq = 1.0 - ql
-                                for c in (cap_post + 1):-1:2
-                                    pb_dp[c] = pb_dp[c] * omq + pb_dp[c - 1] * ql
-                                end
-                                pb_dp[1] *= omq
-                            end
-                            feas_d = 0.0
-                            for c in 1:(cap_post + 1)
-                                feas_d += pb_dp[c]
-                            end
+                    (ψk > 0.0 || χk > 0.0) || continue
+                    cap_post = floor(Int, nk - 1.0 + 1e-9)
+                    if cap_post < 0
+                        feas_d = 0.0
+                        exp_nd = 0.0
+                    elseif n_act == 0 || cap_post >= n_act
+                        feas_d = 1.0
+                        exp_nd = max(0.0, nk - ℓk_post)
+                    elseif m == 1
+                        feas_d = (nk - 1.0 >= ℓk_post - 1e-6) ? 1.0 : 0.0
+                        exp_nd = feas_d > 0.0 ? max(0.0, nk - ℓk_post) : 0.0
+                    else
+                        # Exact Poisson-binomial distribution over L_{k, post} <= floor(nk) - 1
+                        for c in 1:(cap_post + 1)
+                            pb_dp[c] = 0.0
                         end
-                        wk_d = feas_d > 0.0 ? (qk * χk * nk * feas_d) : 0.0
+                        pb_dp[1] = 1.0
+                        for lid in alllins
+                            ql = clamp(Q[k, lid], 0.0, 1.0)
+                            omq = 1.0 - ql
+                            for c in (cap_post + 1):-1:2
+                                pb_dp[c] = pb_dp[c] * omq + pb_dp[c - 1] * ql
+                            end
+                            pb_dp[1] *= omq
+                        end
+                        feas_d = 0.0
+                        exp_nd = 0.0
+                        for c in 0:cap_post
+                            pc = pb_dp[c + 1]
+                            feas_d += pc
+                            exp_nd += (nk - Float64(c)) * pc
+                        end
+                    end
+                    if ψk > 0.0 && exp_nd > 0.0
+                        w_nd_tot += qk * ψk * exp_nd
+                    end
+                    if χk > 0.0 && feas_d > 0.0
+                        wk_d = qk * χk * nk * feas_d
                         u_buf[k] = wk_d
                         w_d_tot += wk_d
                     end
@@ -1699,6 +1714,12 @@ function _run_rb_pf_core(
                                 di = model.destruct_target_idx[chosen_k]
                                 if di > 0
                                     X[di] += 1.0
+                                end
+                                if m > 1 && n_act > 0
+                                    cap_after = floor(Int, X[inf_idx[chosen_k]] + 1e-9)
+                                    if cap_after < n_act
+                                        _rb_condition_le_cap!(Q, chosen_k, alllins, cap_after, m, pb_dp, pb_tmp, pb_q)
+                                    end
                                 end
                             end
                         end
@@ -1775,7 +1796,23 @@ function _run_rb_pf_core(
                                 end
                                 delta_tot = round(tot_post - tot_pre)
                                 if delta_tot != 0.0
-                                    X[uninf_idx] = max(0.0, X[uninf_idx] - delta_tot)
+                                    # Absorb residual into the largest uninfected compartment to preserve mass
+                                    abs_idx = uninf_idx
+                                    best_val = -1.0
+                                    for si in 1:n_sp
+                                        is_inf = false
+                                        for k in 1:m
+                                            if inf_idx[k] == si
+                                                is_inf = true
+                                                break
+                                            end
+                                        end
+                                        if !is_inf && X[si] > best_val
+                                            best_val = X[si]
+                                            abs_idx = si
+                                        end
+                                    end
+                                    X[abs_idx] = max(0.0, X[abs_idx] - delta_tot)
                                 end
                             end
                         end
@@ -1934,6 +1971,27 @@ function _run_rb_pf_core(
                             a_raw[r_i] = eval_propensity(rxns[r_i], X_old, pvec)
                         end
 
+                        # Precompute substep-start same-deme thinning probability p_coal from Q(t) before Q is updated
+                        for r_i in 1:n_rxns
+                            theta_vec[r_i] = 0.0
+                            ar = a_raw[r_i]
+                            ar > 0.0 || continue
+                            rx = rxns[r_i]
+                            if rx.role == ROLE_TRANSMISSION && rx.same_deme && n_act >= 2
+                                ks = rx.src_deme
+                                nk = X_old[inf_idx[ks]]
+                                if m == 1
+                                    theta_vec[r_i] = nk > 0.0 ? min(1.0, (n_act * (n_act - 1.0)) / (nk * (nk + 1.0))) : 1.0
+                                else
+                                    sq = 0.0; sq2 = 0.0
+                                    for lid in alllins
+                                        qk = Q[ks, lid]; sq += qk; sq2 += qk * qk
+                                    end
+                                    theta_vec[r_i] = nk > 0.0 ? min(1.0, max(0.0, sq * sq - sq2) / (nk * (nk + 1.0))) : 1.0
+                                end
+                            end
+                        end
+
                         sub_ll = _rb_cle_lineage_step!(Q, A_buf, u_buf, model, X_old, a_raw, pvec, alllins, h)
                         if !isfinite(sub_ll)
                             live = false
@@ -1959,18 +2017,7 @@ function _run_rb_pf_core(
                             rx = rxns[r_i]
                             ar_eff = ar
                             if rx.role == ROLE_TRANSMISSION && rx.same_deme && n_act >= 2
-                                ks = rx.src_deme
-                                nk = X_old[inf_idx[ks]]
-                                if m == 1
-                                    p_coal = nk > 0.0 ? min(1.0, (n_act * (n_act - 1.0)) / (nk * (nk + 1.0))) : 1.0
-                                else
-                                    sq = 0.0; sq2 = 0.0
-                                    for lid in alllins
-                                        qk = Q[ks, lid]; sq += qk; sq2 += qk * qk
-                                    end
-                                    p_coal = nk > 0.0 ? min(1.0, max(0.0, sq * sq - sq2) / (nk * (nk + 1.0))) : 1.0
-                                end
-                                ar_eff = ar * (1.0 - p_coal)
+                                ar_eff = ar * (1.0 - theta_vec[r_i])
                                 ar_eff > 0.0 || continue
                             end
                             sq_ar = sqrt(ar_eff)
@@ -2011,8 +2058,9 @@ function _run_rb_pf_core(
                                 X[si] = 0.0
                             end
                         end
+                        cle_floor_tol = (m == 1) ? 1e-6 : 0.5
                         for k in 1:m
-                            if X[inf_idx[k]] < ell_buf[k] - 0.5
+                            if X[inf_idx[k]] < ell_buf[k] - cle_floor_tol
                                 live = false
                                 break
                             end

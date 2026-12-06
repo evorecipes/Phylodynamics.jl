@@ -175,6 +175,13 @@ function compile_catalyst_model(
         elseif spec.role == :removal
             ROLE_REMOVAL
         else
+            # Reject reactions that alter or consume infected compartments with unsupported stoichiometry
+            # (e.g. importation 0 -> I, I -> 3I, or 2I -> ...) instead of silently labeling as :demographic
+            if any(si in infected_idx for si in r_idx) || any(net[ii] != 0 for ii in infected_idx)
+                throw(ArgumentError(
+                    "Unsupported infected-compartment stoichiometry in reaction $(rx): " *
+                    "expected 1->2 transmission, 1->1 migration, or 1->0 removal"))
+            end
             ROLE_DEMOGRAPHIC
         end
         src_d = spec.parent_deme

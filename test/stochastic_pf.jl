@@ -524,6 +524,40 @@ end
                             (β=0.1, γ=0.8, ω=0.0, ψ=0.0, χ=0.05, pop=100.0);
                             Np=64, mode=:hybrid, hybrid_threshold=25.0, n_cle_substeps=4, workspace=ws_dec, rng=StableRNG(8421))
         @test isfinite(res_dec.loglik) && all(p -> !isfinite(ws_dec.logw[p]) || isapprox(sum(@view ws_dec.X_arr[:, p]), 100.0; atol=1e-6), 1:64)
+
+        # Round 6 checks:
+        # 1. Single-deme (m=1) multi-channel transmission works without lg.present crash
+        rn_1m2c = @reaction_network OneDemeTwoChan begin
+            β1 / pop, S + I --> 2I
+            β2 / pop, S + I --> 2I
+            γ, I --> R
+        end
+        m_1m2c = compile_catalyst_model(rn_1m2c, [:I]; ψ_params=Dict(:I => :ψ), χ_params=Dict(:I => :χ), pop_param=:pop)
+        res_1m2c = run_rb_pf(m_1m2c, tr_dec, (S=90.0, I=10.0, R=0.0),
+                             (β1=0.5, β2=0.4, γ=0.2, ψ=0.0, χ=0.05, pop=100.0);
+                             Np=32, mode=:exact_jump, rng=StableRNG(8422))
+        @test isfinite(res_1m2c.loglik)
+
+        # 2. parse_mgp_newick preserves both zero-length sister tips (inline + terminal = 2 samples, never dropping 2nd tip), splices degree-1 migration singletons, and rejects polytomies
+        tr_zcherry = parse_mgp_newick("([&&PhyloPOMP type=sample]:0.0,[&&PhyloPOMP type=sample]:0.0)[&&PhyloPOMP type=node]:0.5;"; t0=0.0, time=0.5)
+        @test tr_zcherry.n_inline == 1 && tr_zcherry.n_terminal == 1 && tr_zcherry.n_branches == 0
+        tr_mig = parse_mgp_newick("(([&&PhyloPOMP type=sample]:0.3)[&&PhyloPOMP type=migration]:0.2,[&&PhyloPOMP type=sample]:0.5)[&&PhyloPOMP type=node]:0.4;"; t0=0.0, time=0.9)
+        @test tr_mig.n_terminal == 2 && tr_mig.n_branches == 1
+        @test_throws ArgumentError parse_mgp_newick("([&&PhyloPOMP type=sample]:0.5,[&&PhyloPOMP type=sample]:0.5,[&&PhyloPOMP type=sample]:0.5)[&&PhyloPOMP type=node]:0.3;"; t0=0.0, time=0.8)
+
+        # 3. Unsupported infected-compartment stoichiometries throw explicit ArgumentError
+        rn_imp = @reaction_network ImportBad begin
+            λ, 0 --> I
+            γ, I --> R
+        end
+        @test_throws ArgumentError compile_catalyst_model(rn_imp, [:I]; χ_params=Dict(:I => :χ))
+
+        # 4. Non-destructive MGP_TERMINAL_SAMPLE uses exact Poisson-binomial expectation (positive even when E[L_post] > n_k)
+        tr_3r_nd = parse_mgp_newick("[&&PhyloPOMP type=sample]:0.05;[&&PhyloPOMP type=sample]:0.5;[&&PhyloPOMP type=sample]:0.6;"; t0=0.0, time=0.6)
+        res_nd_pb = run_rb_pf(seir_m2, tr_3r_nd, (S=50.0, E=4.0, I=1.0, R=0.0),
+                              (β=0.8, σ=0.5, γ=0.1, ω=0.0, ψ=0.5, χ=0.0, pop=55.0);
+                              Np=128, mode=:exact_jump, rng=StableRNG(8423))
+        @test isfinite(res_nd_pb.loglik) && res_nd_pb.survival_rate > 0.0
     end
 
 end

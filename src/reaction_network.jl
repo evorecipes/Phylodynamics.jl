@@ -82,7 +82,8 @@ function classify_phylodynamic_reactions(rs::ReactionSystem, infected_species::A
             elseif prod_demes[2] == parent_k
                 child_l = prod_demes[1]
             else
-                child_l = prod_demes[1]
+                throw(ArgumentError(
+                    "Unsupported cross-type branching reaction $(rx): parent deme $parent_k does not appear among infected products $prod_demes"))
             end
             push!(specs, PhyloReactionSpec(idx, :transmission, parent_k, child_l, rx))
         elseif length(sub_demes) == 1 && length(prod_demes) == 1 && sub_demes[1] != prod_demes[1]

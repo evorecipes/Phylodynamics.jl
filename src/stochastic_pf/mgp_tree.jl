@@ -196,8 +196,9 @@ function parse_mgp_newick(input::AbstractString; t0::Real=0.0, time::Union{Nothi
             par = nodes[nd.parent]
             if abs(nd.time - par.time) <= 1e-14
                 # Collapse zero-length branches without creating multifurcations (>2 children)
-                if (par.is_root && length(nd.children) == 1) ||
-                   (!par.is_root && nd.deme_hint == par.deme_hint &&
+                # and without merging a sample into an already-sampled parent or into a root.
+                if (par.is_root && !nd.is_sample && length(nd.children) == 1) ||
+                   (!par.is_root && !par.is_sample && nd.deme_hint == par.deme_hint &&
                     (length(par.children) - 1 + length(nd.children) <= 2))
                     for ch in nd.children
                         nodes[ch].parent = par.id
@@ -212,6 +213,21 @@ function parse_mgp_newick(input::AbstractString; t0::Real=0.0, time::Union{Nothi
                     end
                 end
             end
+        end
+    end
+
+    # Splice out any remaining degree-1 non-sample interior nodes (e.g. migration annotations)
+    for nd in nodes
+        alive[nd.id] || continue
+        if !nd.is_root && !nd.is_sample && length(nd.children) == 1 && nd.parent != 0
+            par = nodes[nd.parent]
+            ch = nd.children[1]
+            nodes[ch].parent = par.id
+            filter!(x -> x != nd.id, par.children)
+            push!(par.children, ch)
+            empty!(nd.children)
+            nd.parent = 0
+            alive[nd.id] = false
         end
     end
 
@@ -266,11 +282,15 @@ function parse_mgp_newick(input::AbstractString; t0::Real=0.0, time::Union{Nothi
             if isempty(chillins)
                 n_terminal += 1
                 MGP_TERMINAL_SAMPLE
-            else
+            elseif length(chillins) == 1
                 n_inline += 1
                 MGP_INLINE_SAMPLE
+            else
+                throw(ArgumentError("Unsupported inline sample node with $(length(chillins)) children at t=$tbeg"))
             end
         else
+            length(chillins) == 2 || throw(ArgumentError(
+                "Unsupported non-binary branch node with $(length(chillins)) children at t=$tbeg (polytomies are not supported)"))
             n_branches += 1
             MGP_BRANCH
         end
