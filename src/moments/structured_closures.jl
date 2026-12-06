@@ -117,21 +117,22 @@ end
     if closure === :NMC2 || closure === :LNA
         return zero(T)
     end
+    is_nb = (closure === :NB2 || closure === :NB2_simplex)
     if u == v && sackin_mask[p] && !sackin_mask[u]
-        d = (closure === :NB2 && disc[u]) ? one(T) : zero(T)
+        d = (is_nb && disc[u]) ? one(T) : zero(T)
         return S[p, u] * (2 * max(zero(T), S[u, u]) * _mc_safe_inv(z[u], 1e-5) - d)
     elseif p == v && sackin_mask[u] && !sackin_mask[p]
-        d = (closure === :NB2 && disc[p]) ? one(T) : zero(T)
+        d = (is_nb && disc[p]) ? one(T) : zero(T)
         return S[u, p] * (2 * max(zero(T), S[p, p]) * _mc_safe_inv(z[p], 1e-5) - d)
     elseif p == u && sackin_mask[v] && !sackin_mask[p]
-        d = (closure === :NB2 && disc[p]) ? one(T) : zero(T)
+        d = (is_nb && disc[p]) ? one(T) : zero(T)
         return S[v, p] * (2 * max(zero(T), S[p, p]) * _mc_safe_inv(z[p], 1e-5) - d)
     end
     ip = _mc_safe_inv(z[p], 1e-5); iu = _mc_safe_inv(z[u], 1e-5); iv = _mc_safe_inv(z[v], 1e-5)
     gam = (T(2) / T(3)) * (S[p, u] * S[p, v] * ip + S[p, u] * S[u, v] * iu + S[p, v] * S[u, v] * iv)
     if closure === :Gamma2
         return gam
-    elseif closure === :NB2
+    elseif is_nb
         dterm = zero(T)
         if u == v && disc[u]; dterm += S[p, u]; end
         if p == u && disc[p]; dterm += S[p, v]; end
@@ -176,8 +177,8 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
     solver = nothing)
 
     cmode = _normalize_closure(closure)
-    cmode in (:MF1, :MF1_corr, :LNA, :NMC2, :Gamma2, :NB2) ||
-        throw(ArgumentError("Unsupported structured closure: $closure (expected one of :MF1, :MF1_corr, :LNA, :NMC2, :Gamma2, :NB2)"))
+    cmode in (:MF1, :MF1_corr, :LNA, :NMC2, :Gamma2, :NB2, :NB2_simplex) ||
+        throw(ArgumentError("Unsupported structured closure: $closure (expected one of :MF1, :MF1_corr, :LNA, :NMC2, :Gamma2, :NB2, :NB2_simplex)"))
     m = length(tfgy.demes)
     length(samples) == m ||
         throw(ArgumentError("`samples` length ($(length(samples))) must equal number of demes ($m)"))
@@ -411,7 +412,7 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
     u0[1:d] .= mu0
 
     use_cov = cmode !== :LNA
-    use_k3 = cmode === :Gamma2 || cmode === :NB2
+    use_k3 = cmode === :Gamma2 || cmode === :NB2 || cmode === :NB2_simplex
 
     S = zeros(T, d, d)
     f_exp = zeros(T, d)
@@ -808,8 +809,23 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
         end
 
         if use_k3
-            @inbounds for q in 1:d
-                z_buf[q] = max(zero(T), mu[q] - T(layout.shift_floor[q]))
+            if cmode === :NB2_simplex
+                A_tot = zero(T)
+                @inbounds for i in 1:m
+                    A_tot += max(zero(T), mu[lin_base + i - 1])
+                end
+                scale_simplex = _primal_val(A_tot) > 1.0 ? (one(T) - one(T) / A_tot) : zero(T)
+                @inbounds for q in 1:d
+                    if q >= lin_base && q < lin_base + m
+                        z_buf[q] = max(zero(T), mu[q]) * scale_simplex
+                    else
+                        z_buf[q] = max(zero(T), mu[q] - T(layout.shift_floor[q]))
+                    end
+                end
+            else
+                @inbounds for q in 1:d
+                    z_buf[q] = max(zero(T), mu[q] - T(layout.shift_floor[q]))
+                end
             end
         end
 

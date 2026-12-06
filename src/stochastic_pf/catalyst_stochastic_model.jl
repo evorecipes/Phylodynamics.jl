@@ -33,6 +33,23 @@ struct CompiledReaction
     reactant_stoich::Vector{Int}
     net_stoich::Vector{Int}
     nz_stoich::Vector{Tuple{Int, Int}}
+    rate_fn::Any
+    has_custom_rate::Bool
+    is_time_varying::Bool
+end
+
+function CompiledReaction(
+    name::Symbol, role::ReactionRole, src_deme::Int, dst_deme::Int, same_deme::Bool,
+    rate_param_idx::Int, rate_scale::Float64, div_pop::Bool, pop_param_idx::Int,
+    reactant_idx::Vector{Int}, reactant_stoich::Vector{Int}, net_stoich::Vector{Int},
+    nz_stoich::Vector{Tuple{Int, Int}},
+)
+    return CompiledReaction(
+        name, role, src_deme, dst_deme, same_deme,
+        rate_param_idx, rate_scale, div_pop, pop_param_idx,
+        reactant_idx, reactant_stoich, net_stoich, nz_stoich,
+        nothing, false, false,
+    )
 end
 
 """
@@ -114,6 +131,11 @@ function compile_catalyst_model(
 
     compiled = CompiledReaction[]
 
+    sp_vars = unknowns(rn)
+    p_vars = parameters(rn)
+    t_var = ModelingToolkit.get_iv(rn)
+    t_sym = _pf_strip_ns(t_var)
+
     function parse_rate_expr(rate_expr)
         vars = Symbolics.get_variables(rate_expr)
         vnames = [_pf_strip_ns(v) for v in vars]
@@ -121,40 +143,44 @@ function compile_catalyst_model(
         pop_idx = 0
         rate_idx = 0
         scale = 1.0
-        if !isnothing(pop_param) && (pop_param in vnames)
-            div_pop = true
-            pop_idx = p_map[pop_param]
+        # Fast zero-allocation mass-action paths: constant, c * p, or c * p / pop
+        if isempty(vnames)
+            scale = Float64(Symbolics.value(rate_expr))
+            return (rate_idx, scale, div_pop, pop_idx, nothing, false)
+        elseif !isnothing(pop_param) && (pop_param in vnames) && length(vnames) == 2
             other = [vn for vn in vnames if vn != pop_param]
-            length(other) == 1 || error("Expected 1 rate parameter alongside $pop_param in $rate_expr, got $other")
-            rate_idx = p_map[other[1]]
-            r_sym = only([v for v in vars if _pf_strip_ns(v) == other[1]])
-            p_sym = only([v for v in vars if _pf_strip_ns(v) == pop_param])
-            v1 = Float64(Symbolics.value(Symbolics.substitute(rate_expr, Dict(r_sym => 1.0, p_sym => 1.0))))
-            v2 = Float64(Symbolics.value(Symbolics.substitute(rate_expr, Dict(r_sym => 2.0, p_sym => 4.0))))
-            isapprox(v2, 0.5 * v1; rtol=1e-10, atol=1e-12) ||
-                error("Unsupported nonlinear/non-homogeneous rate expression $rate_expr (must be c * $(other[1]) / $pop_param)")
-            scale = v1
-        else
-            if length(vnames) == 1 && haskey(p_map, vnames[1])
-                rate_idx = p_map[vnames[1]]
-                r_sym = only(vars)
-                v1 = Float64(Symbolics.value(Symbolics.substitute(rate_expr, Dict(r_sym => 1.0))))
-                v2 = Float64(Symbolics.value(Symbolics.substitute(rate_expr, Dict(r_sym => 2.0))))
-                isapprox(v2, 2.0 * v1; rtol=1e-10, atol=1e-12) ||
-                    error("Unsupported nonlinear/affine rate expression $rate_expr (must be c * $(vnames[1]))")
-                scale = v1
-            elseif isempty(vnames)
-                scale = Float64(Symbolics.value(rate_expr))
-            else
-                error("Unsupported rate expression $rate_expr (variables: $vnames)")
+            if length(other) == 1 && haskey(p_map, other[1])
+                r_sym = only([v for v in vars if _pf_strip_ns(v) == other[1]])
+                p_sym = only([v for v in vars if _pf_strip_ns(v) == pop_param])
+                v1 = try Float64(Symbolics.value(Symbolics.substitute(rate_expr, Dict(r_sym => 1.0, p_sym => 1.0)))) catch; NaN end
+                v2 = try Float64(Symbolics.value(Symbolics.substitute(rate_expr, Dict(r_sym => 2.0, p_sym => 4.0)))) catch; NaN end
+                if isfinite(v1) && isfinite(v2) && isapprox(v2, 0.5 * v1; rtol=1e-10, atol=1e-12)
+                    return (p_map[other[1]], v1, true, p_map[pop_param], nothing, false)
+                end
+            end
+        elseif length(vnames) == 1 && haskey(p_map, vnames[1])
+            r_sym = only(vars)
+            v1 = try Float64(Symbolics.value(Symbolics.substitute(rate_expr, Dict(r_sym => 1.0)))) catch; NaN end
+            v2 = try Float64(Symbolics.value(Symbolics.substitute(rate_expr, Dict(r_sym => 2.0)))) catch; NaN end
+            if isfinite(v1) && isfinite(v2) && isapprox(v2, 2.0 * v1; rtol=1e-10, atol=1e-12)
+                return (p_map[vnames[1]], v1, false, 0, nothing, false)
             end
         end
-        return (rate_idx, scale, div_pop, pop_idx)
+
+        # General symbolic fallback: nonlinear (Hill / Michaelis-Menten / dynamic N(t)),
+        # multi-parameter, or seasonal time-varying f(X, p, t) rate laws via Symbolics.build_function
+        is_tv = (t_sym in vnames)
+        for vn in vnames
+            (haskey(sp_map, vn) || haskey(p_map, vn) || vn == t_sym) ||
+                throw(ArgumentError("Unsupported symbol :$vn in rate expression $rate_expr"))
+        end
+        rfn = Symbolics.build_function(rate_expr, sp_vars, p_vars, t_var; expression=Val{false})
+        return (0, 1.0, false, 0, rfn, is_tv)
     end
 
     for (r_i, spec) in enumerate(classified)
         rx = spec.rx
-        rate_idx, rate_scale, div_pop, pop_idx = parse_rate_expr(rx.rate)
+        rate_idx, rate_scale, div_pop, pop_idx, rfn, is_tv = parse_rate_expr(rx.rate)
         r_idx = Int[]
         r_st = Int[]
         net = zeros(Int, n_sp)
@@ -194,7 +220,7 @@ function compile_catalyst_model(
         push!(compiled, CompiledReaction(
             rname, role, src_d, dst_d, same_d,
             rate_idx, rate_scale, div_pop, pop_idx,
-            r_idx, r_st, net, nz_st,
+            r_idx, r_st, net, nz_st, rfn, !isnothing(rfn), is_tv,
         ))
     end
 
@@ -253,18 +279,38 @@ function pack_params(model::StochasticPhyloModel, p::AbstractDict{Symbol, <:Real
     return [Float64(get(p, nm, 0.0)) for nm in model.param_names]
 end
 
-"""
-    eval_propensity(rx::CompiledReaction, X, p) -> Float64
+@noinline function _eval_custom_rate_f64(rx::CompiledReaction, X, p, t::Float64)::Float64
+    return Float64(rx.rate_fn(X, p, t))
+end
 
-Zero-allocation mass-action propensity evaluation.
+@noinline function _eval_custom_rate_generic(rx::CompiledReaction, X, p, t)
+    return rx.rate_fn(X, p, t)
+end
+
 """
-@inline function eval_propensity(rx::CompiledReaction, X::AbstractVector{<:Real}, p::AbstractVector{Float64})::Float64
-    rate = rx.rate_param_idx > 0 ? p[rx.rate_param_idx] * rx.rate_scale : rx.rate_scale
-    if rx.div_pop
-        pop = p[rx.pop_param_idx]
-        pop > 0.0 || return 0.0
-        rate /= pop
+    eval_propensity(rx::CompiledReaction, X, p, t=0.0) -> Float64
+
+Zero-allocation mass-action propensity evaluation (with general compiled symbolic
+fallback `rx.rate_fn(X, p, t)` for nonlinear, state-dependent, or seasonal rate laws).
+"""
+@inline function eval_propensity(
+    rx::CompiledReaction,
+    X::AbstractVector{<:Real},
+    p::AbstractVector{Float64},
+    t::Float64=0.0,
+)::Float64
+    rate = if !rx.has_custom_rate
+        r = rx.rate_param_idx > 0 ? p[rx.rate_param_idx] * rx.rate_scale : rx.rate_scale
+        if rx.div_pop
+            pop = p[rx.pop_param_idx]
+            pop > 0.0 || return 0.0
+            r /= pop
+        end
+        r
+    else
+        _eval_custom_rate_f64(rx, X, p, t)
     end
+    rate > 0.0 || return 0.0
     prod_val = 1.0
     @inbounds for j in eachindex(rx.reactant_idx)
         xj = Float64(X[rx.reactant_idx[j]])
@@ -281,14 +327,25 @@ Zero-allocation mass-action propensity evaluation.
     return max(0.0, rate * prod_val)
 end
 
-@inline function eval_propensity(rx::CompiledReaction, X::AbstractVector{T1}, p::AbstractVector{T2}) where {T1<:Real, T2<:Real}
+@inline function eval_propensity(
+    rx::CompiledReaction,
+    X::AbstractVector{T1},
+    p::AbstractVector{T2},
+    t::Real=0.0,
+) where {T1<:Real, T2<:Real}
     T = promote_type(Float64, T1, T2)
-    rate = rx.rate_param_idx > 0 ? T(p[rx.rate_param_idx]) * T(rx.rate_scale) : T(rx.rate_scale)
-    if rx.div_pop
-        pop = T(p[rx.pop_param_idx])
-        _primal_val(pop) > 0.0 || return zero(T)
-        rate /= pop
+    rate = if !rx.has_custom_rate
+        r = rx.rate_param_idx > 0 ? T(p[rx.rate_param_idx]) * T(rx.rate_scale) : T(rx.rate_scale)
+        if rx.div_pop
+            pop = T(p[rx.pop_param_idx])
+            _primal_val(pop) > 0.0 || return zero(T)
+            r /= pop
+        end
+        r
+    else
+        T(_eval_custom_rate_generic(rx, X, p, t))
     end
+    _primal_val(rate) > 0.0 || return zero(T)
     prod_val = one(T)
     @inbounds for j in eachindex(rx.reactant_idx)
         xj = T(X[rx.reactant_idx[j]])
@@ -328,7 +385,7 @@ function solve_deterministic_reference(
     function rhs!(du, u, p, t)
         fill!(du, 0.0)
         @inbounds for rx in rxns
-            a = eval_propensity(rx, u, p)
+            a = eval_propensity(rx, u, p, Float64(t))
             if a > 0.0
                 for (si, st) in rx.nz_stoich
                     du[si] += st * a

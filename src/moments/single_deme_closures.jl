@@ -21,6 +21,8 @@ struct Gamma2 <: MomentClosure end
 struct LN2 <: MomentClosure end
 """2nd-order shifted Negative-Binomial / Binomial discrete 3rd-cumulant closure."""
 struct NB2 <: MomentClosure end
+"""2nd-order joint-floor simplex Negative-Binomial closure enforcing `sum(A_i) >= 1`."""
+struct NB2Simplex <: MomentClosure end
 """3rd-order zero-4th-cumulant closure (tracks skewness dynamically)."""
 struct NMC3 <: MomentClosure end
 
@@ -31,14 +33,75 @@ _closure_symbol(::NMC2) = :NMC2
 _closure_symbol(::Gamma2) = :Gamma2
 _closure_symbol(::LN2) = :LN2
 _closure_symbol(::NB2) = :NB2
+_closure_symbol(::NB2Simplex) = :NB2_simplex
 _closure_symbol(::NMC3) = :NMC3
 _closure_symbol(s::Symbol) = s
 
 function _normalize_closure(c::Union{Symbol,MomentClosure})::Symbol
     sym = _closure_symbol(c)
-    sym in (:MF1, :MF1_corr, :LNA, :NMC2, :Gamma2, :LN2, :NB2, :NMC3) ||
+    sym in (:MF1, :MF1_corr, :LNA, :NMC2, :Gamma2, :LN2, :NB2, :NB2_simplex, :NMC3) ||
         throw(ArgumentError("Unsupported moment closure: $c"))
     return sym
+end
+
+function _moment_matched_shifted_discrete(mA::Float64, vAA::Float64, K_max::Int)::Vector{Float64}
+    p = zeros(Float64, K_max)
+    μz = max(0.0, mA - 1.0)
+    vz = max(0.0, vAA)
+    if μz <= 1e-12 || K_max <= 1
+        p[1] = 1.0
+        return p
+    elseif vz > μz + 1e-9
+        r = (μz * μz) / (vz - μz)
+        p_nb = clamp(r / (r + μz), 1e-12, 1.0 - 1e-12)
+        dist = NegativeBinomial(r, p_nb)
+        @inbounds for k in 1:K_max
+            p[k] = pdf(dist, k - 1)
+        end
+    elseif vz < μz - 1e-9
+        nb = max(1, min(K_max - 1, round(Int, (μz * μz) / max(1e-12, μz - vz))))
+        pb = clamp(μz / nb, 0.0, 1.0)
+        dist = Binomial(nb, pb)
+        @inbounds for k in 1:min(K_max, nb + 1)
+            p[k] = pdf(dist, k - 1)
+        end
+    else
+        dist = Poisson(μz)
+        @inbounds for k in 1:K_max
+            p[k] = pdf(dist, k - 1)
+        end
+    end
+    s = sum(p)
+    if s > 0.0 && isfinite(s)
+        p ./= s
+    else
+        p .= 0.0
+        p[clamp(round(Int, mA), 1, K_max)] = 1.0
+    end
+    return p
+end
+
+function _find_root_switch_time(sol, sgrid_f::Vector{Float64}, A_star::Float64)::Union{Nothing,Float64}
+    sol(last(sgrid_f))[1] <= A_star || return nothing
+    sol(first(sgrid_f))[1] <= A_star && return first(sgrid_f)
+    s_lo = first(sgrid_f)
+    s_hi = last(sgrid_f)
+    for i in 2:length(sgrid_f)
+        if sol(sgrid_f[i])[1] <= A_star
+            s_lo = sgrid_f[i - 1]
+            s_hi = sgrid_f[i]
+            break
+        end
+    end
+    for _ in 1:40
+        s_mid = 0.5 * (s_lo + s_hi)
+        if sol(s_mid)[1] > A_star
+            s_lo = s_mid
+        else
+            s_hi = s_mid
+        end
+    end
+    return 0.5 * (s_lo + s_hi)
 end
 
 function _choose_moment_solver(solver, stiff_fallback::Bool, ::Type{T}) where {T<:Real}
@@ -118,14 +181,20 @@ function solve_single_deme_moments(n::Int, lambda_fn, sgrid::AbstractVector{<:Re
     closure::Union{Symbol,MomentClosure} = :NMC2,
     sample_times::Union{Nothing,AbstractVector{<:Real}} = nothing,
     sample_counts::Union{Nothing,AbstractVector{<:Real}} = nothing,
+    exact_root_switch::Union{Nothing,Int} = nothing,
     reltol::Real = 1e-9, abstol::Real = 1e-11,
     stiff_fallback::Bool = false, solver = nothing)
-    cmode = _normalize_closure(closure)
+    cmode_raw = _normalize_closure(closure)
+    cmode = cmode_raw === :NB2_simplex ? :NB2 : cmode_raw
     sgrid_f = Float64.(sgrid)
     nt = length(sgrid_f)
     lam0 = lambda_fn(first(sgrid_f))
     T = promote_type(Float64, typeof(lam0), sample_counts === nothing ? Float64 : eltype(sample_counts))
     alg = _choose_moment_solver(solver, stiff_fallback, T)
+    use_root_sw = exact_root_switch !== nothing && sample_times === nothing && T === Float64
+    if use_root_sw && Int(exact_root_switch) < 2
+        throw(ArgumentError("exact_root_switch must be >= 2, got $exact_root_switch"))
+    end
 
     # Prepare optional heterochronous PresetTimeCallback
     n_init = T(n)
@@ -283,7 +352,9 @@ function solve_single_deme_moments(n::Int, lambda_fn, sgrid::AbstractVector{<:Re
         end
 
         prob = ODEProblem(rhs2!, u0, (first(sgrid_f), last(sgrid_f)))
-        sol = solve(prob, alg; saveat = sgrid_f, callback = cb, reltol = reltol, abstol = abstol)
+        sol = use_root_sw ?
+              solve(prob, alg; callback = cb, reltol = reltol, abstol = abstol) :
+              solve(prob, alg; saveat = sgrid_f, callback = cb, reltol = reltol, abstol = abstol)
         SciMLBase.successful_retcode(sol) ||
             error("solve_single_deme_moments ($cmode) ODE solve failed with retcode $(sol.retcode)")
 
@@ -295,7 +366,8 @@ function solve_single_deme_moments(n::Int, lambda_fn, sgrid::AbstractVector{<:Re
         B_skew = zeros(T, nt)
         Bext_skew = zeros(T, nt)
 
-        for (ti, u) in enumerate(sol.u)
+        for ti in 1:nt
+            u = use_root_sw ? sol(sgrid_f[ti]) : sol.u[ti]
             mu_mat[:, ti] .= u[1:5]
             S = zeros(T, 5, 5)
             for (k, (p, q)) in enumerate(pair_idx)
@@ -307,6 +379,83 @@ function solve_single_deme_moments(n::Int, lambda_fn, sgrid::AbstractVector{<:Re
                 for (arr, idx) in ((A_skew, 1), (L_skew, 2), (C_skew, 3), (B_skew, 4), (Bext_skew, 5))
                     v = max(zero(T), S[idx, idx])
                     arr[ti] = _primal_val(v) > 1e-12 ? _closure_kappa3(cmode, idx, idx, idx, z, S) / (v^(3 / 2)) : zero(T)
+                end
+            end
+        end
+
+        if use_root_sw
+            A_star = Float64(exact_root_switch)
+            if n <= Int(exact_root_switch)
+                ex_nl = solve_exact_nlft_master(n, lambda_fn, sgrid_f; reltol = reltol, abstol = abstol)
+                for ti in 1:nt
+                    mu_mat[1, ti] = ex_nl.A_mean[ti]
+                    mu_mat[4, ti] = ex_nl.B_mean[ti]
+                    Sigmas[ti][1, 1] = ex_nl.A_var[ti]
+                    Sigmas[ti][4, 4] = ex_nl.B_var[ti]
+                    Sigmas[ti][1, 4] = Sigmas[ti][4, 1] = ex_nl.cov_AB[ti]
+                    A_skew[ti] = ex_nl.A_skew[ti]
+                end
+            else
+                s_sw = _find_root_switch_time(sol, sgrid_f, A_star)
+                if s_sw !== nothing
+                    u_sw = sol(s_sw)
+                    mA_sw = u_sw[1]; mB_sw = u_sw[4]
+                    # pair_idx indices: (1,1)=1, (1,4)=4, (4,4)=13
+                    vAA_sw = max(0.0, u_sw[6])
+                    cAB_sw = u_sw[9]
+                    vBB_sw = max(0.0, u_sw[18])
+                    K_max = min(n, max(2 * Int(exact_root_switch), ceil(Int, mA_sw + 6.0 * sqrt(vAA_sw)) + 2))
+                    pk0 = _moment_matched_shifted_discrete(mA_sw, vAA_sw, K_max)
+                    mu_p = sum(k * pk0[k] for k in 1:K_max)
+                    var_p = sum((k - mu_p)^2 * pk0[k] for k in 1:K_max)
+                    b_B = var_p > 1e-12 ? cAB_sw / var_p : 0.0
+                    u_m0 = zeros(Float64, 3 * K_max)
+                    @inbounds for k in 1:K_max
+                        u_m0[k] = pk0[k]
+                        mB_k = max(0.0, mB_sw + b_B * (k - mu_p))
+                        u_m0[K_max + k] = pk0[k] * mB_k
+                        u_m0[2 * K_max + k] = pk0[k] * max(0.0, mB_sw^2 + vBB_sw + 2.0 * mB_sw * b_B * (k - mu_p))
+                    end
+                    function rhs_nl_sw!(du_m, u_m, _, s)
+                        lam = Float64(lambda_fn(s))
+                        @inbounds for k in 1:K_max
+                            rk = lam * k * (k - 1)
+                            in_p = k < K_max ? lam * (k + 1) * k * u_m[k + 1] : 0.0
+                            in_m1 = k < K_max ? lam * (k + 1) * k * u_m[K_max + k + 1] : 0.0
+                            in_m2 = k < K_max ? lam * (k + 1) * k * u_m[2 * K_max + k + 1] : 0.0
+                            du_m[k] = in_p - rk * u_m[k]
+                            du_m[K_max + k] = in_m1 - rk * u_m[K_max + k] + k * u_m[k]
+                            du_m[2 * K_max + k] = in_m2 - rk * u_m[2 * K_max + k] + 2.0 * k * u_m[K_max + k]
+                        end
+                        return nothing
+                    end
+                    tail_idx = findall(t -> t >= s_sw - 1e-12, sgrid_f)
+                    if !isempty(tail_idx)
+                        tail_ts = sgrid_f[tail_idx]
+                        sol_m = solve(ODEProblem(rhs_nl_sw!, u_m0, (s_sw, last(sgrid_f))), Vern7();
+                                      saveat = tail_ts, reltol = reltol, abstol = abstol)
+                        if SciMLBase.successful_retcode(sol_m)
+                            for (j_t, ti) in enumerate(tail_idx)
+                                um = sol_m.u[j_t]
+                                pk = max.(0.0, @view um[1:K_max])
+                                spk = sum(pk); spk > 0.0 && (pk ./= spk)
+                                ma = sum(k * pk[k] for k in 1:K_max)
+                                va = max(0.0, sum((k - ma)^2 * pk[k] for k in 1:K_max))
+                                k3a = sum((k - ma)^3 * pk[k] for k in 1:K_max)
+                                m1 = @view um[(K_max + 1):(2 * K_max)]
+                                m2 = @view um[(2 * K_max + 1):(3 * K_max)]
+                                mb = sum(m1)
+                                vb = max(0.0, sum(m2) - mb * mb)
+                                cab = sum(k * m1[k] for k in 1:K_max) - ma * mb
+                                mu_mat[1, ti] = ma
+                                mu_mat[4, ti] = mb
+                                Sigmas[ti][1, 1] = va
+                                Sigmas[ti][4, 4] = vb
+                                Sigmas[ti][1, 4] = Sigmas[ti][4, 1] = cab
+                                A_skew[ti] = va > 1e-12 ? k3a / (va^(3 / 2)) : 0.0
+                            end
+                        end
+                    end
                 end
             end
         end
@@ -549,17 +698,41 @@ Supported `closure`: `:LNA`, `:NMC2`, `:Gamma2`, `:NB2`, `:NMC3` (or [`MomentClo
 function solve_single_deme_sackin_moments(n::Int, lambda_fn, sgrid::AbstractVector{<:Real};
     closure::Union{Symbol,MomentClosure} = :NMC2,
     eps::Union{Nothing,Float64} = nothing,
+    exact_root_switch::Union{Nothing,Int} = nothing,
     reltol::Real = 1e-9, abstol::Real = 1e-11,
     stiff_fallback::Bool = false, solver = nothing)
-    cmode = _normalize_closure(closure)
+    cmode_raw = _normalize_closure(closure)
+    cmode = cmode_raw === :NB2_simplex ? :NB2 : cmode_raw
     eps_gam = eps === nothing ? 1e-4 : eps
     eps_nb2 = eps === nothing ? 1e-5 : eps
     sgrid_f = Float64.(sgrid)
+    nt = length(sgrid_f)
     lam0 = lambda_fn(first(sgrid_f))
     T = promote_type(Float64, typeof(lam0))
     alg = _choose_moment_solver(solver, stiff_fallback, T)
     nf = T(n)
     n2 = nf * nf
+    use_root_sw = exact_root_switch !== nothing && T === Float64
+    if use_root_sw
+        A_star_int = Int(exact_root_switch)
+        A_star_int >= 2 || throw(ArgumentError("exact_root_switch must be >= 2, got $exact_root_switch"))
+        if n <= A_star_int
+            ex_sk = solve_exact_sackin_master(n, lambda_fn, sgrid_f; reltol = reltol, abstol = abstol)
+            return (
+                closure = cmode,
+                s = sgrid_f,
+                A_mean = ex_sk.A_mean,
+                Q_mean = ex_sk.Q_mean,
+                K_mean = ex_sk.K_mean,
+                A_var = ex_sk.A_var,
+                cov_AQ = zeros(Float64, nt),
+                cov_AK = zeros(Float64, nt),
+                K_var = ex_sk.K_var,
+                K_std = ex_sk.K_std,
+                has_negative_variance = false,
+            )
+        end
+    end
 
     if cmode in (:LNA, :NMC2, :Gamma2, :NB2)
         u0 = T[nf, nf, zero(T), zero(T), zero(T), zero(T), zero(T)]
@@ -603,23 +776,100 @@ function solve_single_deme_sackin_moments(n::Int, lambda_fn, sgrid::AbstractVect
         end
 
         prob = ODEProblem(rhs_sk!, u0, (first(sgrid_f), last(sgrid_f)))
-        sol = solve(prob, alg; saveat = sgrid_f, reltol = reltol, abstol = abstol)
+        sol = use_root_sw ?
+              solve(prob, alg; reltol = reltol, abstol = abstol) :
+              solve(prob, alg; saveat = sgrid_f, reltol = reltol, abstol = abstol)
         SciMLBase.successful_retcode(sol) ||
             error("solve_single_deme_sackin_moments ($cmode) ODE solve failed with retcode $(sol.retcode)")
-        A_m = [u[1] for u in sol.u]
-        K_m = [u[3] for u in sol.u]
-        vAA_raw = [u[4] for u in sol.u]
-        vKK_raw = [u[7] for u in sol.u]
+        vals = use_root_sw ? [sol(t) for t in sgrid_f] : sol.u
+        A_m = [u[1] for u in vals]
+        Q_m = [u[2] for u in vals]
+        K_m = [u[3] for u in vals]
+        vAA_raw = [u[4] for u in vals]
+        cAQ_v = [u[5] for u in vals]
+        cAK_v = [u[6] for u in vals]
+        vKK_raw = [u[7] for u in vals]
+
+        if use_root_sw
+            s_sw = _find_root_switch_time(sol, sgrid_f, Float64(exact_root_switch))
+            if s_sw !== nothing
+                u_sw = sol(s_sw)
+                mA_sw, mQ_sw, mK_sw, vAA_sw, cAQ_sw, cAK_sw, vKK_sw = u_sw[1], u_sw[2], u_sw[3], max(0.0, u_sw[4]), u_sw[5], u_sw[6], max(0.0, u_sw[7])
+                K_max = min(n, max(2 * Int(exact_root_switch), ceil(Int, mA_sw + 6.0 * sqrt(vAA_sw)) + 2))
+                pk0 = _moment_matched_shifted_discrete(mA_sw, vAA_sw, K_max)
+                mu_p = sum(k * pk0[k] for k in 1:K_max)
+                var_p = sum((k - mu_p)^2 * pk0[k] for k in 1:K_max)
+                b_Q = var_p > 1e-12 ? cAQ_sw / var_p : 0.0
+                b_K = var_p > 1e-12 ? cAK_sw / var_p : 0.0
+                u_m0 = zeros(Float64, 4 * K_max)
+                @inbounds for k in 1:K_max
+                    u_m0[k] = pk0[k]
+                    u_m0[K_max + k] = pk0[k] * max(0.0, mQ_sw + b_Q * (k - mu_p))
+                    u_m0[2 * K_max + k] = pk0[k] * max(0.0, mK_sw + b_K * (k - mu_p))
+                    u_m0[3 * K_max + k] = pk0[k] * max(0.0, mK_sw^2 + vKK_sw + 2.0 * mK_sw * b_K * (k - mu_p))
+                end
+                nf_f = Float64(n); n2_f = nf_f * nf_f
+                function rhs_sk_sw!(du_m, u_m, _, s)
+                    lam = Float64(lambda_fn(s))
+                    @inbounds for k in 1:K_max
+                        rk = lam * k * (k - 1)
+                        in_p = 0.0; in_q = 0.0; in_m = 0.0; in_v = 0.0
+                        if k < K_max
+                            rkp1 = lam * (k + 1) * k
+                            pkp1 = u_m[k + 1]
+                            qkp1 = u_m[K_max + k + 1]
+                            mkp1 = u_m[2 * K_max + k + 1]
+                            vkp1 = u_m[3 * K_max + k + 1]
+                            in_p = rkp1 * pkp1
+                            in_q = rkp1 * qkp1 + 2.0 * lam * (n2_f * pkp1 - qkp1)
+                            in_m = rkp1 * mkp1 + 2.0 * lam * nf_f * k * pkp1
+                            in_v = rkp1 * vkp1 + 4.0 * lam * nf_f * k * mkp1 + 2.0 * lam * (n2_f * pkp1 + (k - 1) * qkp1)
+                        end
+                        du_m[k] = in_p - rk * u_m[k]
+                        du_m[K_max + k] = in_q - rk * u_m[K_max + k]
+                        du_m[2 * K_max + k] = in_m - rk * u_m[2 * K_max + k]
+                        du_m[3 * K_max + k] = in_v - rk * u_m[3 * K_max + k]
+                    end
+                    return nothing
+                end
+                tail_idx = findall(t -> t >= s_sw - 1e-12, sgrid_f)
+                if !isempty(tail_idx)
+                    tail_ts = sgrid_f[tail_idx]
+                    sol_m = solve(ODEProblem(rhs_sk_sw!, u_m0, (s_sw, last(sgrid_f))), Vern7();
+                                  saveat = tail_ts, reltol = reltol, abstol = abstol)
+                    if SciMLBase.successful_retcode(sol_m)
+                        for (j_t, ti) in enumerate(tail_idx)
+                            um = sol_m.u[j_t]
+                            pk = max.(0.0, @view um[1:K_max])
+                            spk = sum(pk); spk > 0.0 && (pk ./= spk)
+                            qk = @view um[(K_max + 1):(2 * K_max)]
+                            mk = @view um[(2 * K_max + 1):(3 * K_max)]
+                            vk = @view um[(3 * K_max + 1):(4 * K_max)]
+                            ma = sum(k * pk[k] for k in 1:K_max)
+                            va = max(0.0, sum((k - ma)^2 * pk[k] for k in 1:K_max))
+                            mq = sum(qk)
+                            km = sum(mk)
+                            kv = max(0.0, sum(vk) - km * km)
+                            A_m[ti] = ma; Q_m[ti] = mq; K_m[ti] = km
+                            vAA_raw[ti] = va; vKK_raw[ti] = kv
+                            cAQ_v[ti] = sum(k * qk[k] for k in 1:K_max) - ma * mq
+                            cAK_v[ti] = sum(k * mk[k] for k in 1:K_max) - ma * km
+                        end
+                    end
+                end
+            end
+        end
+
         has_neg_sk = _mc_is_neg_rel(vAA_raw, A_m) || _mc_is_neg_rel(vKK_raw, K_m)
         return (
             closure = cmode,
             s = sgrid_f,
             A_mean = A_m,
-            Q_mean = [u[2] for u in sol.u],
+            Q_mean = Q_m,
             K_mean = K_m,
             A_var = vAA_raw,
-            cov_AQ = [u[5] for u in sol.u],
-            cov_AK = [u[6] for u in sol.u],
+            cov_AQ = cAQ_v,
+            cov_AK = cAK_v,
             K_var = vKK_raw,
             K_std = _mc_safe_sd.(vKK_raw, K_m),
             has_negative_variance = has_neg_sk,

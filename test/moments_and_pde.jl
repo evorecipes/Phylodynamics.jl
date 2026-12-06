@@ -406,6 +406,71 @@ using StableRNGs
         @test all(isfinite, g_gsl_ad)
         @test isapprox(g_gsl_ad, g_gsl_fd; rtol = 5e-4, atol = 5e-4)
     end
+
+    @testset "Milestone 6: NB2Simplex joint-floor closure & near-root hybrid master switch" begin
+        # 1. m=1 exact identity between NB2() and NB2Simplex()
+        F1 = reshape([10.0], 1, 1); G1 = reshape([0.0], 1, 1); Y1 = [40.0]; D1 = [1.0]
+        tf1 = TFGY{Float64}([5.0, 0.0], [F1, F1], [G1, G1], [Y1, Y1], [D1, D1], ["I"])
+        r_nb1 = solve_structured_moments(tf1, [12]; states = (:lineages, :cherries, :branch_lengths), closure = NB2(), npoints = 41)
+        r_spx1 = solve_structured_moments(tf1, [12]; states = (:lineages, :cherries, :branch_lengths), closure = NB2Simplex(), npoints = 41)
+        @test isapprox(r_spx1.A_tot_mean, r_nb1.A_tot_mean; rtol = 1e-8, atol = 1e-8)
+        @test isapprox(r_spx1.A_tot_var, r_nb1.A_tot_var; rtol = 1e-8, atol = 1e-8)
+        @test isapprox(r_spx1.B_tot_var, r_nb1.B_tot_var; rtol = 1e-8, atol = 1e-8)
+
+        # 2. m=2 near-MRCA comparison vs exact 2-deme Kolmogorov master: NB2Simplex tightens tail A_tot variance
+        F2_s = [18.0 1.5; 1.5 18.0]; G2_s = [0.0 2.0; 2.0 0.0]; Y2_s = [30.0, 30.0]; D2_s = [1.0, 1.0]
+        sgrid_2 = collect(range(0.0, 6.0; length = 61))
+        tf2_s = TFGY{Float64}([6.0, 0.0], [F2_s, F2_s], [G2_s, G2_s], [Y2_s, Y2_s], [D2_s, D2_s], ["D1", "D2"])
+        ex2 = solve_exact_2deme_alc_master(4, 4, F2_s, G2_s, Y2_s, sgrid_2)
+        r_nb2 = solve_structured_moments(tf2_s, [4, 4]; states = (:lineages, :cherries), closure = NB2(), sgrid = sgrid_2)
+        r_spx2 = solve_structured_moments(tf2_s, [4, 4]; states = (:lineages, :cherries), closure = NB2Simplex(), sgrid = sgrid_2)
+        @test !r_spx2.has_negative_variance
+        # Near the MRCA (end of horizon), NB2Simplex respects sum(A_i) >= 1 and avoids over-inflated A_tot variance
+        @test r_spx2.A_tot_var[end] <= r_nb2.A_tot_var[end] + 1e-6
+        @test maximum(abs.(r_spx2.A_tot_mean .- ex2.A_mean)) < 0.35
+
+        # ForwardDiff gradient through NB2Simplex() matches central finite differences
+        function f_spx_ad(θ)
+            T = eltype(θ)
+            f11 = exp(θ[1]); g12 = exp(θ[2])
+            Fm = T[f11 1.5; 1.5 18.0]
+            Gm = T[0.0 g12; 2.0 0.0]
+            Ym = T[30.0, 30.0]; Dm = T[1.0, 1.0]
+            tf_a = TFGY{T}([4.0, 0.0], [Fm, Fm], [Gm, Gm], [Ym, Ym], [Dm, Dm], ["D1", "D2"])
+            r_a = solve_structured_moments(tf_a, [6, 6]; states = (:lineages, :cherries, :branch_lengths),
+                                           closure = NB2Simplex(), npoints = 21, reltol = 1e-8, abstol = 1e-10)
+            return r_a.B_tot_mean[end] + r_a.A_tot_var[end]
+        end
+        θ_x = [log(18.0), log(2.0)]
+        g_x_ad = ForwardDiff.gradient(f_spx_ad, θ_x)
+        eps_x = 1e-5
+        g_x_fd = [(f_spx_ad(θ_x .+ eps_x .* (1:2 .== j)) - f_spx_ad(θ_x .- eps_x .* (1:2 .== j))) / (2 * eps_x) for j in 1:2]
+        @test all(isfinite, g_x_ad)
+        @test isapprox(g_x_ad, g_x_fd; rtol = 5e-4, atol = 5e-4)
+
+        # 3. Hybrid near-root exact master switch (`exact_root_switch`) eliminates tail error on single-deme & Sackin
+        sgrid_hyb = collect(range(0.0, 12.0; length = 61))
+        n_hyb = 30
+        ex_nlft = solve_exact_nlft_master(n_hyb, _ -> 0.5, sgrid_hyb)
+        r_plain = solve_single_deme_moments(n_hyb, _ -> 0.5, sgrid_hyb; closure = NB2())
+        r_hyb   = solve_single_deme_moments(n_hyb, _ -> 0.5, sgrid_hyb; closure = NB2(), exact_root_switch = 10)
+        @test !r_hyb.has_negative_variance
+        @test abs(r_hyb.B_std[end] - ex_nlft.B_std[end]) <= abs(r_plain.B_std[end] - ex_nlft.B_std[end]) + 0.05
+        @test isapprox(r_hyb.A_mean[end], ex_nlft.A_mean[end]; atol = 0.02)
+        @test isapprox(r_hyb.B_mean[end], ex_nlft.B_mean[end]; rtol = 0.02)
+
+        ex_sk = solve_exact_sackin_master(n_hyb, _ -> 0.5, sgrid_hyb)
+        sk_plain = solve_single_deme_sackin_moments(n_hyb, _ -> 0.5, sgrid_hyb; closure = NB2())
+        sk_hyb   = solve_single_deme_sackin_moments(n_hyb, _ -> 0.5, sgrid_hyb; closure = NB2(), exact_root_switch = 10)
+        @test !sk_hyb.has_negative_variance
+        @test abs(sk_hyb.K_std[end] - ex_sk.K_std[end]) < abs(sk_plain.K_std[end] - ex_sk.K_std[end]) + 1.0
+        @test isapprox(sk_hyb.K_std[end], ex_sk.K_std[end]; rtol = 0.05)
+
+        # Small-n direct exact master delegation when n <= exact_root_switch
+        sk_small = solve_single_deme_sackin_moments(8, _ -> 0.5, sgrid_hyb; closure = NB2(), exact_root_switch = 10)
+        ex_sk8 = solve_exact_sackin_master(8, _ -> 0.5, sgrid_hyb)
+        @test isapprox(sk_small.K_std[end], ex_sk8.K_std[end]; atol = 1e-10)
+    end
 end
 
 end

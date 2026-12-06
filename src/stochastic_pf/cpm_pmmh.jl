@@ -602,7 +602,7 @@ function _model_deterministic_tfgy_ad(
     function rhs!(du, u, p, t)
         fill!(du, zero(T))
         @inbounds for rx in rxns
-            a = eval_propensity(rx, u, p)
+            a = eval_propensity(rx, u, p, Float64(t))
             if _primal_val(a) > 0.0
                 for (si, st) in rx.nz_stoich
                     du[si] += st * a
@@ -640,12 +640,13 @@ function _model_deterministic_tfgy_ad(
 
     for idx in 1:nt
         u = sol.u[nt - idx + 1]
+        t_cur = Float64(times_rev[idx])
         F = zeros(T, m, m)
         G = zeros(T, m, m)
         Y = T[_primal_val(u[inf_idx[k]]) > 0.0 ? u[inf_idx[k]] : zero(T) for k in 1:m]
         D = zeros(T, m)
         @inbounds for rx in rxns
-            a = eval_propensity(rx, u, pvec)
+            a = eval_propensity(rx, u, pvec, t_cur)
             _primal_val(a) > 0.0 || continue
             if rx.role == ROLE_TRANSMISSION
                 F[rx.src_deme, rx.dst_deme] += a

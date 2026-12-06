@@ -77,6 +77,7 @@ end
     u::AbstractVector{Float64},
     model::StochasticPhyloModel,
     pvec::Vector{Float64},
+    t::Float64=0.0,
 )
     n_sp = model.n_species
     m = model.n_demes
@@ -88,7 +89,7 @@ end
         du[i] = 0.0
     end
     @inbounds for rx in rxns
-        a = eval_propensity(rx, u, pvec)
+        a = eval_propensity(rx, u, pvec, t)
         if a > 0.0
             for (si, st) in rx.nz_stoich
                 du[si] += st * a
@@ -115,11 +116,17 @@ end
     src_sp::Int,
     u_t::AbstractVector{Float64},
     pvec::Vector{Float64},
+    t::Float64=0.0,
 )::Float64
-    rate = rx.rate_param_idx > 0 ? pvec[rx.rate_param_idx] * rx.rate_scale : rx.rate_scale
-    if rx.div_pop
-        pop = pvec[rx.pop_param_idx]
-        rate = pop > 0.0 ? rate / pop : 0.0
+    rate = if !rx.has_custom_rate
+        r = rx.rate_param_idx > 0 ? pvec[rx.rate_param_idx] * rx.rate_scale : rx.rate_scale
+        if rx.div_pop
+            pop = pvec[rx.pop_param_idx]
+            r = pop > 0.0 ? r / pop : 0.0
+        end
+        r
+    else
+        max(0.0, _eval_custom_rate_f64(rx, u_t, pvec, t))
     end
     used_src = false
     @inbounds for idx_r in eachindex(rx.reactant_idx)
@@ -149,6 +156,7 @@ end
     u_t::AbstractVector{Float64},
     model::StochasticPhyloModel,
     pvec::Vector{Float64},
+    t::Float64=0.0,
 )
     m = model.n_demes
     inf_idx = model.infected_idx
@@ -162,16 +170,16 @@ end
         if rx.role == ROLE_TRANSMISSION
             k = rx.src_deme
             j = rx.dst_deme
-            rate = _per_capita_rate(rx, inf_idx[k], u_t, pvec)
+            rate = _per_capita_rate(rx, inf_idx[k], u_t, pvec, t)
             dg[k] += rate * (g[k] * g[j] - g[k])
         elseif rx.role == ROLE_MIGRATION
             k = rx.src_deme
             j = rx.dst_deme
-            rate = _per_capita_rate(rx, inf_idx[k], u_t, pvec)
+            rate = _per_capita_rate(rx, inf_idx[k], u_t, pvec, t)
             dg[k] += rate * (g[j] - g[k])
         elseif rx.role == ROLE_REMOVAL
             k = rx.src_deme
-            rate = _per_capita_rate(rx, inf_idx[k], u_t, pvec)
+            rate = _per_capita_rate(rx, inf_idx[k], u_t, pvec, t)
             dg[k] += rate * (1.0 - g[k])
         end
     end
@@ -227,12 +235,17 @@ function build_doob_guide!(
     @inbounds for ep_i in 1:n_ep
         pv_e = isnothing(skyline) ? pvec : skyline.epoch_params[ep_i]
         for rx in model.reactions
-            r = rx.rate_param_idx > 0 ? abs(pv_e[rx.rate_param_idx] * rx.rate_scale) : abs(rx.rate_scale)
-            if rx.div_pop
-                pop_val = rx.pop_param_idx > 0 ? pv_e[rx.pop_param_idx] : max(1.0, tot_u0)
-                if pop_val > 0.0
-                    r /= pop_val
+            r = if !rx.has_custom_rate
+                rv = rx.rate_param_idx > 0 ? abs(pv_e[rx.rate_param_idx] * rx.rate_scale) : abs(rx.rate_scale)
+                if rx.div_pop
+                    pop_val = rx.pop_param_idx > 0 ? pv_e[rx.pop_param_idx] : max(1.0, tot_u0)
+                    if pop_val > 0.0
+                        rv /= pop_val
+                    end
                 end
+                rv
+            else
+                abs(_eval_custom_rate_f64(rx, u0, pv_e, 0.5 * (t0 + tf)))
             end
             if length(rx.reactant_idx) >= 2 || any(>(1), rx.reactant_stoich)
                 max_u = 1.0
@@ -262,18 +275,22 @@ function build_doob_guide!(
 
     # 1. Forward deterministic ODE via classic RK4
     @inbounds for j in 1:(n_grid - 1)
-        pv_j = isnothing(skyline) ? pvec : skyline_params_at(skyline, 0.5 * (dg.t_grid[j] + dg.t_grid[j + 1]))
+        t_j = dg.t_grid[j]
+        pv_j = isnothing(skyline) ? pvec : skyline_params_at(skyline, t_j + 0.5 * dt_grid)
         for i in 1:n_sp
             ut[i] = dg.X_ref[i, j]
         end
-        for _ in 1:n_sub
-            _eval_det_rhs!(k1x, ut, model, pv_j)
+        for s_i in 1:n_sub
+            ts0 = t_j + (s_i - 1) * h
+            tsm = ts0 + 0.5 * h
+            ts1 = ts0 + h
+            _eval_det_rhs!(k1x, ut, model, pv_j, ts0)
             for i in 1:n_sp; um[i] = max(0.0, ut[i] + 0.5 * h * k1x[i]); end
-            _eval_det_rhs!(k2x, um, model, pv_j)
+            _eval_det_rhs!(k2x, um, model, pv_j, tsm)
             for i in 1:n_sp; um[i] = max(0.0, ut[i] + 0.5 * h * k2x[i]); end
-            _eval_det_rhs!(k3x, um, model, pv_j)
+            _eval_det_rhs!(k3x, um, model, pv_j, tsm)
             for i in 1:n_sp; um[i] = max(0.0, ut[i] + h * k3x[i]); end
-            _eval_det_rhs!(k4x, um, model, pv_j)
+            _eval_det_rhs!(k4x, um, model, pv_j, ts1)
             for i in 1:n_sp
                 ut[i] = max(0.0, ut[i] + (h / 6.0) * (k1x[i] + 2.0 * k2x[i] + 2.0 * k3x[i] + k4x[i]))
             end
@@ -289,7 +306,8 @@ function build_doob_guide!(
         dg.log_g[k, n_grid] = 0.0
     end
     @inbounds for j in (n_grid - 1):-1:1
-        pv_j = isnothing(skyline) ? pvec : skyline_params_at(skyline, 0.5 * (dg.t_grid[j] + dg.t_grid[j + 1]))
+        t_hi = dg.t_grid[j + 1]
+        pv_j = isnothing(skyline) ? pvec : skyline_params_at(skyline, 0.5 * (dg.t_grid[j] + t_hi))
         for k in 1:m
             gt[k] = dg.g_vals[k, j + 1]
         end
@@ -297,22 +315,25 @@ function build_doob_guide!(
             α0 = (s_i - 1) / n_sub
             αm = (s_i - 0.5) / n_sub
             α1 = s_i / n_sub
+            ts0 = t_hi - (s_i - 1) * h
+            tsm = ts0 - 0.5 * h
+            ts1 = ts0 - h
             for i in 1:n_sp
                 x_hi = dg.X_ref[i, j + 1]
                 x_lo = dg.X_ref[i, j]
                 ut[i] = (1.0 - α0) * x_hi + α0 * x_lo
                 um[i] = (1.0 - αm) * x_hi + αm * x_lo
             end
-            _eval_riccati_rhs!(k1g, gt, ut, model, pv_j)
+            _eval_riccati_rhs!(k1g, gt, ut, model, pv_j, ts0)
             for k in 1:m; gs[k] = clamp(gt[k] + 0.5 * h * k1g[k], 1e-12, 1.0); end
-            _eval_riccati_rhs!(k2g, gs, um, model, pv_j)
+            _eval_riccati_rhs!(k2g, gs, um, model, pv_j, tsm)
             for k in 1:m; gs[k] = clamp(gt[k] + 0.5 * h * k2g[k], 1e-12, 1.0); end
-            _eval_riccati_rhs!(k3g, gs, um, model, pv_j)
+            _eval_riccati_rhs!(k3g, gs, um, model, pv_j, tsm)
             for i in 1:n_sp
                 ut[i] = (1.0 - α1) * dg.X_ref[i, j + 1] + α1 * dg.X_ref[i, j]
             end
             for k in 1:m; gs[k] = clamp(gt[k] + h * k3g[k], 1e-12, 1.0); end
-            _eval_riccati_rhs!(k4g, gs, ut, model, pv_j)
+            _eval_riccati_rhs!(k4g, gs, ut, model, pv_j, ts1)
             for k in 1:m
                 gt[k] = clamp(gt[k] + (h / 6.0) * (k1g[k] + 2.0 * k2g[k] + 2.0 * k3g[k] + k4g[k]), 1e-12, 1.0)
             end
@@ -1700,6 +1721,7 @@ function _propagate_particle_chunk!(
     n_rxns = length(rxns)
     n_tr_rx = length(tr_rx_indices)
     tr_rx_idx = n_tr_rx >= 1 ? tr_rx_indices[1] : 0
+    has_tv = any(rx -> rx.is_time_varying, rxns)
 
     a_raw = sc.a_raw
     a_prop = sc.a_prop
@@ -1806,7 +1828,7 @@ function _propagate_particle_chunk!(
                     ks = tr_rx.src_deme
                     kd = tr_rx.dst_deme
                     q_par = Q[ks, par]
-                    rate = eval_propensity(tr_rx, X, pvec)
+                    rate = eval_propensity(tr_rx, X, pvec, ev.tbeg)
                     if q_par > 0.0 && rate > 0.0
                         ok_sp = true
                         for (si, st) in tr_rx.nz_stoich
@@ -1877,7 +1899,7 @@ function _propagate_particle_chunk!(
                         kd = rx_t.dst_deme
                         q_par = Q[ks, par]
                         q_par > 0.0 || continue
-                        rate = eval_propensity(rx_t, X, pvec)
+                        rate = eval_propensity(rx_t, X, pvec, ev.tbeg)
                         rate > 0.0 || continue
                         ok_sp = true
                         for (si, st) in rx_t.nz_stoich
@@ -2288,7 +2310,7 @@ function _propagate_particle_chunk!(
                         sum_prop = 0.0
                         for r_i in 1:n_rxns
                             rx = rxns[r_i]
-                            ar = eval_propensity(rx, X, pvec)
+                            ar = eval_propensity(rx, X, pvec, t_cur)
                             a_raw[r_i] = ar
                             if ar <= 0.0
                                 a_prop[r_i] = 0.0
@@ -2358,7 +2380,10 @@ function _propagate_particle_chunk!(
                         decay = (sum_raw + r_samp) - sum_prop
                         step = sum_prop > 0.0 ? -log(rand(rng)) / sum_prop : Inf
 
-                        if t_cur + step < tf_int
+                        if has_tv && step > dt_max && (t_cur + dt_max < tf_int)
+                            ll_inc -= decay * dt_max
+                            t_cur += dt_max
+                        elseif t_cur + step < tf_int
                             ll_inc -= decay * step
                             u = rand(rng) * sum_prop
                             rk = n_rxns
@@ -2420,7 +2445,7 @@ function _propagate_particle_chunk!(
                             X_old[si] = X[si]
                         end
                         for r_i in 1:n_rxns
-                            a_raw[r_i] = eval_propensity(rxns[r_i], X_old, pvec)
+                            a_raw[r_i] = eval_propensity(rxns[r_i], X_old, pvec, t_mid)
                         end
 
                         # Fused 1-pass sweep over active_slots accumulating sum_q_buf & sum_q2_buf once

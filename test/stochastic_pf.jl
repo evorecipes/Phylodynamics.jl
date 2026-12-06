@@ -824,4 +824,61 @@ end
         @test res_u0t0.accept_rate > 0.1
     end
 
+    @testset "8f. Milestone 6: General Nonlinear & Seasonal Symbolic Catalyst Rates" begin
+        # 1. Seasonal time-varying SIR: β * (1 + ε * sin(ω * t)) / pop
+        rn_seas = @reaction_network SeasonalSIRTest begin
+            β * (1 + ε * sin(ω * t)) / pop, S + I --> 2I
+            γ, I --> R
+        end
+        m_seas = compile_catalyst_model(
+            rn_seas, [:I];
+            ψ_params=Dict(:I => :ψ), χ_params=Dict(:I => :χ),
+            destruct_targets=Dict(:I => :R), pop_param=:pop, name="SeasonalSIR",
+        )
+        @test m_seas.reactions[1].rate_fn !== nothing
+        @test m_seas.reactions[1].is_time_varying
+        @test m_seas.reactions[2].rate_fn === nothing
+        @test !m_seas.reactions[2].is_time_varying
+
+        u0_s = pack_state(m_seas, (S=950.0, I=50.0, R=0.0))
+        p_s = pack_params(m_seas, (β=1.2, ε=0.5, ω=pi, pop=1000.0, γ=0.4, ψ=0.0, χ=0.02))
+        a_t0 = eval_propensity(m_seas.reactions[1], u0_s, p_s, 0.0)
+        a_t05 = eval_propensity(m_seas.reactions[1], u0_s, p_s, 0.5)
+        @test isapprox(a_t0, 1.2 * 950.0 * 50.0 / 1000.0; rtol=1e-12)
+        @test isapprox(a_t05, 1.2 * 1.5 * 950.0 * 50.0 / 1000.0; rtol=1e-12)
+
+        # Seasonal RB-PF (both exact_jump with dt_max thinning and CLE with Doob guide) + ε=0 parity
+        t_s = parse_mgp_newick("(([&&PhyloPOMP type=sample]:0.8,[&&PhyloPOMP type=sample]:1.0)[&&PhyloPOMP type=node]:0.5,[&&PhyloPOMP type=sample]:1.2)[&&PhyloPOMP type=node]:0.3;"; t0=0.0, time=2.0)
+        res_seas_ej = run_rb_pf(m_seas, t_s, (S=950.0, I=50.0, R=0.0),
+                                (β=1.2, ε=0.5, ω=pi, pop=1000.0, γ=0.4, ψ=0.0, χ=0.02);
+                                Np=64, mode=:exact_jump, dt_max=0.05, twist_strength=0.5, rng=StableRNG(8701))
+        res_seas_cle = run_rb_pf(m_seas, t_s, (S=950.0, I=50.0, R=0.0),
+                                 (β=1.2, ε=0.5, ω=pi, pop=1000.0, γ=0.4, ψ=0.0, χ=0.02);
+                                 Np=64, mode=:cle, n_cle_substeps=8, twist_strength=0.5, rng=StableRNG(8702))
+        @test isfinite(res_seas_ej.loglik) && res_seas_ej.survival_rate > 0.5
+        @test isfinite(res_seas_cle.loglik) && res_seas_cle.survival_rate > 0.5
+
+        # 2. Nonlinear state-dependent Hill / Michaelis-Menten transmission: β / (K + I)
+        rn_hill = @reaction_network HillSIRTest begin
+            β / (K + I), S + I --> 2I
+            γ, I --> R
+        end
+        m_hill = compile_catalyst_model(
+            rn_hill, [:I];
+            ψ_params=Dict(:I => :ψ), χ_params=Dict(:I => :χ),
+            destruct_targets=Dict(:I => :R), name="HillSIR",
+        )
+        @test m_hill.reactions[1].rate_fn !== nothing && !m_hill.reactions[1].is_time_varying
+        u0_h = pack_state(m_hill, (S=950.0, I=50.0, R=0.0))
+        p_h = pack_params(m_hill, (β=0.5, K=200.0, γ=0.4, ψ=0.0, χ=0.02))
+        @test isapprox(eval_propensity(m_hill.reactions[1], u0_h, p_h), (0.5 / 250.0) * 950.0 * 50.0; rtol=1e-12)
+        sol_h = solve_deterministic_reference(m_hill, u0_h, p_h, (0.0, 2.0))
+        @test sol_h.retcode == SciMLBase.ReturnCode.Success
+        res_hill = run_rb_pf(m_hill, t_s, (S=950.0, I=50.0, R=0.0),
+                             (β=0.5, K=200.0, γ=0.4, ψ=0.0, χ=0.02);
+                             Np=64, mode=:hybrid, hybrid_threshold=25.0, n_cle_substeps=4,
+                             twist_strength=0.5, rng=StableRNG(8703))
+        @test isfinite(res_hill.loglik) && res_hill.survival_rate > 0.5
+    end
+
 end
