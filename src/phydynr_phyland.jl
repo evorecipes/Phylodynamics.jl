@@ -849,6 +849,9 @@ function _colik_pik_fgy_typed(
         end
         ext_list, nah = eventTimes2extant(et, bdt_in.heights, bdt_in.parentheight)
     else
+        if isfinite(maxHeight) && !isempty(eventTimes) && eventTimes[end] > maxHeight + 1e-12
+            throw(ArgumentError("Precomputed eventTimes exceed finite maxHeight ($maxHeight); recompute or omit eventTimes."))
+        end
         et = eventTimes
         ext_list = extantAtEvent_list
         nah = nodesAtHeight
@@ -1061,6 +1064,8 @@ function colik_pik_fgy(
             filter!(h -> h <= maxHeight, eventTimes)
         end
         extantAtEvent_list, nodesAtHeight = eventTimes2extant(eventTimes, bdt.heights, bdt.parentheight)
+    elseif isfinite(maxHeight) && !isempty(eventTimes) && eventTimes[end] > maxHeight + 1e-12
+        throw(ArgumentError("Precomputed eventTimes exceed finite maxHeight ($maxHeight); recompute or omit eventTimes."))
     end
 
     A_trace = Vector{Float64}[]

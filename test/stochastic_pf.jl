@@ -438,7 +438,7 @@ end
             res_c = run_cpm_pmmh(
                 lbdp_m, t_tr, [5.0], (μ=0.8, ψ=0.5, χ=0.2), [:λ], [1.8], prior_λ;
                 n_iter=400, burnin=100, Np=128, ρ=0.90, proposal_sd=0.22,
-                mode=:exact_jump, n_cle_substeps=1, twist_strength=0.5, rng=StableRNG(8400 + c),
+                mode=:exact_jump, n_cle_substeps=1, twist_strength=0.5, adapt_cov=(c == 2), rng=StableRNG(8400 + c),
             )
             @test all(isfinite, res_c.loglik_trace)
             @test res_c.accept_rate > 0.15
@@ -463,6 +463,27 @@ end
             adapt_cov=true, rng=StableRNG(8412),
         )
         @test all(isfinite, res_adp.loglik_trace) && res_adp.accept_rate > 0.05
+
+        # Exact 2-lineage forward-MGP cross-deme hazard (`pairs_s`) + undersized PFNoise error guard
+        seir_m2 = make_seir_model(; destruct_to_R=true)
+        X_g = Float64[getproperty((S=9000.0, E=40.0, I=60.0, R=0.0), nm) for nm in seir_m2.species_names]
+        pvec_g = Phylodynamics.pack_params(seir_m2, (β=0.85, σ=0.40, γ=0.25, ω=0.0, ψ=0.0, χ=0.0, pop=10000.0))
+        a_tr_only = [Phylodynamics.eval_propensity(rx, X_g, pvec_g) for rx in seir_m2.reactions]
+        a_tr_only[2:end] .= 0.0
+        A_tmp = zeros(2, 2); u_tmp = zeros(2)
+        h_tiny = 1e-6
+        ks_t = seir_m2.reactions[1].src_deme; kd_t = seir_m2.reactions[1].dst_deme
+        nd_t = X_g[seir_m2.infected_idx[kd_t]] + 1.0
+        ns_t = X_g[seir_m2.infected_idx[ks_t]]
+        for (q1, q2) in (([1.0, 0.0], [1.0, 0.0]), ([1.0, 0.0], [0.0, 1.0]), ([0.0, 1.0], [0.0, 1.0]), ([0.2, 0.8], [0.8, 0.2]))
+            ll_s = Phylodynamics._rb_cle_lineage_step!(hcat(q1, q2), A_tmp, u_tmp, seir_m2, X_g, a_tr_only, pvec_g, [1, 2], h_tiny)
+            ld = q1[kd_t] + q2[kd_t]; ls = q1[ks_t] + q2[ks_t]
+            ex_rate = a_tr_only[1] * ((ls - ld) / nd_t - (2.0 * q1[ks_t] * q2[ks_t]) / (nd_t * ns_t))
+            @test isapprox(ll_s / h_tiny, ex_rate; atol=1e-4)
+        end
+        nz_small = PFNoise(16, length(t_syn.events), length(sir_m.reactions), 1; rng=StableRNG(8413))
+        @test_throws ArgumentError run_rb_pf(sir_m, t_syn, u0_big, (β=2.2, γ=2.0, ω=0.0, ψ=0.0, χ=0.05, pop=5000.0);
+                                             Np=16, mode=:cle, n_cle_substeps=4, noise=nz_small, rng=StableRNG(8414))
 
         # Direct PhyloTree dispatch on run_rb_pf
         rn_sir = @reaction_network SIR_Dispatch begin

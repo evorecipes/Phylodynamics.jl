@@ -611,6 +611,8 @@ mutable struct RBParticleFilterWorkspace
     doob_guide::DoobGuide
     lineage_guide::FSMarkovGuide
     lg_probs_buf::Matrix{Float64}
+    was_cle::Vector{Bool}
+    was_cle_new::Vector{Bool}
 end
 
 function RBParticleFilterWorkspace(
@@ -666,6 +668,8 @@ function RBParticleFilterWorkspace(
         dg,
         lg,
         zeros(Float64, m, n_lin),
+        fill(false, Np),
+        fill(false, Np),
     )
 end
 
@@ -1110,22 +1114,19 @@ function _rb_cle_lineage_step!(
             rate_d = ar / nd
             A_buf[kd, kd] -= rate_d
             A_buf[kd, ks] += rate_d
-            # Exact cross-deme non-coalescence hazard: a transmission ks -> (kd, ks)
-            # coalesces an unordered pair {a, b} iff one lineage is in kd and one in ks:
-            #   sum_{a < b} (q_{a,kd} q_{b,ks} + q_{a,ks} q_{b,kd}) = ℓ_kd ℓ_ks - sum_j q_{j,kd} q_{j,ks}.
-            sum_qd = 0.0
+            # Exact forward-MGP product-measure non-coalescence hazard for cross-deme transmission
+            # ks -> (kd, ks): summing off-tree (n_d+1 - ℓ_d)/(n_d+1) plus swaps ℓ_s(n_s - (ℓ_s - 1))/((n_d+1)n_s)
+            # gives W = 1 + (ℓ_s - ℓ_d)/(n_d+1) - ℓ_s(ℓ_s - 1)/((n_d+1)n_s). Since A_buf integrates
+            # (ℓ_s - ℓ_d)/(n_d+1), the remaining pair defect is E[ℓ_s(ℓ_s - 1)] = sum_{a != b} q_{a,ks} q_{b,ks}.
             sum_qs = 0.0
-            sum_qdqs = 0.0
+            sum_qs2 = 0.0
             for j in 1:n_act
-                lid = alllins[j]
-                qd = Q[kd, lid]
-                qs = Q[ks, lid]
-                sum_qd += qd
+                qs = Q[ks, alllins[j]]
                 sum_qs += qs
-                sum_qdqs += qd * qs
+                sum_qs2 += qs * qs
             end
-            pairs_ds = max(0.0, sum_qd * sum_qs - sum_qdqs)
-            ll -= h * ar * pairs_ds / (nd * ns)
+            pairs_s = max(0.0, sum_qs * sum_qs - sum_qs2)
+            ll -= h * ar * pairs_s / (nd * ns)
         elseif rx.role == ROLE_TRANSMISSION && rx.same_deme
             ks = rx.src_deme
             ns = max(1.0, X[inf_idx[ks]])
@@ -1348,6 +1349,15 @@ function _run_rb_pf_core(
     br_wt = ws.br_wt
     br_prop = ws.br_prop
     ess_trace = ws.ess_trace
+    was_cle = ws.was_cle
+    was_cle_new = ws.was_cle_new
+    uninf_idx = 0
+    for si in 1:n_sp
+        if !(si in inf_idx)
+            uninf_idx = si
+            break
+        end
+    end
 
     # Initialize particles in-place (zero allocations!)
     @inbounds for p in 1:Np
@@ -1355,6 +1365,7 @@ function _run_rb_pf_core(
             X_arr[i, p] = u0_f[i]
         end
         logw[p] = 0.0
+        was_cle[p] = false
     end
     fill!(Q_arr, 0.0)
 
@@ -1471,8 +1482,8 @@ function _run_rb_pf_core(
                                     w2 = pres[ks, 1] * pres[kd, 2]
                                     sw = w1 + w2
                                     p_opt1 = sw > 0.0 ? (w1 / sw) : 0.5
-                                    u_br = isnothing(noise) ? rand(rng) : _pf_normcdf(noise.Z_branch[ev_i, p])
-                                    if u_br < p_opt1
+                                    u_br = isnothing(noise) ? rand(rng) : min(_pf_normcdf(noise.Z_branch[ev_i, p]), 1.0 - 1e-15)
+                                    if p_opt1 >= 1.0 || (p_opt1 > 0.0 && u_br < p_opt1)
                                         d1, d2, p_ch = kd, ks, p_opt1
                                     else
                                         d1, d2, p_ch = ks, kd, 1.0 - p_opt1
@@ -1520,7 +1531,7 @@ function _run_rb_pf_core(
                         ns_post = X[inf_idx[ks]] + rx_t.net_stoich[inf_idx[ks]]
                         nd_post = X[inf_idx[kd]] + rx_t.net_stoich[inf_idx[kd]]
                         if rx_t.same_deme
-                            ns_post >= 2.0 || continue
+                            (ns_post >= 2.0 && (m > 1 || ns_post >= n_act - 1e-6)) || continue
                             w_t = q_par * rate * (2.0 / (ns_post * (ns_post - 1.0)))
                             g_t = max(1e-12, pres[ks, 1] * pres[ks, 2])
                             n_opts += 1
@@ -1691,21 +1702,29 @@ function _run_rb_pf_core(
                             end
                         end
                     end
-                    for si in 1:n_sp
-                        X[si] = max(0.0, round(X[si]))
-                    end
-                    # Feasibility guard on hybrid CLE -> exact-jump re-entry:
-                    # rounding X_k must not drop below the active lineage mass ceil(ℓ_k).
-                    for k in 1:m
-                        min_req = ceil(ell_buf[k] - 1e-9)
-                        if X[inf_idx[k]] < min_req
-                            if X[inf_idx[k]] + 0.5 >= ell_buf[k] - 1e-9
-                                X[inf_idx[k]] = min_req
-                            else
-                                live = false
-                                break
+                    # Only apply rounding & feasibility guard on genuine hybrid CLE -> exact-jump re-entry;
+                    # pure :exact_jump particles and SSA-resident hybrid particles are never mutated.
+                    if was_cle[p]
+                        delta_inf = 0.0
+                        for si in 1:n_sp
+                            X[si] = max(0.0, round(X[si]))
+                        end
+                        for k in 1:m
+                            min_req = ceil(ell_buf[k] - 1e-9)
+                            if X[inf_idx[k]] < min_req
+                                if X[inf_idx[k]] + 0.5 >= ell_buf[k] - 1e-9
+                                    delta_inf += min_req - X[inf_idx[k]]
+                                    X[inf_idx[k]] = min_req
+                                else
+                                    live = false
+                                    break
+                                end
                             end
                         end
+                        if live && delta_inf > 0.0 && uninf_idx > 0
+                            X[uninf_idx] = max(0.0, X[uninf_idx] - delta_inf)
+                        end
+                        was_cle[p] = false
                     end
                     while live && t_cur < tf_int
                         if mode == :hybrid
@@ -1841,10 +1860,11 @@ function _run_rb_pf_core(
                 end
 
                 if live && use_cle && t_cur < tf_int
+                    was_cle[p] = true
                     dt_rem = tf_int - t_cur
                     n_sub = n_cle_substeps > 0 ? n_cle_substeps : max(1, ceil(Int, dt_rem / dt_max))
                     if !isnothing(noise)
-                        n_sub = min(n_sub, noise.n_substeps)
+                        n_sub <= noise.n_substeps || throw(ArgumentError("PFNoise.n_substeps ($(noise.n_substeps)) < required CLE substeps ($n_sub) on event $ev_i"))
                     end
                     h = dt_rem / n_sub
                     sqh = sqrt(h)
@@ -2020,6 +2040,7 @@ function _run_rb_pf_core(
                     _pf_systematic_resample!(anc, w_sorted, u0_r)
                     @inbounds for p in 1:Np
                         a = ord[anc[p]]
+                        was_cle_new[p] = was_cle[a]
                         for i in 1:n_sp
                             X_new[i, p] = X_arr[i, a]
                         end
@@ -2036,6 +2057,7 @@ function _run_rb_pf_core(
                     _pf_systematic_resample!(anc, w, u0_r)
                     @inbounds for p in 1:Np
                         a = anc[p]
+                        was_cle_new[p] = was_cle[a]
                         for i in 1:n_sp
                             X_new[i, p] = X_arr[i, a]
                         end
@@ -2049,8 +2071,10 @@ function _run_rb_pf_core(
                 end
                 X_arr, X_new = X_new, X_arr
                 Q_arr, Q_new = Q_new, Q_arr
+                was_cle, was_cle_new = was_cle_new, was_cle
                 ws.X_arr, ws.X_new = X_arr, X_new
                 ws.Q_arr, ws.Q_new = Q_arr, Q_new
+                ws.was_cle, ws.was_cle_new = was_cle, was_cle_new
                 fill!(logw, 0.0)
                 n_resamples += 1
             end

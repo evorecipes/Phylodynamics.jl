@@ -717,11 +717,13 @@ function solvePikMASCOT(
     b1  = 35.0 / 384.0;      b3  = 500.0 / 1113.0;     b4  = 125.0 / 192.0;     b5  = -2187.0 / 6784.0; b6 = 11.0 / 84.0
     e1  = 71.0 / 57600.0;    e3  = -71.0 / 16695.0;    e4  = 71.0 / 1920.0;     e5  = -17253.0 / 339200.0; e6 = 22.0 / 525.0; e7 = -1.0 / 40.0
 
+    is_diag_ref = Ref(is_diag)
+
     @inline function eval_at!(dst, state, h_eval)
         if !is_const
-            is_diag = _load_mascot_rates_at_height!(R, phi_sym, tfgy, h_eval, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
+            is_diag_ref[] = _load_mascot_rates_at_height!(R, phi_sym, tfgy, h_eval, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
         end
-        return _mascot_rhs_general!(dst, state, R, phi_sym, A, c_buf, is_diag, m, n;
+        return _mascot_rhs_general!(dst, state, R, phi_sym, A, c_buf, is_diag_ref[], m, n;
                                     finite_sample_F = finite_sample_F, F_off = F_off, G_off = G_off, Y_cur = Y_cur)
     end
 
@@ -799,23 +801,30 @@ function solvePikMASCOT(
         if (isfinite(err) && err <= 1.0) || dh <= dh_min
             if rec_k
                 if !is_const
-                    is_diag = _load_mascot_rates_at_height!(R, phi_sym, tfgy, h + 0.5 * dh, min_y)
+                    is_diag_ref[] = _load_mascot_rates_at_height!(R, phi_sym, tfgy, h + 0.5 * dh, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
                 end
                 @inbounds for z in 1:n, k in 1:m
                     P_tmp[k, z] = 0.5 * (P[k, z] + max(0.0, P_new[k, z]))
                 end
-                _accumulate_mascot_kernels!(B_mats, P_tmp, R, phi_sym, is_diag, dh, A_k_f, surv_f, tmp_B1, tmp_B2, m, n)
+                _accumulate_mascot_kernels!(B_mats, P_tmp, R, phi_sym, is_diag_ref[], dh, A_k_f, surv_f, tmp_B1, tmp_B2, m, n)
             end
             h += dh
             L = L_new
             max_corr = 0.0
+            clipped = false
             @inbounds for z in 1:n
                 s = z_T
                 for k in 1:m
                     v = P_new[k, z]
-                    v = _primal_val(v) > 0.0 ? v : z_T
-                    P[k, z] = v
-                    s += v
+                    if _primal_val(v) > 0.0
+                        P[k, z] = v
+                    else
+                        if _primal_val(v) < 0.0
+                            clipped = true
+                        end
+                        P[k, z] = z_T
+                    end
+                    s += P[k, z]
                 end
                 if _primal_val(s) > 0.0
                     inv_s = one(T) / s
@@ -825,11 +834,13 @@ function solvePikMASCOT(
                         d > max_corr && (max_corr = d)
                         P[k, z] = v
                     end
+                else
+                    clipped = true
                 end
             end
 
             if h < h1 - h_eps
-                if max_corr <= 1e-12
+                if !clipped && max_corr <= 1e-12 && !(rec_k && !is_const)
                     @inbounds for z in 1:n, k in 1:m
                         k1[k, z] = k7[k, z]
                     end
