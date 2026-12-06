@@ -939,9 +939,7 @@ function _colik_pik_fgy_typed(
             if finiteSizeCorrection
                 rco_finite_size_correction2!(alpha, pa, A, extantLines, mstates)
             end
-            if likelihood === :MASCOT
-                L = z_T
-            end
+            L = z_T
         end
 
         if !isempty(newNodes)
@@ -1012,7 +1010,7 @@ function colik_pik_fgy(
         )
     end
 
-    bdt = returnTree ? deepcopy(bdt_in) : bdt_in
+    bdt = deepcopy(bdt_in)
     t0 = tfgy.times[end]
     ntot = bdt.n + bdt.Nnode
     B_branch = record_branch_kernels ? [Matrix{Float64}(I, bdt.m, bdt.m) for _ in 1:ntot] : Matrix{Float64}[]
@@ -1187,9 +1185,7 @@ function colik_pik_fgy(
             if finiteSizeCorrection
                 rco_finite_size_correction2!(alpha, pa, A, extantLines, bdt.mstates)
             end
-            if likelihood === :MASCOT
-                L = 0.0
-            end
+            L = 0.0
         end
 
         if !isempty(newNodes)

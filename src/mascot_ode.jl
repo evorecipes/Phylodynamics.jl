@@ -421,7 +421,7 @@ function _dopri5_mascot_diag!(
     dh_min = max(1e-12, dt_tot * 1e-9)
     dh = max_rate > 0.0 ? min(dt_tot, 1.0 / max_rate) : dt_tot
     dh = max(dh, min(dh_min, dt_tot))
-    neg_tol = -max(10.0 * atol, 1e-3)
+    neg_tol = -max(10.0 * atol, 1e-10)
 
     h = h0
     L = z_T
@@ -564,6 +564,10 @@ function _dopri5_mascot_diag!(
         end
     end
 
+    if h < h1 - h_eps
+        @warn "MASCOT DOPRI5 integrator reached max_steps=$max_steps before target height" h h1
+    end
+
     return L
 end
 
@@ -677,7 +681,7 @@ function solvePikMASCOT(
 
     dh_max = is_const ? dt_tot : max(1e-12, dt_grid)
     dh_min = max(1e-12, dt_tot * 1e-9)
-    neg_tol = -max(10.0 * atol, 1e-3)
+    neg_tol = -max(10.0 * atol, 1e-10)
 
     dL1 = _mascot_rhs_general!(k1, P, R, phi_sym, A, c_buf, is_diag, m, n;
                                finite_sample_F = finite_sample_F, F_off = F_off, G_off = G_off, Y_cur = Y_cur)
@@ -855,6 +859,10 @@ function solvePikMASCOT(
             fac = isfinite(err) ? clamp(0.9 * err^(-0.2), 0.1, 0.5) : 0.25
             dh = max(dh_min, dh * fac)
         end
+    end
+
+    if h < h1 - h_eps
+        @warn "solvePikMASCOT reached max_steps=$max_steps before target height" h h1
     end
 
     if record_kernels

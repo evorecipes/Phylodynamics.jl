@@ -213,10 +213,28 @@ function build_doob_guide!(
         return dg
     end
 
-    # Estimate stiffness scale to pick safe RK4 substeps per grid interval
+    # Estimate stiffness scale (accounting for div_pop and bimolecular reactant scale at u0)
     max_rate = 0.0
+    tot_u0 = 0.0
+    @inbounds for i in 1:n_sp
+        tot_u0 += max(0.0, u0[i])
+    end
     @inbounds for rx in model.reactions
         r = rx.rate_param_idx > 0 ? abs(pvec[rx.rate_param_idx] * rx.rate_scale) : abs(rx.rate_scale)
+        if rx.div_pop
+            pop_val = rx.pop_param_idx > 0 ? pvec[rx.pop_param_idx] : max(1.0, tot_u0)
+            if pop_val > 0.0
+                r /= pop_val
+            end
+        end
+        if length(rx.reactant_idx) >= 2
+            max_u = 1.0
+            for ri in rx.reactant_idx
+                ui = max(0.0, u0[ri])
+                ui > max_u && (max_u = ui)
+            end
+            r *= max_u
+        end
         if r > max_rate
             max_rate = r
         end
@@ -1232,7 +1250,7 @@ function run_rb_pf(
     Np::Int=256,
     mode::Symbol=:hybrid,
     hybrid_threshold::Float64=25.0,
-    twist_strength::Float64=1.0,
+    twist_strength::Float64=0.0,
     dt_max::Float64=0.1,
     n_cle_substeps::Int=0,
     resample_threshold::Float64=0.5,
@@ -1557,7 +1575,7 @@ function _run_rb_pf_core(
                         end
                     end
                     if n_opts > 0 && sum_prop_br > 0.0
-                        u_br = isnothing(noise) ? rand(rng) : _pf_normcdf(noise.Z_branch[ev_i, p])
+                        u_br = isnothing(noise) ? rand(rng) : min(_pf_normcdf(noise.Z_branch[ev_i, p]), 1.0 - 1e-15)
                         target_u = u_br * sum_prop_br
                         chosen = n_opts
                         for oi in 1:n_opts
@@ -1618,6 +1636,7 @@ function _run_rb_pf_core(
                     end
                 end
                 for k in 1:m
+                    u_buf[k] = 0.0
                     qk = Q[k, par]
                     qk > 0.0 || continue
                     nk = X[inf_idx[k]]
@@ -1626,25 +1645,49 @@ function _run_rb_pf_core(
                     ψk = model.ψ_param_idx[k] > 0 ? pvec[model.ψ_param_idx[k]] : 0.0
                     χk = model.χ_param_idx[k] > 0 ? pvec[model.χ_param_idx[k]] : 0.0
                     w_nd_tot += qk * ψk * max(0.0, nk - ℓk_post)
-                    w_d_tot += (nk - 1.0 >= ℓk_post - 1e-6) ? (qk * χk * nk) : 0.0
+                    if χk > 0.0
+                        cap_post = floor(Int, nk - 1.0 + 1e-9)
+                        if cap_post < 0
+                            feas_d = 0.0
+                        elseif n_act == 0 || cap_post >= n_act
+                            feas_d = 1.0
+                        elseif m == 1
+                            feas_d = (nk - 1.0 >= ℓk_post - 1e-6) ? 1.0 : 0.0
+                        else
+                            # Exact Poisson-binomial P(L_{k, post} <= floor(nk) - 1) over alllins
+                            for c in 1:(cap_post + 1)
+                                pb_dp[c] = 0.0
+                            end
+                            pb_dp[1] = 1.0
+                            for lid in alllins
+                                ql = clamp(Q[k, lid], 0.0, 1.0)
+                                omq = 1.0 - ql
+                                for c in (cap_post + 1):-1:2
+                                    pb_dp[c] = pb_dp[c] * omq + pb_dp[c - 1] * ql
+                                end
+                                pb_dp[1] *= omq
+                            end
+                            feas_d = 0.0
+                            for c in 1:(cap_post + 1)
+                                feas_d += pb_dp[c]
+                            end
+                        end
+                        wk_d = feas_d > 0.0 ? (qk * χk * nk * feas_d) : 0.0
+                        u_buf[k] = wk_d
+                        w_d_tot += wk_d
+                    end
                 end
                 tot_s = w_nd_tot + w_d_tot
                 if tot_s > 0.0
                     ll_inc += log(tot_s)
                     if w_d_tot > 0.0
                         p_dest = w_d_tot / tot_s
-                        u_ts = isnothing(noise) ? rand(rng) : _pf_normcdf(noise.Z_branch[ev_i, p])
+                        u_ts = isnothing(noise) ? rand(rng) : min(_pf_normcdf(noise.Z_branch[ev_i, p]), 1.0 - 1e-15)
                         if u_ts < p_dest
                             r_d = rand(rng) * w_d_tot
                             chosen_k = 0
                             for k in 1:m
-                                qk = Q[k, par]
-                                qk > 0.0 || continue
-                                nk = X[inf_idx[k]]
-                                nk >= 1.0 - 1e-9 || continue
-                                nk - 1.0 >= ell_buf[k] - 1e-6 || continue
-                                χk = model.χ_param_idx[k] > 0 ? pvec[model.χ_param_idx[k]] : 0.0
-                                wk = qk * χk * nk
+                                wk = u_buf[k]
                                 if wk > 0.0
                                     chosen_k = k
                                     r_d -= wk
@@ -1705,24 +1748,36 @@ function _run_rb_pf_core(
                     # Only apply rounding & feasibility guard on genuine hybrid CLE -> exact-jump re-entry;
                     # pure :exact_jump particles and SSA-resident hybrid particles are never mutated.
                     if was_cle[p]
-                        delta_inf = 0.0
+                        tot_pre = 0.0
                         for si in 1:n_sp
-                            X[si] = max(0.0, round(X[si]))
+                            tot_pre += X[si]
                         end
                         for k in 1:m
-                            min_req = ceil(ell_buf[k] - 1e-9)
-                            if X[inf_idx[k]] < min_req
-                                if X[inf_idx[k]] + 0.5 >= ell_buf[k] - 1e-9
-                                    delta_inf += min_req - X[inf_idx[k]]
-                                    X[inf_idx[k]] = min_req
-                                else
-                                    live = false
-                                    break
-                                end
+                            if X[inf_idx[k]] + 0.5 < ell_buf[k] - 1e-9
+                                live = false
+                                break
                             end
                         end
-                        if live && delta_inf > 0.0 && uninf_idx > 0
-                            X[uninf_idx] = max(0.0, X[uninf_idx] - delta_inf)
+                        if live
+                            for si in 1:n_sp
+                                X[si] = max(0.0, round(X[si]))
+                            end
+                            for k in 1:m
+                                min_req = ceil(ell_buf[k] - 1e-9)
+                                if X[inf_idx[k]] < min_req
+                                    X[inf_idx[k]] = min_req
+                                end
+                            end
+                            if uninf_idx > 0
+                                tot_post = 0.0
+                                for si in 1:n_sp
+                                    tot_post += X[si]
+                                end
+                                delta_tot = round(tot_post - tot_pre)
+                                if delta_tot != 0.0
+                                    X[uninf_idx] = max(0.0, X[uninf_idx] - delta_tot)
+                                end
+                            end
                         end
                         was_cle[p] = false
                     end

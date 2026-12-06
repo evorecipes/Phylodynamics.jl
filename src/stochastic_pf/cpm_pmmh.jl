@@ -77,7 +77,7 @@ function StochasticPhyloLogLik(
     Np::Int=64,
     mode::Symbol=:hybrid,
     hybrid_threshold::Float64=25.0,
-    twist_strength::Float64=1.0,
+    twist_strength::Float64=0.0,
     dt_max::Float64=0.1,
     n_cle_substeps::Int=0,
     resample_threshold::Float64=0.5,
@@ -256,7 +256,7 @@ end
     run_cpm_pmmh(model, tree, u0, fixed_params, infer_params, init_vals, log_prior_fn;
                  n_iter=400, burnin=100, Np=64, ρ=0.95, proposal_sd=0.08,
                  proposal_cov=nothing, mode=:cle, n_cle_substeps=4,
-                 twist_strength=1.0, resample_threshold=0.5,
+                 twist_strength=0.0, resample_threshold=0.5,
                  rng=Random.default_rng()) -> PMMHResult
 
 Run Correlated Pseudo-Marginal Metropolis-Hastings (or standard PMMH when `ρ = 0.0`)
@@ -282,7 +282,7 @@ function run_cpm_pmmh(
     hybrid_threshold::Float64=25.0,
     n_cle_substeps::Int=4,
     dt_max::Float64=0.1,
-    twist_strength::Float64=1.0,
+    twist_strength::Float64=0.0,
     resample_threshold::Float64=0.5,
     resample_events::Union{Nothing, BitVector}=nothing,
     sort_resample::Union{Nothing, Bool}=nothing,

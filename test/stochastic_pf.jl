@@ -498,6 +498,32 @@ end
         res_pt = run_rb_pf(sir_m, pt, (S=499.0, I=1.0, R=0.0), (β=1.5, γ=0.4, ω=0.0, ψ=0.0, χ=0.05, pop=500.0);
                            Np=64, mode=:hybrid, hybrid_threshold=20.0, twist_strength=1.0, t0=0.0, tf=8.0, rng=rng)
         @test res_pt isa PFResult && isfinite(res_pt.loglik) && res_pt.survival_rate > 0.8
+
+        # Round 5 checks: (a) singleton-containing PhyloTree dispatch, (b) MGP_TERMINAL_SAMPLE Poisson-binomial
+        # feasibility, (c) hybrid CLE -> exact-jump re-entry mass conservation, (d) untwisted default
+        pt_sing = PhyloTree(
+            [4 5; 5 1; 4 6; 6 2; 6 3],
+            [0.3, 0.7, 0.5, 0.4, 0.6],
+            ["t1", "t2", "t3"],
+            [1, 1, 1];
+            node_time = [1.2, 1.1, 1.3, 0.2, 0.5, 0.7],
+            nnode = 3,
+        )
+        mt_sing = mgp_tree(pt_sing; t0=0.0, tf=1.3)
+        @test mt_sing.n_roots == 1 && mt_sing.n_branches == 2 && mt_sing.n_terminal == 3
+
+        tr_2r_ts = parse_mgp_newick("[&&PhyloPOMP type=sample]:0.2;[&&PhyloPOMP type=sample]:0.4;", t0=0.0, time=0.4)
+        res_ts_pb = run_rb_pf(seir_m2, tr_2r_ts, (S=50.0, E=2.0, I=1.0, R=0.0),
+                              (β=0.8, σ=0.5, γ=0.2, ω=0.0, ψ=0.0, χ=0.5, pop=53.0);
+                              Np=128, mode=:exact_jump, rng=StableRNG(8420))
+        @test isfinite(res_ts_pb.loglik) && res_ts_pb.survival_rate > 0.0 && endswith(res_ts_pb.method, "_untwisted")
+
+        tr_dec = parse_mgp_newick("([&&PhyloPOMP type=sample]:1.5,[&&PhyloPOMP type=sample]:3.0)[&&PhyloPOMP type=node]:0.5;", t0=0.0, time=3.5)
+        ws_dec = RBParticleFilterWorkspace(sir_m, tr_dec, 64)
+        res_dec = run_rb_pf(sir_m, tr_dec, (S=50.0, I=35.0, R=15.0),
+                            (β=0.1, γ=0.8, ω=0.0, ψ=0.0, χ=0.05, pop=100.0);
+                            Np=64, mode=:hybrid, hybrid_threshold=25.0, n_cle_substeps=4, workspace=ws_dec, rng=StableRNG(8421))
+        @test isfinite(res_dec.loglik) && all(p -> !isfinite(ws_dec.logw[p]) || isapprox(sum(@view ws_dec.X_arr[:, p]), 100.0; atol=1e-6), 1:64)
     end
 
 end

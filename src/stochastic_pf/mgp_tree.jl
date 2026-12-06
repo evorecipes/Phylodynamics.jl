@@ -311,6 +311,15 @@ function mgp_tree(tree::PhyloTree; t0::Real=0.0, tf::Union{Nothing, Real}=nothin
     end
     isempty(root_ids) && error("Could not identify root in PhyloTree")
 
+    # Descend past any degree-1 root chain so root times reflect first branching or tip
+    root_ids = [begin
+        r = r0
+        while length(children[r]) == 1
+            r = children[r][1]
+        end
+        r
+    end for r0 in root_ids]
+
     t0f = Float64(t0)
     min_root_t = minimum(Float64(tree.node_time[r]) for r in root_ids)
     if root_stem && min_root_t < t0f - 1e-12
@@ -319,8 +328,13 @@ function mgp_tree(tree::PhyloTree; t0::Real=0.0, tf::Union{Nothing, Real}=nothin
     t0_eff = root_stem ? t0f : min_root_t
 
     function build_sub(u::Int, par_time::Float64)
-        bl = max(0.0, Float64(tree.node_time[u]) - par_time)
         chs = children[u]
+        # Skip any degree-1 interior singleton nodes (e.g. migration events along a branch)
+        while length(chs) == 1
+            u = chs[1]
+            chs = children[u]
+        end
+        bl = max(0.0, Float64(tree.node_time[u]) - par_time)
         if isempty(chs)
             return "[&&PhyloPOMP type=sample]:$(repr(bl))"
         else
