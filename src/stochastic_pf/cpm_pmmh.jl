@@ -36,6 +36,13 @@ struct PMMHResult
     param_names::Vector{Symbol}
     ρ::Float64
     Np::Int
+    da_stage2_evals::Int
+end
+
+function PMMHResult(chain, log_chain, loglik_trace, logpost_trace, accepted,
+                    accept_rate, iat, ess, ess_per_sec, runtime_sec, param_names, ρ, Np)
+    return PMMHResult(chain, log_chain, loglik_trace, logpost_trace, accepted,
+                      accept_rate, iat, ess, ess_per_sec, runtime_sec, param_names, ρ, Np, size(chain, 1))
 end
 
 """
@@ -66,6 +73,7 @@ mutable struct StochasticPhyloLogLik{RNG<:AbstractRNG}
     sort_resample::Bool
     sort_mode::Symbol
     sort_scale::Symbol
+    parallel::Bool
     rng::RNG
 end
 
@@ -86,6 +94,7 @@ function StochasticPhyloLogLik(
     sort_resample::Bool=false,
     sort_mode::Symbol=:hilbert,
     sort_scale::Symbol=:minmax,
+    parallel::Bool=false,
     use_crn::Bool=false,
     rng::AbstractRNG=Random.default_rng(),
 )
@@ -118,7 +127,7 @@ function StochasticPhyloLogLik(
     return StochasticPhyloLogLik(
         model, tree, u0_f, base_pv, infer_idx, copy(base_pv),
         ws, nz, Np, mode, hybrid_threshold, twist_strength, dt_max,
-        n_cle_substeps, resample_threshold, resample_events, sort_resample, sort_mode, sort_scale, rng,
+        n_cle_substeps, resample_threshold, resample_events, sort_resample, sort_mode, sort_scale, parallel, rng,
     )
 end
 
@@ -150,6 +159,7 @@ function (obj::StochasticPhyloLogLik)(θ_log::AbstractVector{<:Real}; noise::Uni
         sort_resample=obj.sort_resample,
         sort_mode=obj.sort_mode,
         sort_scale=obj.sort_scale,
+        parallel=obj.parallel,
         record_ess=false,
         noise=noise,
         workspace=obj.workspace,
@@ -162,9 +172,8 @@ end
     integrated_autocorrelation_time(x::AbstractVector{Float64}; max_lag=nothing) -> Float64
 
 Geyer's initial monotone positive sequence (IMPS; Geyer 1992; Vehtari et al. 2021)
-estimator for Integrated Autocorrelation Time:
-`IAT = -1 + 2 * sum_{m=0}^M min_{0<=j<=m}(ρ̂_{2j} + ρ̂_{2j+1})`, truncated at the
-first non-positive pair.
+estimator for Integrated Autocorrelation Time, computing lag autocorrelations lazily
+in pairs and stopping immediately at the first non-positive pair.
 """
 function integrated_autocorrelation_time(x::AbstractVector{Float64}; max_lag::Union{Nothing, Int}=nothing)::Float64
     n = length(x)
@@ -173,23 +182,23 @@ function integrated_autocorrelation_time(x::AbstractVector{Float64}; max_lag::Un
     xc = x .- μ
     v = dot(xc, xc) / n
     v <= 1e-18 && return Float64(n)
+    inv_nv = 1.0 / (n * v)
 
-    K = isnothing(max_lag) ? div(n, 2) : min(max_lag, div(n, 2))
-    acf = Vector{Float64}(undef, K + 1)
-    acf[1] = 1.0
-    for k in 1:K
+    @inline function _lag_acf(k::Int)::Float64
+        k == 0 && return 1.0
         s = 0.0
-        @inbounds for i in 1:(n - k)
+        @inbounds @simd for i in 1:(n - k)
             s += xc[i] * xc[i + k]
         end
-        acf[k + 1] = (s / n) / v
+        return s * inv_nv
     end
 
+    K = isnothing(max_lag) ? div(n, 2) : min(max_lag, div(n, 2))
     tau = -1.0
     prev_pair = Inf
     m = 0
     while 2 * m + 1 <= K
-        pair_sum = acf[2 * m + 1] + acf[2 * m + 2]
+        pair_sum = _lag_acf(2 * m) + _lag_acf(2 * m + 1)
         pair_sum <= 0.0 && break
         if pair_sum > prev_pair
             pair_sum = prev_pair
@@ -295,6 +304,8 @@ function run_cpm_pmmh(
     sort_resample::Union{Nothing, Bool}=nothing,
     sort_mode::Symbol=:hilbert,
     sort_scale::Symbol=:minmax,
+    parallel::Bool=false,
+    da_loglik::Union{Nothing, Function}=nothing,
     adapt_cov::Bool=false,
     adapt_scale::Float64=2.0,
     rng::AbstractRNG=Random.default_rng(),
@@ -324,6 +335,7 @@ function run_cpm_pmmh(
         sort_resample=do_sort,
         sort_mode=sort_mode,
         sort_scale=sort_scale,
+        parallel=parallel,
         use_crn=use_crn,
         rng=rng,
     )
@@ -339,6 +351,9 @@ function run_cpm_pmmh(
     cur_ll = ll_obj(cur_θlog; noise=cur_noise)
     cur_lp = log_prior_fn(cur_θ) + sum(cur_θlog)
     cur_lpost = cur_ll + cur_lp
+    use_da = !isnothing(da_loglik)
+    cur_da_lpost = use_da ? (Float64(da_loglik(cur_θlog)) + cur_lp) : 0.0
+    n_stage2_evals = 0
 
     chain = Matrix{Float64}(undef, n_iter, d)
     log_chain = Matrix{Float64}(undef, n_iter, d)
@@ -359,22 +374,38 @@ function run_cpm_pmmh(
         prop_lp = log_prior_fn(prop_θ) + sum(prop_θlog)
 
         if isfinite(prop_lp)
-            if use_crn
-                propose_correlated_noise!(prop_noise, cur_noise, ρ, rng)
-            end
-            prop_ll = ll_obj(prop_θlog; noise=prop_noise)
-            prop_lpost = prop_ll + prop_lp
-
-            if isfinite(prop_lpost) && (log(rand(rng)) < (prop_lpost - cur_lpost))
-                copyto!(cur_θlog, prop_θlog)
-                copyto!(cur_θ, prop_θ)
-                cur_ll = prop_ll
-                cur_lp = prop_lp
-                cur_lpost = prop_lpost
-                if use_crn
-                    cur_noise, prop_noise = prop_noise, cur_noise
+            pass_stage1 = true
+            prop_da_lpost = 0.0
+            if use_da
+                prop_da_lpost = Float64(da_loglik(prop_θlog)) + prop_lp
+                if !isfinite(prop_da_lpost) || (log(rand(rng)) >= (prop_da_lpost - cur_da_lpost))
+                    pass_stage1 = false
                 end
-                accepted[it] = true
+            end
+
+            if pass_stage1
+                n_stage2_evals += 1
+                if use_crn
+                    propose_correlated_noise!(prop_noise, cur_noise, ρ, rng)
+                end
+                prop_ll = ll_obj(prop_θlog; noise=prop_noise)
+                prop_lpost = prop_ll + prop_lp
+
+                # Exact Delayed-Acceptance Stage-2 MH log-ratio preserving exact target detailed balance:
+                # log α₂ = (π(θ', u') - π(θ, u)) - (π̃(θ') - π̃(θ))
+                log_acc = use_da ? ((prop_lpost - cur_lpost) - (prop_da_lpost - cur_da_lpost)) : (prop_lpost - cur_lpost)
+                if isfinite(prop_lpost) && (log(rand(rng)) < log_acc)
+                    copyto!(cur_θlog, prop_θlog)
+                    copyto!(cur_θ, prop_θ)
+                    cur_ll = prop_ll
+                    cur_lp = prop_lp
+                    cur_lpost = prop_lpost
+                    use_da && (cur_da_lpost = prop_da_lpost)
+                    if use_crn
+                        cur_noise, prop_noise = prop_noise, cur_noise
+                    end
+                    accepted[it] = true
+                end
             end
         end
 
@@ -413,7 +444,7 @@ function run_cpm_pmmh(
 
     return PMMHResult(
         chain, log_chain, ll_trace, lp_trace, accepted,
-        acc_rate, iat, ess, ess_sec, rt_sec, infer_params, ρ, Np,
+        acc_rate, iat, ess, ess_sec, rt_sec, infer_params, ρ, Np, n_stage2_evals,
     )
 end
 
@@ -433,4 +464,214 @@ function run_cpm_pmmh(
         model, mgp_tree(tree; t0=t0, tf=tf), u0, fixed_params, infer_params, init_vals, log_prior_fn;
         kwargs...,
     )
+end
+
+# ForwardDiff-compatible deterministic TFGY builder directly from StochasticPhyloModel
+function _model_deterministic_tfgy_ad(
+    model::StochasticPhyloModel,
+    u0_f::Vector{Float64},
+    pvec::AbstractVector{T},
+    tspan::Tuple{Float64, Float64};
+    res::Int=200,
+) where {T<:Real}
+    n_sp = model.n_species
+    m = model.n_demes
+    rxns = model.reactions
+    inf_idx = model.infected_idx
+    χ_idx = model.χ_param_idx
+    dest_idx = model.destruct_target_idx
+
+    u0_T = T.(u0_f)
+    function rhs!(du, u, p, t)
+        fill!(du, zero(T))
+        @inbounds for rx in rxns
+            a = eval_propensity(rx, u, p)
+            if _primal_val(a) > 0.0
+                for (si, st) in rx.nz_stoich
+                    du[si] += st * a
+                end
+            end
+        end
+        @inbounds for k in 1:m
+            ci = χ_idx[k]
+            if ci > 0 && _primal_val(p[ci]) > 0.0
+                sp_i = inf_idx[k]
+                uk = _primal_val(u[sp_i]) > 0.0 ? u[sp_i] : zero(T)
+                rem = p[ci] * uk
+                du[sp_i] -= rem
+                di = dest_idx[k]
+                if di > 0
+                    du[di] += rem
+                end
+            end
+        end
+        return nothing
+    end
+
+    saveat = collect(range(tspan[1], tspan[2]; length=res))
+    sol = solve(ODEProblem(rhs!, u0_T, tspan, pvec), Tsit5();
+                saveat=saveat, reltol=1e-8, abstol=1e-10)
+    SciMLBase.successful_retcode(sol) || error("deterministic model ODE failed: $(sol.retcode)")
+
+    times_rev = reverse(sol.t)
+    nt = length(times_rev)
+    Fs = Vector{Matrix{T}}(undef, nt)
+    Gs = Vector{Matrix{T}}(undef, nt)
+    Ys = Vector{Vector{T}}(undef, nt)
+    deaths = Vector{Vector{T}}(undef, nt)
+    demes = String.(model.deme_names)
+
+    for idx in 1:nt
+        u = sol.u[nt - idx + 1]
+        F = zeros(T, m, m)
+        G = zeros(T, m, m)
+        Y = T[_primal_val(u[inf_idx[k]]) > 0.0 ? u[inf_idx[k]] : zero(T) for k in 1:m]
+        D = zeros(T, m)
+        @inbounds for rx in rxns
+            a = eval_propensity(rx, u, pvec)
+            _primal_val(a) > 0.0 || continue
+            if rx.role == ROLE_TRANSMISSION
+                F[rx.src_deme, rx.dst_deme] += a
+            elseif rx.role == ROLE_MIGRATION
+                G[rx.src_deme, rx.dst_deme] += a
+            elseif rx.role == ROLE_REMOVAL
+                D[rx.src_deme] += a
+            end
+        end
+        @inbounds for k in 1:m
+            ci = χ_idx[k]
+            if ci > 0 && _primal_val(pvec[ci]) > 0.0
+                D[k] += pvec[ci] * Y[k]
+            end
+        end
+        Fs[idx] = F; Gs[idx] = G; Ys[idx] = Y; deaths[idx] = D
+    end
+    return TFGY{T}(times_rev, Fs, Gs, Ys, deaths, demes)
+end
+
+"""
+    mascot_laplace_warmstart(bdt::DatedTree, tfgy_fn::Function, init_vals, log_prior_fn; kwargs...) -> NamedTuple
+    mascot_laplace_warmstart(model::StochasticPhyloModel, tree::PhyloTree, u0, fixed_params, infer_params, init_vals, log_prior_fn; kwargs...) -> NamedTuple
+
+Fast deterministic `:MASCOT` Laplace approximation using `Optim.LBFGS` + `ForwardDiff.hessian`
+in log-parameter space to precondition [`run_cpm_pmmh`](@ref).
+
+Returns `(init_vals, log_map, proposal_cov, laplace_cov, neg_hessian, logpost_map, converged, da_loglik)`
+where `proposal_cov = (scale_factor^2 / d) * laplace_cov` and `da_loglik(θ_log)` can be passed
+directly to `run_cpm_pmmh(...; da_loglik=ws.da_loglik)` for exact 2-stage Delayed-Acceptance PMMH.
+"""
+function mascot_laplace_warmstart(
+    bdt::DatedTree,
+    tfgy_fn::Function,
+    init_vals::AbstractVector{<:Real},
+    log_prior_fn::Function;
+    sampleStates::Union{Nothing, AbstractMatrix{<:Real}}=nothing,
+    unobserved_stages::Bool=false,
+    likelihood::Symbol=:MASCOT,
+    finite_sample_F::Bool=true,
+    timeOfOriginBoundaryCondition::Bool=false,
+    maxiters::Int=100,
+    min_eig::Float64=1e-4,
+    scale_factor::Float64=2.38,
+    rtol::Float64=1e-8,
+    atol::Float64=1e-10,
+)
+    d = length(init_vals)
+    x0 = log.(Float64.(init_vals))
+    et = sort!(unique(bdt.heights))
+    ext_list, nah = eventTimes2extant(et, bdt.heights, bdt.parentheight)
+
+    function _ll(x)
+        tf = tfgy_fn(x)
+        ssts = if sampleStates !== nothing
+            sampleStates
+        elseif unobserved_stages
+            _glct_tip_sample_states(tf, bdt.sampleTimes)
+        else
+            nothing
+        end
+        return colik_pik_fgy(
+            bdt, tf;
+            likelihood=likelihood,
+            sampleStates=ssts,
+            finite_sample_F=finite_sample_F,
+            timeOfOriginBoundaryCondition=timeOfOriginBoundaryCondition,
+            rtol=rtol, atol=atol,
+            eventTimes=et, extantAtEvent_list=ext_list, nodesAtHeight=nah,
+        )
+    end
+
+    function _neg_logpost(x)
+        θ = exp.(x)
+        lp = log_prior_fn(θ) + sum(x)
+        isfinite(_primal_val(lp)) || return typeof(lp)(1e12)
+        ll = _ll(x)
+        val = -(ll + lp)
+        return isfinite(_primal_val(val)) ? val : typeof(val)(1e12)
+    end
+
+    function _neg_logpost_grad!(G, x)
+        ForwardDiff.gradient!(G, _neg_logpost, x)
+        return nothing
+    end
+
+    opt = Optim.optimize(
+        _neg_logpost, _neg_logpost_grad!, x0, Optim.LBFGS(),
+        Optim.Options(iterations=maxiters, g_tol=1e-5),
+    )
+    x_map = copy(Optim.minimizer(opt))
+    H_raw = ForwardDiff.hessian(_neg_logpost, x_map)
+    H_sym = Symmetric(0.5 .* (H_raw .+ H_raw'))
+    eig = eigen(H_sym)
+    λ_safe = [isfinite(v) && v > min_eig ? v : min_eig for v in eig.values]
+    Σ_lap = eig.vectors * Diagonal(1.0 ./ λ_safe) * eig.vectors'
+    Σ_lap = 0.5 .* (Σ_lap .+ Σ_lap')
+    prop_cov = (scale_factor * scale_factor / d) .* Σ_lap
+
+    return (
+        init_vals = exp.(x_map),
+        log_map = x_map,
+        proposal_cov = prop_cov,
+        laplace_cov = Σ_lap,
+        neg_hessian = Matrix(H_sym),
+        logpost_map = -Optim.minimum(opt),
+        converged = Optim.converged(opt),
+        da_loglik = x -> Float64(_ll(Float64.(x))),
+    )
+end
+
+function mascot_laplace_warmstart(
+    model::StochasticPhyloModel,
+    tree::PhyloTree,
+    u0,
+    fixed_params::NamedTuple,
+    infer_params::Vector{Symbol},
+    init_vals::AbstractVector{<:Real},
+    log_prior_fn::Function;
+    t0::Real=0.0,
+    tf::Union{Nothing, Real}=nothing,
+    res::Int=200,
+    unobserved_stages::Bool=false,
+    kwargs...,
+)
+    u0_f = u0 isa AbstractVector ? Float64.(u0) : pack_state(model, u0)
+    base_pv = pack_params(model, fixed_params)
+    p_map = Dict{Symbol, Int}(nm => i for (i, nm) in enumerate(model.param_names))
+    infer_idx = [p_map[s] for s in infer_params]
+    demes = String.(model.deme_names)
+    bdt = DatedTree(tree; demes=demes)
+    t_end = isnothing(tf) ? bdt.maxSampleTime : Float64(tf)
+    tspan = (Float64(t0), t_end)
+
+    function tfgy_fn(x)
+        T = promote_type(Float64, eltype(x))
+        pv = T.(base_pv)
+        @inbounds for j in eachindex(infer_idx)
+            pv[infer_idx[j]] = exp(T(x[j]))
+        end
+        return _model_deterministic_tfgy_ad(model, u0_f, pv, tspan; res=res)
+    end
+
+    return mascot_laplace_warmstart(bdt, tfgy_fn, init_vals, log_prior_fn;
+                                    unobserved_stages=unobserved_stages, kwargs...)
 end

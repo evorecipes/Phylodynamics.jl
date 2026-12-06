@@ -624,6 +624,48 @@ end
                              sort_scale=:xref, rng=StableRNG(8425))
         @test isfinite(res_xref.loglik) && 0.0 <= res_xref.diagnostics.resample_frac <= 1.0
         @test isempty(ll_obj.noise.Z_branch)
+
+        # Milestone 3 checks:
+        # (a) Multi-threaded parallel=true RB-PF matches exact LBDP oracle & has zero data races
+        res_par_lls = [run_rb_pf(lbdp_m, t_tr, [5.0], (λ=1.8, μ=0.8, ψ=0.5, χ=0.2);
+                                 Np=256, mode=:exact_jump, parallel=true, rng=StableRNG(8500 + r)).loglik for r in 1:24]
+        ll_tr_ex, _ = lbdp_exact(t_tr; λ=1.8, μ=0.8, ψ=0.5, χ=0.2, n0=5)
+        st_par = _spf_ratio_stats(res_par_lls, ll_tr_ex)
+        @test all(isfinite, res_par_lls)
+        @test isapprox(st_par.mean_ratio, 1.0; atol=max(0.08, 3.5 * st_par.se_ratio))
+
+        # (b) Early-stop Geyer IMPS IAT matches AR(1) theory (1 + phi)/(1 - phi)
+        rng_ar = StableRNG(8510)
+        x_ar = zeros(4000)
+        for i in 2:4000
+            x_ar[i] = 0.6 * x_ar[i - 1] + randn(rng_ar)
+        end
+        iat_ar = integrated_autocorrelation_time(x_ar)
+        @test isapprox(iat_ar, (1.0 + 0.6) / (1.0 - 0.6); rtol=0.25)
+
+        # (c) MASCOT Laplace warm-start on SIR PhyloTree -> finite SPD proposal_cov + da_loglik
+        ws_lap = mascot_laplace_warmstart(
+            sir_m, pt, (S=499.0, I=1.0, R=0.0), (ω=0.0, ψ=0.0, χ=0.05, pop=500.0),
+            [:β, :γ], [1.4, 0.45],
+            θ -> logpdf(LogNormal(log(1.5), 0.5), θ[1]) + logpdf(LogNormal(log(0.4), 0.5), θ[2]);
+            t0=0.0, tf=8.0, res=100, maxiters=60,
+        )
+        @test all(isfinite, ws_lap.init_vals) && all(>(0.0), ws_lap.init_vals)
+        @test size(ws_lap.proposal_cov) == (2, 2) && isposdef(Symmetric(ws_lap.proposal_cov))
+        @test isfinite(ws_lap.da_loglik(ws_lap.log_map))
+
+        # (d) Exact 2-stage Delayed-Acceptance PMMH preserves exact 1D LBDP posterior while skipping Stage-2 evals
+        # Use slightly miscalibrated surrogate (shifted μ=1.0 instead of 0.8) to test exact Stage-2 correction!
+        da_surr = x -> lbdp_exact(t_tr; λ=exp(x[1]), μ=1.0, ψ=0.5, χ=0.2, n0=5)[1]
+        res_da = run_cpm_pmmh(
+            lbdp_m, t_tr, [5.0], (μ=0.8, ψ=0.5, χ=0.2), [:λ], [1.8], prior_λ;
+            n_iter=500, burnin=100, Np=128, ρ=0.90, proposal_sd=0.35,
+            mode=:exact_jump, n_cle_substeps=1, twist_strength=0.5,
+            da_loglik=da_surr, parallel=true, rng=StableRNG(8520),
+        )
+        @test all(isfinite, res_da.loglik_trace)
+        @test res_da.da_stage2_evals < 500
+        @test isapprox(mean(res_da.chain[101:500, 1]), ex_mean; atol=0.45 * ex_sd)
     end
 
 end

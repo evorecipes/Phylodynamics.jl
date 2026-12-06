@@ -615,6 +615,57 @@ resampling buffers, and pre-allocated `DoobGuide` + `FSMarkovGuide` buffers.
 Passing a persistent workspace inside `run_cpm_pmmh` eliminates virtually all
 per-iteration heap allocations and ODE setup overhead.
 """
+struct _RBParticleScratch
+    a_raw::Vector{Float64}
+    a_prop::Vector{Float64}
+    theta_vec::Vector{Float64}
+    A_buf::Matrix{Float64}
+    u_buf::Vector{Float64}
+    ell_buf::Vector{Float64}
+    sum_q_buf::Vector{Float64}
+    sum_q2_buf::Vector{Float64}
+    log_g_buf::Vector{Float64}
+    X_old::Vector{Float64}
+    pb_dp::Vector{Float64}
+    pb_tmp::Vector{Float64}
+    pb_q::Vector{Float64}
+    pb_pref::Matrix{Float64}
+    pb_suf_cdf::Vector{Float64}
+    pade_bufs::NTuple{8, Matrix{Float64}}
+    br_rx::Vector{Int}
+    br_d1::Vector{Int}
+    br_d2::Vector{Int}
+    br_wt::Vector{Float64}
+    br_prop::Vector{Float64}
+end
+
+function _RBParticleScratch(n_sp::Int, m::Int, max_slots::Int, n_rxns::Int, max_br_opts::Int)
+    pm = m >= 3 ? m : 0
+    return _RBParticleScratch(
+        zeros(Float64, n_rxns),
+        zeros(Float64, n_rxns),
+        zeros(Float64, n_rxns),
+        zeros(Float64, m, m),
+        zeros(Float64, m),
+        zeros(Float64, m),
+        zeros(Float64, m),
+        zeros(Float64, m),
+        zeros(Float64, m),
+        zeros(Float64, n_sp),
+        zeros(Float64, max_slots + 1),
+        zeros(Float64, max_slots + 1),
+        zeros(Float64, max_slots),
+        zeros(Float64, max_slots + 1, max_slots),
+        zeros(Float64, max_slots + 1),
+        ntuple(_ -> zeros(Float64, pm, pm), 8),
+        zeros(Int, max_br_opts),
+        zeros(Int, max_br_opts),
+        zeros(Int, max_br_opts),
+        zeros(Float64, max_br_opts),
+        zeros(Float64, max_br_opts),
+    )
+end
+
 mutable struct RBParticleFilterWorkspace
     Np::Int
     n_sp::Int
@@ -662,6 +713,8 @@ mutable struct RBParticleFilterWorkspace
     lg_probs_buf::Matrix{Float64}
     was_cle::Vector{Bool}
     was_cle_new::Vector{Bool}
+    serial_scratch::_RBParticleScratch
+    thread_scratches::Vector{_RBParticleScratch}
 end
 
 function RBParticleFilterWorkspace(
@@ -686,8 +739,7 @@ function RBParticleFilterWorkspace(
         model.can_sample,
         model.can_branch,
     )
-    pm = m >= 3 ? m : 0
-    pade_bufs = ntuple(_ -> zeros(Float64, pm, pm), 8)
+    sc = _RBParticleScratch(n_sp, m, max_slots, n_rxns, max_br_opts)
     return RBParticleFilterWorkspace(
         Np, n_sp, m, n_lin, max_slots, n_ev, n_rxns,
         zeros(Float64, n_sp, Np),
@@ -701,35 +753,28 @@ function RBParticleFilterWorkspace(
         collect(1:Np),
         zeros(Float64, Np),
         zeros(UInt32, Np),
-        zeros(Float64, n_rxns),
-        zeros(Float64, n_rxns),
-        zeros(Float64, n_rxns),
-        zeros(Float64, m, m),
-        zeros(Float64, m),
-        zeros(Float64, m),
-        zeros(Float64, m),
-        zeros(Float64, m),
-        zeros(Float64, m),
-        zeros(Float64, n_sp),
-        zeros(Float64, max_slots + 1),
-        zeros(Float64, max_slots + 1),
-        zeros(Float64, max_slots),
-        zeros(Float64, max_slots + 1, max_slots),
-        zeros(Float64, max_slots + 1),
-        pade_bufs,
+        sc.a_raw, sc.a_prop, sc.theta_vec, sc.A_buf, sc.u_buf, sc.ell_buf,
+        sc.sum_q_buf, sc.sum_q2_buf, sc.log_g_buf, sc.X_old,
+        sc.pb_dp, sc.pb_tmp, sc.pb_q, sc.pb_pref, sc.pb_suf_cdf, sc.pade_bufs,
         tr_rx_indices,
-        zeros(Int, max_br_opts),
-        zeros(Int, max_br_opts),
-        zeros(Int, max_br_opts),
-        zeros(Float64, max_br_opts),
-        zeros(Float64, max_br_opts),
+        sc.br_rx, sc.br_d1, sc.br_d2, sc.br_wt, sc.br_prop,
         zeros(Float64, n_ev),
         dg,
         lg,
         zeros(Float64, m, n_lin),
         fill(false, Np),
         fill(false, Np),
+        sc,
+        _RBParticleScratch[],
     )
+end
+
+function _ensure_thread_scratches!(ws::RBParticleFilterWorkspace, n_chunks::Int)
+    max_br_opts = length(ws.br_rx)
+    while length(ws.thread_scratches) < n_chunks
+        push!(ws.thread_scratches, _RBParticleScratch(ws.n_sp, ws.m, ws.max_slots, ws.n_rxns, max_br_opts))
+    end
+    return ws.thread_scratches
 end
 
 # Zero-allocation scaling-and-squaring diagonal Padé(6,6) matrix exponential R = exp(h * A)
@@ -1488,6 +1533,7 @@ function run_rb_pf(
     sort_resample::Bool=false,
     sort_mode::Symbol=:hilbert,
     sort_scale::Symbol=:minmax,
+    parallel::Bool=false,
     record_ess::Bool=true,
     noise::Union{Nothing, PFNoise}=nothing,
     workspace::Union{Nothing, RBParticleFilterWorkspace}=nothing,
@@ -1534,101 +1580,69 @@ function run_rb_pf(
         model, tree, u0_f, pvec, ws, dg, lg, noise, rng,
         Np, mode, hybrid_threshold, twist_strength, dt_max,
         n_cle_substeps, resample_threshold, resample_events,
-        sort_resample, sort_mode, sort_scale, record_ess, t_start,
+        sort_resample, sort_mode, sort_scale, parallel, record_ess, t_start,
     )
 end
 
-function _run_rb_pf_core(
+function _propagate_particle_chunk!(
+    p_lo::Int,
+    p_hi::Int,
+    ev_i::Int,
+    ev::MGPEvent,
     model::StochasticPhyloModel,
-    tree::MGPTree,
-    u0_f::Vector{Float64},
     pvec::Vector{Float64},
-    ws::RBParticleFilterWorkspace,
+    X_arr::Matrix{Float64},
+    Q_arr::Array{Float64, 3},
+    logw::Vector{Float64},
+    was_cle::Vector{Bool},
+    tr_rx_indices::Vector{Int},
+    uninf_idx::Int,
     dg::DG,
     lg::LG,
     noise::NZ,
+    has_z_branch::Bool,
+    sc::_RBParticleScratch,
     rng::RNG,
-    Np::Int,
     mode::Symbol,
     hybrid_threshold::Float64,
     twist_strength::Float64,
     dt_max::Float64,
     n_cle_substeps::Int,
-    resample_threshold::Float64,
-    resample_events::RE,
-    sort_resample::Bool,
-    sort_mode::Symbol,
-    sort_scale::Symbol,
-    record_ess::Bool,
-    t_start::UInt64,
-) where {DG, LG, NZ, RE, RNG<:AbstractRNG}
+) where {DG, LG, NZ, RNG<:AbstractRNG}
     n_sp = model.n_species
     m = model.n_demes
     inf_idx = model.infected_idx
     rxns = model.reactions
     n_rxns = length(rxns)
-    n_ev = length(tree.events)
-
-    tr_rx_indices = ws.tr_rx_indices
     n_tr_rx = length(tr_rx_indices)
     tr_rx_idx = n_tr_rx >= 1 ? tr_rx_indices[1] : 0
 
-    X_arr = ws.X_arr
-    X_new = ws.X_new
-    Q_arr = ws.Q_arr
-    Q_new = ws.Q_new
-    logw = ws.logw
-    w = ws.w
-    w_sorted = ws.w_sorted
-    anc = ws.anc
-    ord = ws.ord
-    sort_keys = ws.sort_keys
-    sort_keys_u32 = ws.sort_keys_u32
-    a_raw = ws.a_raw
-    a_prop = ws.a_prop
-    theta_vec = ws.theta_vec
-    A_buf = ws.A_buf
-    u_buf = ws.u_buf
-    ell_buf = ws.ell_buf
-    sum_q_buf = ws.sum_q_buf
-    sum_q2_buf = ws.sum_q2_buf
-    log_g_buf = ws.log_g_buf
-    X_old = ws.X_old
-    pb_dp = ws.pb_dp
-    pb_tmp = ws.pb_tmp
-    pb_q = ws.pb_q
-    pb_pref = ws.pb_pref
-    pb_suf_cdf = ws.pb_suf_cdf
-    pade_bufs = ws.pade_bufs
-    br_rx = ws.br_rx
-    br_d1 = ws.br_d1
-    br_d2 = ws.br_d2
-    br_wt = ws.br_wt
-    br_prop = ws.br_prop
-    ess_trace = ws.ess_trace
-    was_cle = ws.was_cle
-    was_cle_new = ws.was_cle_new
-    has_z_branch = !isnothing(noise) && !isempty(noise.Z_branch)
+    a_raw = sc.a_raw
+    a_prop = sc.a_prop
+    theta_vec = sc.theta_vec
+    A_buf = sc.A_buf
+    u_buf = sc.u_buf
+    ell_buf = sc.ell_buf
+    sum_q_buf = sc.sum_q_buf
+    sum_q2_buf = sc.sum_q2_buf
+    log_g_buf = sc.log_g_buf
+    X_old = sc.X_old
+    pb_dp = sc.pb_dp
+    pb_tmp = sc.pb_tmp
+    pb_q = sc.pb_q
+    pb_pref = sc.pb_pref
+    pb_suf_cdf = sc.pb_suf_cdf
+    pade_bufs = sc.pade_bufs
+    br_rx = sc.br_rx
+    br_d1 = sc.br_d1
+    br_d2 = sc.br_d2
+    br_wt = sc.br_wt
+    br_prop = sc.br_prop
 
-    uninf_idx = 0
-    for si in 1:n_sp
-        if !(si in inf_idx)
-            uninf_idx = si
-            break
-        end
-    end
+    active_slots = ev.active_slots
+    n_act = length(active_slots)
+    dt = ev.tend - ev.tbeg
 
-    # Initialize particles in-place (zero allocations!)
-    @inbounds for p in 1:Np
-        for i in 1:n_sp
-            X_arr[i, p] = u0_f[i]
-        end
-        logw[p] = 0.0
-        was_cle[p] = false
-    end
-    fill!(Q_arr, 0.0)
-
-    total_ll = 0.0
     total_deaths = 0
     n_deaths_root = 0
     n_deaths_branch = 0
@@ -1636,15 +1650,8 @@ function _run_rb_pf_core(
     n_deaths_interval = 0
     n_hybrid_handoffs = 0
     n_cle_clips = 0
-    n_resamples = 0
-    n_ess_recorded = 0
 
-    for (ev_i, ev) in enumerate(tree.events)
-        active_slots = ev.active_slots
-        n_act = length(active_slots)
-        dt = ev.tend - ev.tbeg
-
-        @inbounds for p in 1:Np
+    @inbounds for p in p_lo:p_hi
             if !isfinite(logw[p])
                 continue
             end
@@ -2353,6 +2360,131 @@ function _run_rb_pf_core(
                 logw[p] = -Inf
                 total_deaths += 1
             end
+        end
+    return (total_deaths, n_deaths_root, n_deaths_branch, n_deaths_sample, n_deaths_interval, n_hybrid_handoffs, n_cle_clips)
+end
+
+function _run_rb_pf_core(
+    model::StochasticPhyloModel,
+    tree::MGPTree,
+    u0_f::Vector{Float64},
+    pvec::Vector{Float64},
+    ws::RBParticleFilterWorkspace,
+    dg::DG,
+    lg::LG,
+    noise::NZ,
+    rng::RNG,
+    Np::Int,
+    mode::Symbol,
+    hybrid_threshold::Float64,
+    twist_strength::Float64,
+    dt_max::Float64,
+    n_cle_substeps::Int,
+    resample_threshold::Float64,
+    resample_events::RE,
+    sort_resample::Bool,
+    sort_mode::Symbol,
+    sort_scale::Symbol,
+    parallel::Bool,
+    record_ess::Bool,
+    t_start::UInt64,
+) where {DG, LG, NZ, RE, RNG<:AbstractRNG}
+    n_sp = model.n_species
+    m = model.n_demes
+    inf_idx = model.infected_idx
+    n_ev = length(tree.events)
+    tr_rx_indices = ws.tr_rx_indices
+
+    X_arr = ws.X_arr
+    X_new = ws.X_new
+    Q_arr = ws.Q_arr
+    Q_new = ws.Q_new
+    logw = ws.logw
+    w = ws.w
+    w_sorted = ws.w_sorted
+    anc = ws.anc
+    ord = ws.ord
+    sort_keys = ws.sort_keys
+    sort_keys_u32 = ws.sort_keys_u32
+    ess_trace = ws.ess_trace
+    was_cle = ws.was_cle
+    was_cle_new = ws.was_cle_new
+    has_z_branch = !isnothing(noise) && !isempty(noise.Z_branch)
+
+    uninf_idx = 0
+    for si in 1:n_sp
+        if !(si in inf_idx)
+            uninf_idx = si
+            break
+        end
+    end
+
+    @inbounds for p in 1:Np
+        for i in 1:n_sp
+            X_arr[i, p] = u0_f[i]
+        end
+        logw[p] = 0.0
+        was_cle[p] = false
+    end
+    fill!(Q_arr, 0.0)
+
+    use_par = parallel && Threads.nthreads() > 1 && Np >= 8
+    n_chunks = use_par ? min(Threads.nthreads(), Np) : 1
+    chunk_scratches = use_par ? _ensure_thread_scratches!(ws, n_chunks) : nothing
+    chunk_rngs = use_par ? [StableRNG(rand(rng, UInt64)) for _ in 1:n_chunks] : nothing
+    chunk_stats = use_par ? Vector{NTuple{7, Int}}(undef, n_chunks) : nothing
+
+    total_ll = 0.0
+    total_deaths = 0
+    n_deaths_root = 0
+    n_deaths_branch = 0
+    n_deaths_sample = 0
+    n_deaths_interval = 0
+    n_hybrid_handoffs = 0
+    n_cle_clips = 0
+    n_resamples = 0
+    n_ess_recorded = 0
+
+    for (ev_i, ev) in enumerate(tree.events)
+        active_slots = ev.active_slots
+        n_act = length(active_slots)
+
+        if use_par
+            base_sz, rem_sz = divrem(Np, n_chunks)
+            Threads.@threads :static for ci in 1:n_chunks
+                p_lo = (ci - 1) * base_sz + min(ci - 1, rem_sz) + 1
+                p_hi = p_lo + base_sz + (ci <= rem_sz ? 1 : 0) - 1
+                chunk_stats[ci] = _propagate_particle_chunk!(
+                    p_lo, p_hi, ev_i, ev, model, pvec, X_arr, Q_arr, logw, was_cle,
+                    tr_rx_indices, uninf_idx, dg, lg, noise, has_z_branch,
+                    chunk_scratches[ci], chunk_rngs[ci],
+                    mode, hybrid_threshold, twist_strength, dt_max, n_cle_substeps,
+                )
+            end
+            for ci in 1:n_chunks
+                d_t, d_r, d_b, d_s, d_i, n_ho, n_cl = chunk_stats[ci]
+                total_deaths += d_t
+                n_deaths_root += d_r
+                n_deaths_branch += d_b
+                n_deaths_sample += d_s
+                n_deaths_interval += d_i
+                n_hybrid_handoffs += n_ho
+                n_cle_clips += n_cl
+            end
+        else
+            d_t, d_r, d_b, d_s, d_i, n_ho, n_cl = _propagate_particle_chunk!(
+                1, Np, ev_i, ev, model, pvec, X_arr, Q_arr, logw, was_cle,
+                tr_rx_indices, uninf_idx, dg, lg, noise, has_z_branch,
+                ws.serial_scratch, rng,
+                mode, hybrid_threshold, twist_strength, dt_max, n_cle_substeps,
+            )
+            total_deaths += d_t
+            n_deaths_root += d_r
+            n_deaths_branch += d_b
+            n_deaths_sample += d_s
+            n_deaths_interval += d_i
+            n_hybrid_handoffs += n_ho
+            n_cle_clips += n_cl
         end
 
         lse = _pf_logsumexp(logw)

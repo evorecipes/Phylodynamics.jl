@@ -238,7 +238,8 @@ export PhyloTree,
        StochasticPhyloLogLik,
        integrated_autocorrelation_time,
        split_rhat,
-       run_cpm_pmmh
+       run_cpm_pmmh,
+       mascot_laplace_warmstart
 
 include("types_and_trees.jl")
 include("coalescent_base.jl")

@@ -281,6 +281,31 @@ Zero-allocation mass-action propensity evaluation.
     return max(0.0, rate * prod_val)
 end
 
+@inline function eval_propensity(rx::CompiledReaction, X::AbstractVector{T1}, p::AbstractVector{T2}) where {T1<:Real, T2<:Real}
+    T = promote_type(Float64, T1, T2)
+    rate = rx.rate_param_idx > 0 ? T(p[rx.rate_param_idx]) * T(rx.rate_scale) : T(rx.rate_scale)
+    if rx.div_pop
+        pop = T(p[rx.pop_param_idx])
+        _primal_val(pop) > 0.0 || return zero(T)
+        rate /= pop
+    end
+    prod_val = one(T)
+    @inbounds for j in eachindex(rx.reactant_idx)
+        xj = T(X[rx.reactant_idx[j]])
+        _primal_val(xj) > 0.0 || return zero(T)
+        st = rx.reactant_stoich[j]
+        if st == 1
+            prod_val *= xj
+        elseif st == 2
+            prod_val *= xj * max(zero(T), xj - one(T)) * T(0.5)
+        else
+            prod_val *= xj^st
+        end
+    end
+    val = rate * prod_val
+    return _primal_val(val) > 0.0 ? val : zero(T)
+end
+
 """
     solve_deterministic_reference(model, u0, pvec, tspan)
 
