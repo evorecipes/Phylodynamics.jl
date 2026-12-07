@@ -1151,6 +1151,71 @@ end
         )
         @test isfinite(ll_t0_crn([log(1.2), log(0.5)]))
         @test isfinite(ll_t0_crn([log(1.2), log(1.5)]))
+
+        # 8. Exact m==2 cross-deme transmission DP & balanced CLE marginal operator (zero q_I inflation)
+        seir_dp = make_seir_model(; destruct_to_R=true)
+        rx_tr_dp = seir_dp.reactions[1] # I -> E + I (src=2, dst=1)
+        q0_dp = [0.2 0.7 0.4 0.85 0.15; 0.8 0.3 0.6 0.15 0.85]
+        for (E_post, I_val) in [(2.0, 3.0), (3.0, 4.0), (4.0, 4.0), (8.0, 10.0)]
+            n_l = 5
+            W_bf = 0.0
+            post_bf = zeros(2, n_l)
+            for mask in 0:((1 << n_l) - 1)
+                p_c = 1.0; lE = 0; lI = 0
+                for j in 1:n_l
+                    if ((mask >> (j - 1)) & 1) == 1
+                        p_c *= q0_dp[2, j]; lI += 1
+                    else
+                        p_c *= q0_dp[1, j]; lE += 1
+                    end
+                end
+                if lE <= E_post - 1 && lI <= I_val
+                    w_off = p_c * (E_post - lE) / E_post
+                    W_bf += w_off
+                    for j in 1:n_l
+                        post_bf[((mask >> (j - 1)) & 1) == 1 ? 2 : 1, j] += w_off
+                    end
+                end
+                if lE + 1 <= E_post && lI <= I_val && lI >= 1
+                    w_each = p_c * (I_val - (lI - 1)) / (E_post * I_val)
+                    for k in 1:n_l
+                        if ((mask >> (k - 1)) & 1) == 1
+                            W_bf += w_each
+                            for j in 1:n_l
+                                post_bf[(j == k) ? 1 : (((mask >> (j - 1)) & 1) == 1 ? 2 : 1), j] += w_each
+                            end
+                        end
+                    end
+                end
+            end
+            Q_dp = copy(q0_dp)
+            X_dp = [10.0, I_val, E_post, 0.0]
+            ll_dp = Phylodynamics._rb_apply_discrete_jump!(
+                Q_dp, rx_tr_dp, X_dp, seir_dp.infected_idx, collect(1:n_l), 2,
+                zeros(n_l + 1), zeros(n_l + 1), zeros(n_l), zeros(n_l + 1, n_l), zeros(n_l + 1), zeros(n_l + 1),
+            )
+            if W_bf == 0.0
+                @test !isfinite(ll_dp)
+            else
+                post_bf ./= W_bf
+                @test isapprox(ll_dp, log(W_bf); atol=1e-13)
+                @test isapprox(Q_dp, post_bf; atol=1e-13)
+            end
+        end
+        # Balanced CLE marginal operator: starting at uniform Q=[0.5; 0.5] under balanced rates
+        # (a_tr/(E+1) == a_mig/(I+1)) must keep Q=[0.5; 0.5] invariant (no artificial q_I inflation!)
+        Q_bal = fill(0.5, 2, 10)
+        A_bal = zeros(2, 2); u_bal = zeros(2)
+        X_bal = [500.0, 100.0, 50.0, 0.0] # S=500, I=100, E=50
+        p_bal = pack_params(seir_dp, (β=1.0, σ=1.0, γ=0.0, ω=0.0, ψ=0.0, χ=0.0, pop=650.0))
+        # Choose a_vec with a_tr/(E+1) == a_mig/(I+1) = 1.0 -> a_tr = 51.0, a_mig = 101.0
+        a_bal = [51.0, 101.0, 0.0, 0.0]
+        ll_bal = Phylodynamics._rb_cle_lineage_step!(Q_bal, A_bal, u_bal, seir_dp, X_bal, a_bal, p_bal, collect(1:10), 0.1)
+        @test isfinite(ll_bal)
+        @test maximum(abs.(Q_bal .- 0.5)) < 1e-13
+        # Exact pair non-coalescence hazard matches -h * a_tr * pairs_I / ((E+1)*I) to O(h^2)
+        pairs_bal = 10.0 * 9.0 * 0.25
+        @test isapprox(ll_bal, -0.1 * 51.0 * pairs_bal / (51.0 * 100.0); atol=1e-4)
     end
 
 end

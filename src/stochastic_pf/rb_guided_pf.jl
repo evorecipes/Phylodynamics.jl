@@ -665,6 +665,7 @@ struct _RBParticleScratch
     pb_q::Vector{Float64}
     pb_pref::Matrix{Float64}
     pb_suf_cdf::Vector{Float64}
+    pb_suf_w2::Vector{Float64}
     pade_bufs::NTuple{8, Matrix{Float64}}
     br_rx::Vector{Int}
     br_d1::Vector{Int}
@@ -690,6 +691,7 @@ function _RBParticleScratch(n_sp::Int, m::Int, max_slots::Int, n_rxns::Int, max_
         zeros(Float64, max_slots + 1),
         zeros(Float64, max_slots),
         zeros(Float64, max_slots + 1, max_slots),
+        zeros(Float64, max_slots + 1),
         zeros(Float64, max_slots + 1),
         ntuple(_ -> zeros(Float64, pm, pm), 8),
         zeros(Int, max_br_opts),
@@ -734,6 +736,7 @@ mutable struct RBParticleFilterWorkspace
     pb_q::Vector{Float64}
     pb_pref::Matrix{Float64}
     pb_suf_cdf::Vector{Float64}
+    pb_suf_w2::Vector{Float64}
     pade_bufs::NTuple{8, Matrix{Float64}}
     tr_rx_indices::Vector{Int}
     br_rx::Vector{Int}
@@ -795,7 +798,7 @@ function RBParticleFilterWorkspace(
         zeros(UInt32, Np),
         sc.a_raw, sc.a_prop, sc.theta_vec, sc.A_buf, sc.u_buf, sc.ell_buf,
         sc.sum_q_buf, sc.sum_q2_buf, sc.log_g_buf, sc.X_old,
-        sc.pb_dp, sc.pb_tmp, sc.pb_q, sc.pb_pref, sc.pb_suf_cdf, sc.pade_bufs,
+        sc.pb_dp, sc.pb_tmp, sc.pb_q, sc.pb_pref, sc.pb_suf_cdf, sc.pb_suf_w2, sc.pade_bufs,
         tr_rx_indices,
         sc.br_rx, sc.br_d1, sc.br_d2, sc.br_wt, sc.br_prop,
         zeros(Float64, n_ev),
@@ -1205,6 +1208,7 @@ function _rb_apply_discrete_jump!(
     pb_q::Vector{Float64},
     pb_pref::Union{Nothing, Matrix{Float64}}=nothing,
     pb_suf_cdf::Union{Nothing, Vector{Float64}}=nothing,
+    pb_suf_w2::Union{Nothing, Vector{Float64}}=nothing,
 )::Float64
     n_act = length(alllins)
     n_act == 0 && return 0.0
@@ -1267,33 +1271,161 @@ function _rb_apply_discrete_jump!(
             Q[ks, lid] = us * inv_t
             return log(tot)
         else
-            w_off = max(0.0, (nd - ℓd) / nd)
-            sum_swap = 0.0
+            nd_cap = floor(Int, nd + 1e-9)
+            ns_cap = floor(Int, ns + 1e-9)
+            (nd_cap >= 1 && ns_cap >= 1) || return -Inf
+
+            # Exact O(n_act * cap) zero-allocation product-measure DP for m == 2 whenever
+            # destination (nd_cap < n_act) or source (ns_cap < n_act) capacity binds!
+            # Enforces BOTH L_d <= nd_cap - 1 (so L_d+ <= nd_cap) AND L_s <= ns_cap,
+            # matching brute-force 2^{n_act} enumeration to machine precision.
+            if m == 2 && (nd_cap < n_act || ns_cap < n_act) && !isnothing(pb_pref) && !isnothing(pb_suf_cdf) && !isnothing(pb_suf_w2)
+                (nd_cap + ns_cap >= n_act) || return -Inf
+                cap_hi = min(n_act - 1, ns_cap)
+                c_lo = max(0, n_act - nd_cap + 1)
+
+                @inbounds for j in 1:n_act
+                    pb_q[j] = clamp(Q[ks, alllins[j]], 0.0, 1.0)
+                end
+                @inbounds for c in 1:(cap_hi + 1)
+                    pb_dp[c] = 0.0
+                end
+                @inbounds pb_dp[1] = 1.0
+                @inbounds for j in 1:n_act
+                    for c in 1:(cap_hi + 1)
+                        pb_pref[c, j] = pb_dp[c]
+                    end
+                    q_j = pb_q[j]
+                    omq = 1.0 - q_j
+                    for c in (cap_hi + 1):-1:2
+                        pb_dp[c] = pb_dp[c] * omq + pb_dp[c - 1] * q_j
+                    end
+                    pb_dp[1] *= omq
+                end
+
+                @inbounds for c in 1:(cap_hi + 1)
+                    pb_tmp[c] = 0.0
+                end
+                @inbounds pb_tmp[1] = 1.0
+
+                W_tot_ex = 0.0
+                inv_nd = 1.0 / nd
+                inv_ndns = 1.0 / (nd * ns)
+                L_d = c_lo
+                U_d = cap_hi
+                L_s = max(0, c_lo - 1)
+                U_s = min(cap_hi, ns_cap - 1)
+                @inbounds for j in n_act:-1:1
+                    acc_f = 0.0
+                    acc_g = 0.0
+                    acc_h = 0.0
+                    for c in 0:cap_hi
+                        pc = pb_tmp[c + 1]
+                        acc_f += pc
+                        acc_g += c * pc
+                        acc_h += (c * c) * pc
+                        pb_suf_cdf[c + 1] = acc_f
+                        pb_dp[c + 1] = acc_g
+                        pb_suf_w2[c + 1] = acc_h
+                    end
+
+                    qs = pb_q[j]
+                    qd = 1.0 - qs
+                    lid = alllins[j]
+
+                    # Interval for j starting in kd (L_s = c in [L_d, U_d])
+                    m0_d = 0.0; m1_d = 0.0; m2_d = 0.0
+                    if L_d <= U_d
+                        for a in 0:U_d
+                            pa = pb_pref[a + 1, j]
+                            pa == 0.0 && continue
+                            b_hi = U_d - a
+                            b_lo = L_d - a
+                            df = pb_suf_cdf[b_hi + 1] - (b_lo > 0 ? pb_suf_cdf[b_lo] : 0.0)
+                            dg = pb_dp[b_hi + 1] - (b_lo > 0 ? pb_dp[b_lo] : 0.0)
+                            dh = pb_suf_w2[b_hi + 1] - (b_lo > 0 ? pb_suf_w2[b_lo] : 0.0)
+                            m0_d += pa * df
+                            m1_d += pa * (a * df + dg)
+                            m2_d += pa * ((a * a) * df + (2.0 * a) * dg + dh)
+                        end
+                    end
+                    # Interval for j starting in ks (L_s = c + 1, c in [L_s, U_s])
+                    m0_s = 0.0; m1_s = 0.0; m2_s = 0.0
+                    if L_s <= U_s
+                        for a in 0:U_s
+                            pa = pb_pref[a + 1, j]
+                            pa == 0.0 && continue
+                            b_hi = U_s - a
+                            b_lo = L_s - a
+                            df = pb_suf_cdf[b_hi + 1] - (b_lo > 0 ? pb_suf_cdf[b_lo] : 0.0)
+                            dg = pb_dp[b_hi + 1] - (b_lo > 0 ? pb_dp[b_lo] : 0.0)
+                            dh = pb_suf_w2[b_hi + 1] - (b_lo > 0 ? pb_suf_w2[b_lo] : 0.0)
+                            m0_s += pa * df
+                            m1_s += pa * (a * df + dg)
+                            m2_s += pa * ((a * a) * df + (2.0 * a) * dg + dh)
+                        end
+                    end
+
+                    new_d = max(0.0,
+                        qd * (((nd - n_act) * m0_d + m1_d) * inv_nd + ((ns + 1.0) * m1_d - m2_d) * inv_ndns) +
+                        qs * ((ns * m0_s - m1_s) * inv_ndns))
+                    new_s = max(0.0,
+                        qs * (((nd - n_act + 1.0) * m0_s + m1_s) * inv_nd + (ns * m1_s - m2_s) * inv_ndns))
+
+                    s_col = new_d + new_s
+                    if j == n_act
+                        W_tot_ex = s_col
+                        W_tot_ex > 0.0 || return -Inf
+                    end
+                    if s_col > 0.0
+                        inv_c = 1.0 / s_col
+                        Q[kd, lid] = new_d * inv_c
+                        Q[ks, lid] = new_s * inv_c
+                    end
+
+                    omq = 1.0 - qs
+                    for c in (cap_hi + 1):-1:2
+                        pb_tmp[c] = pb_tmp[c] * omq + pb_tmp[c - 1] * qs
+                    end
+                    pb_tmp[1] *= omq
+                end
+                return log(W_tot_ex)
+            end
+
+            # Exact O(n_act) unconstrained product-measure update (separating other-lineage swap
+            # weight when j ∈ ks vs j ∉ ks so Q[ks, lid] is not inflated by missing 1/ns exclusion!)
+            sum_qs2 = 0.0
             @inbounds for j in 1:n_act
                 qs = Q[ks, alllins[j]]
-                ℓs_other = max(0.0, ℓs - qs)
-                sum_swap += qs * max(0.0, ns - ℓs_other) / (nd * ns)
+                sum_qs2 += qs * qs
             end
+            pairs_s = max(0.0, ℓs * ℓs - sum_qs2)
+            w_off = max(0.0, (nd - ℓd) / nd)
+            sum_swap = max(0.0, (ns * ℓs - pairs_s) / (nd * ns))
             W_tot = w_off + sum_swap
             W_tot > 0.0 || return -Inf
 
+            inv_nd = 1.0 / nd
+            inv_ndns = 1.0 / (nd * ns)
             @inbounds for j in 1:n_act
                 lid = alllins[j]
                 qd = Q[kd, lid]
                 qs = Q[ks, lid]
                 ℓs_other = max(0.0, ℓs - qs)
-                w_sw_j = qs * max(0.0, ns - ℓs_other) / (nd * ns)
+                pairs_other = max(0.0, ℓs_other * ℓs_other - (sum_qs2 - qs * qs))
+                w_sw_j = qs * max(0.0, ns - ℓs_other) * inv_ndns
                 ℓd_other = max(0.0, ℓd - qd)
-                fac_d = max(0.0, (nd - 1.0 - ℓd_other) / nd)
-                fac_not_d = max(0.0, (nd - ℓd_other) / nd)
-                w_other_swaps = max(0.0, sum_swap - w_sw_j)
+                fac_d = max(0.0, (nd - 1.0 - ℓd_other) * inv_nd)
+                fac_not_d = max(0.0, (nd - ℓd_other) * inv_nd)
+                w_sw_not_s = max(0.0, (ns * ℓs_other - pairs_other) * inv_ndns)
+                w_sw_in_s = max(0.0, ((ns - 1.0) * ℓs_other - pairs_other) * inv_ndns)
 
-                new_d = qd * (fac_d + w_other_swaps) + w_sw_j
-                new_s = qs * (fac_not_d + w_other_swaps)
+                new_d = qd * (fac_d + w_sw_not_s) + w_sw_j
+                new_s = qs * (fac_not_d + w_sw_in_s)
                 s_col = new_d + new_s
                 for d in 1:m
                     if d != kd && d != ks
-                        val = Q[d, lid] * (fac_not_d + w_other_swaps)
+                        val = Q[d, lid] * (fac_not_d + w_sw_not_s)
                         Q[d, lid] = val
                         s_col += val
                     end
@@ -1746,13 +1878,16 @@ function _rb_cle_lineage_step!(
                 end
                 pairs_s = max(0.0, sq * sq - sq2)
             end
-            # Non-coalescence factor (1 - pairs_s / (ℓ_s * n_s)) inside A_buf[kd, ks] reproduces BOTH
-            # the exact cross-deme compensator (ℓ_s - ℓ_d)/n_d - pairs_s/(n_d * n_s) AND the exact
-            # per-lineage transition rate (1 - (ℓ_s - q_s)/n_s) into kd!
+            # Exact marginal non-coalescence operator: throttling A[kd, ks] by α_eff = 1 - pairs_s/(ℓ_s * n_s)
+            # AND penalizing A[ks, ks] by -rate_d * (1 - α_eff) preserves the exact marginal (E, I) balance
+            # (with eigenvector (1, 1) and zero artificial q_I inflation), while adding back +h*ar*pairs_s/(nd*ns)
+            # prevents double-counting the pairwise non-coalescence hazard across both members of each pair.
             α_eff = sq > 1e-12 ? max(0.0, 1.0 - pairs_s / (sq * ns)) : 1.0
             rate_d = ar / nd
             A_buf[kd, kd] -= rate_d
             A_buf[kd, ks] += rate_d * α_eff
+            A_buf[ks, ks] -= rate_d * (1.0 - α_eff)
+            ll += h * ar * pairs_s / (nd * ns)
         elseif rx.role == ROLE_TRANSMISSION && rx.same_deme
             ks = rx.src_deme
             ns = max(1.0, X[inf_idx[ks]])
@@ -2073,6 +2208,7 @@ function _propagate_particle_chunk!(
     pb_q = sc.pb_q
     pb_pref = sc.pb_pref
     pb_suf_cdf = sc.pb_suf_cdf
+    pb_suf_w2 = sc.pb_suf_w2
     pade_bufs = sc.pade_bufs
     br_rx = sc.br_rx
     br_d1 = sc.br_d1
@@ -2783,7 +2919,7 @@ function _propagate_particle_chunk!(
                                 if in_case && !isnothing(case_data) && rx.role == case_data.count_role
                                     flux_arr[p] += 1.0
                                 end
-                                j_ll = _rb_apply_discrete_jump!(Q, rx, X, inf_idx, active_slots, m, pb_dp, pb_tmp, pb_q, pb_pref, pb_suf_cdf)
+                                j_ll = _rb_apply_discrete_jump!(Q, rx, X, inf_idx, active_slots, m, pb_dp, pb_tmp, pb_q, pb_pref, pb_suf_cdf, pb_suf_w2)
                                 if isfinite(j_ll)
                                     ll_inc += j_ll
                                     if m > 1 && rx.role != ROLE_DEMOGRAPHIC
@@ -2860,7 +2996,7 @@ function _propagate_particle_chunk!(
                                     if in_case && !isnothing(case_data) && rx.role == case_data.count_role
                                         flux_arr[p] += 1.0
                                     end
-                                    j_ll = _rb_apply_discrete_jump!(Q, rx, X, inf_idx, active_slots, m, pb_dp, pb_tmp, pb_q, pb_pref, pb_suf_cdf)
+                                    j_ll = _rb_apply_discrete_jump!(Q, rx, X, inf_idx, active_slots, m, pb_dp, pb_tmp, pb_q, pb_pref, pb_suf_cdf, pb_suf_w2)
                                     if isfinite(j_ll)
                                         ll_inc += j_ll
                                         if m > 1 && rx.role != ROLE_DEMOGRAPHIC
