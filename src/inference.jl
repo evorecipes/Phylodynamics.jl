@@ -233,16 +233,49 @@ function _expected_branch_jumps_2state(q12::Float64, q21::Float64, t::Float64, s
     return (int_12 / p_ab, int_21 / p_ab)
 end
 
-"""
-    fit_mk2_ml(tree::PhyloTree; n_maps::Int=100, rng=Random.default_rng())
+function _resolve_mk2_root_prior(root_prior, q12::Float64, q21::Float64)::Tuple{Float64,Float64}
+    if root_prior isa Tuple
+        p1 = Float64(root_prior[1]); p2 = Float64(root_prior[2])
+        s = p1 + p2
+        return s > 0.0 ? (p1 / s, p2 / s) : (0.5, 0.5)
+    elseif root_prior === :fixed1
+        return (1.0, 0.0)
+    elseif root_prior === :fixed2
+        return (0.0, 1.0)
+    elseif root_prior === :flat
+        return (0.5, 0.5)
+    elseif root_prior === :stationary
+        s = q12 + q21
+        return s > 1e-15 ? (q21 / s, q12 / s) : (0.5, 0.5)
+    else
+        throw(ArgumentError("Unknown root_prior=$root_prior; use :fixed1, :fixed2, :flat, :stationary, or (p1, p2)"))
+    end
+end
 
-Fit both the **1-rate unidirectional Mk2 model** (`q12 = q, q21 = 0`, root in state 1)
-and the **2-rate bidirectional Mk2 model** (`q12 > 0, q21 >= 0`) via exact Felsenstein
-pruning, and perform conditional stochastic character mapping (`n_maps` replicates)
-to compute expected jump counts (`J_ml_unidir`, `J_ml_bidir_12`, `J_ml_bidir_21`, `J_ml_bidir_tot`)
-and jump time distributions along the phylogeny.
 """
-function fit_mk2_ml(tree_in::PhyloTree; n_maps::Int = 100, rng::AbstractRNG = Random.default_rng())
+    fit_mk2_ml(tree::PhyloTree; n_maps::Int=100, root_prior=:fixed1, unconstrained::Bool=false,
+               max_q::Real=100.0, rng=Random.default_rng())
+
+Fit both the **1-rate unidirectional Mk2 model** (`q12 = q, q21 = 0`) and the **2-rate
+bidirectional Mk2 model** (`q12 > 0, q21 >= 0`) via exact Felsenstein pruning, and compute
+exact conditional expected jump counts (`J_ml_unidir`, `J_ml_bidir_12`, `J_ml_bidir_21`,
+`J_ml_bidir_tot`), posterior root probabilities (`root_prob`), and the boundary likelihood
+ratio test (`LRT_bidir`, `pval_bidir = 0.5 * ccdf(Chisq(1), LRT_bidir)`).
+
+Keyword arguments:
+- `root_prior`: `:fixed1` (reservoir root `(1,0)`, default), `:flat` (`(0.5,0.5)`),
+  `:stationary` (`(q21/(q12+q21), q12/(q12+q21))`), `:fixed2`, or an explicit `(p1, p2)` tuple.
+- `unconstrained`: if `true`, fits the true unconstrained bidirectional MLE over `[1e-6, max_q]`
+  without legacy assortativity gating (`ch.r > 0`) or LRT pre-thresholding (`2*Δℓ > 2.71`).
+"""
+function fit_mk2_ml(
+    tree_in::PhyloTree;
+    n_maps::Int = 100,
+    root_prior::Union{Symbol,Tuple{Real,Real}} = :fixed1,
+    unconstrained::Bool = false,
+    max_q::Real = 100.0,
+    rng::AbstractRNG = Random.default_rng()
+)
     bt = collapse_singletons(tree_in)
     n_tips = ntips(bt)
     n_tot = ntotal_nodes(bt)
@@ -255,20 +288,22 @@ function fit_mk2_ml(tree_in::PhyloTree; n_maps::Int = 100, rng::AbstractRNG = Ra
     end
     p_edges = postorder_edges(bt)
 
-    # 1. Fit Unidirectional 1-rate Mk2 (q12 = q, q21 = 0, root fixed at state 1)
+    # 1. Fit Unidirectional 1-rate Mk2 (q12 = q, q21 = 0)
+    # Note: under :flat, pi_uni = (0.5, 0.5) ensures strict nesting M_uni ⊂ M_bi.
+    # Under :stationary, q21 -> 0+ degenerates pi1 -> 0, so we anchor uni null at (1.0, 0.0).
+    uni_prior = root_prior === :stationary ? (1.0, 0.0) : _resolve_mk2_root_prior(root_prior, 1.0, 0.0)
+    hi_log_q_uni = log(max(50.0, Float64(max_q)))
     res_uni = optimize(
         lq -> begin
-            ll = _mk2_pruning_ll(bt, post_nodes, children_map, edge_bl_map, exp(lq), 0.0; root_prior=(1.0, 0.0))
+            ll = _mk2_pruning_ll(bt, post_nodes, children_map, edge_bl_map, exp(lq), 0.0; root_prior=uni_prior)
             isfinite(ll) ? -ll : 1e12
         end,
-        log(1e-5), log(50.0)
+        log(1e-6), hi_log_q_uni
     )
     q_uni = exp(Optim.minimizer(res_uni))
     ll_uni = -Optim.minimum(res_uni)
 
     # Under unidirectional 1->2 model, any internal node with a state-1 descendant MUST be in state 1!
-    # Therefore, the exact conditional expectation of 1->2 jumps under unidirectional Mk2 is J_pars_1to2,
-    # and we also sample exact jump times along the transition branches:
     pars = parsimony_counts(bt)
     J_ml_unidir = Float64(pars.J_pars_1to2)
 
@@ -290,7 +325,6 @@ function fit_mk2_ml(tree_in::PhyloTree; n_maps::Int = 100, rng::AbstractRNG = Ra
             bl = bt.edge_length[e]
             t_parent = bt.node_time[p]
             for _ in 1:min(n_maps, 20)
-                # Truncated exponential waiting time on [0, bl] with rate q_uni
                 u = rand(rng)
                 wait = -log(1.0 - u * (1.0 - exp(-q_uni * bl))) / q_uni
                 push!(uni_jump_times, t_parent + wait)
@@ -298,30 +332,68 @@ function fit_mk2_ml(tree_in::PhyloTree; n_maps::Int = 100, rng::AbstractRNG = Ra
         end
     end
 
-    # 2. Fit Bidirectional 2-rate Mk2 (q12 > 0, q21 >= 0, reservoir root prior)
-    best_ll_bi = ll_uni
+    # 2. Fit Bidirectional 2-rate Mk2 (q12 > 0, q21 >= 0)
+    best_ll_bi = root_prior === :stationary ? -Inf : ll_uni
     best_q12 = q_uni
     best_q21 = 0.0
-    ch = cherry_assortativity(bt)
-    max_log_q = log(1.5)
-    if ch.r > 0.0
-        for init_q12 in (min(q_uni, 1.0), 0.05), init_q21 in (1e-4, 0.02)
+    if unconstrained
+        max_log_q = log(Float64(max_q))
+        inits = (
+            (clamp(q_uni, 1e-4, Float64(max_q) * 0.5), 1e-4),
+            (clamp(q_uni, 1e-4, Float64(max_q) * 0.5), clamp(q_uni, 1e-3, 1.0)),
+            (0.05, 0.05),
+            (0.5, 0.5),
+            (0.01, 0.5)
+        )
+        for (iq12, iq21) in inits
             opt_bi = optimize(
                 v -> begin
                     q12_v = exp(clamp(v[1], -14.0, max_log_q))
                     q21_v = exp(clamp(v[2], -14.0, max_log_q))
-                    ll = _mk2_pruning_ll(bt, post_nodes, children_map, edge_bl_map, q12_v, q21_v; root_prior=(1.0, 0.0))
+                    rp = _resolve_mk2_root_prior(root_prior, q12_v, q21_v)
+                    ll = _mk2_pruning_ll(bt, post_nodes, children_map, edge_bl_map, q12_v, q21_v; root_prior=rp)
                     isfinite(ll) ? -ll : 1e12
                 end,
-                [log(init_q12), log(init_q21)],
+                [log(iq12), log(iq21)],
                 NelderMead(),
-                Optim.Options(iterations=250)
+                Optim.Options(iterations=400, f_abstol=1e-9)
             )
             cand_ll = -Optim.minimum(opt_bi)
-            if 2.0 * (cand_ll - ll_uni) > 2.71 && cand_ll > best_ll_bi
+            if cand_ll > best_ll_bi
                 best_ll_bi = cand_ll
                 best_q12 = exp(clamp(Optim.minimizer(opt_bi)[1], -14.0, max_log_q))
                 best_q21 = exp(clamp(Optim.minimizer(opt_bi)[2], -14.0, max_log_q))
+            end
+        end
+        # Also evaluate boundary q21 = 0 explicitly when not :stationary
+        if root_prior !== :stationary && ll_uni >= best_ll_bi
+            best_ll_bi = ll_uni
+            best_q12 = q_uni
+            best_q21 = 0.0
+        end
+    else
+        ch = cherry_assortativity(bt)
+        max_log_q = log(1.5)
+        if ch.r > 0.0 || root_prior !== :fixed1
+            for init_q12 in (min(q_uni, 1.0), 0.05), init_q21 in (1e-4, 0.02)
+                opt_bi = optimize(
+                    v -> begin
+                        q12_v = exp(clamp(v[1], -14.0, max_log_q))
+                        q21_v = exp(clamp(v[2], -14.0, max_log_q))
+                        rp = _resolve_mk2_root_prior(root_prior, q12_v, q21_v)
+                        ll = _mk2_pruning_ll(bt, post_nodes, children_map, edge_bl_map, q12_v, q21_v; root_prior=rp)
+                        isfinite(ll) ? -ll : 1e12
+                    end,
+                    [log(init_q12), log(init_q21)],
+                    NelderMead(),
+                    Optim.Options(iterations=250)
+                )
+                cand_ll = -Optim.minimum(opt_bi)
+                if (root_prior !== :fixed1 || 2.0 * (cand_ll - ll_uni) > 2.71) && cand_ll > best_ll_bi
+                    best_ll_bi = cand_ll
+                    best_q12 = exp(clamp(Optim.minimizer(opt_bi)[1], -14.0, max_log_q))
+                    best_q21 = exp(clamp(Optim.minimizer(opt_bi)[2], -14.0, max_log_q))
+                end
             end
         end
     end
@@ -348,8 +420,17 @@ function fit_mk2_ml(tree_in::PhyloTree; n_maps::Int = 100, rng::AbstractRNG = Ra
 
     # Uppass marginal ancestral state probabilities at each node and joint endpoint probabilities on each edge
     post_prob = zeros(Float64, n_tot, 2)
-    post_prob[root, 1] = 1.0
-    post_prob[root, 2] = 0.0
+    rp_final = _resolve_mk2_root_prior(root_prior, best_q12, best_q21)
+    r_p1 = rp_final[1] * lik1[root]
+    r_p2 = rp_final[2] * lik2[root]
+    r_sum = r_p1 + r_p2
+    if r_sum > 0.0
+        post_prob[root, 1] = r_p1 / r_sum
+        post_prob[root, 2] = r_p2 / r_sum
+    else
+        post_prob[root, 1] = rp_final[1]
+        post_prob[root, 2] = rp_final[2]
+    end
 
     J_bi_12 = 0.0
     J_bi_21 = 0.0
@@ -362,24 +443,12 @@ function fit_mk2_ml(tree_in::PhyloTree; n_maps::Int = 100, rng::AbstractRNG = Ra
         for c in children_map[u]
             bl = edge_bl_map[(u, c)]
             p11, p12, p21, p22 = _mk2_pt(best_q12, best_q21, bl)
-            # Conditional distribution of child state given parent state a in {1, 2}
-            w11 = post_prob[u, 1] * (p11 * lik1[c])
-            w12 = post_prob[u, 1] * (p12 * lik2[c])
-            s1 = w11 + w12
-            if s1 > 0.0
-                w11 /= s1; w12 /= s1
-            end
-            w21 = post_prob[u, 2] * (p21 * lik1[c])
-            w22 = post_prob[u, 2] * (p22 * lik2[c])
-            s2 = w21 + w22
-            if s2 > 0.0
-                w21 /= s2; w22 /= s2
-            end
-            # Joint probability P(X_u = a, X_c = b | Y)
-            j11 = post_prob[u, 1] * (s1 > 0 ? (p11 * lik1[c]) / ((p11 * lik1[c]) + (p12 * lik2[c])) : 0.0)
-            j12 = post_prob[u, 1] * (s1 > 0 ? (p12 * lik2[c]) / ((p11 * lik1[c]) + (p12 * lik2[c])) : 0.0)
-            j21 = post_prob[u, 2] * (s2 > 0 ? (p21 * lik1[c]) / ((p21 * lik1[c]) + (p22 * lik2[c])) : 0.0)
-            j22 = post_prob[u, 2] * (s2 > 0 ? (p22 * lik2[c]) / ((p21 * lik1[c]) + (p22 * lik2[c])) : 0.0)
+            d1 = p11 * lik1[c] + p12 * lik2[c]
+            d2 = p21 * lik1[c] + p22 * lik2[c]
+            j11 = post_prob[u, 1] * (d1 > 0.0 ? (p11 * lik1[c]) / d1 : 0.0)
+            j12 = post_prob[u, 1] * (d1 > 0.0 ? (p12 * lik2[c]) / d1 : 0.0)
+            j21 = post_prob[u, 2] * (d2 > 0.0 ? (p21 * lik1[c]) / d2 : 0.0)
+            j22 = post_prob[u, 2] * (d2 > 0.0 ? (p22 * lik2[c]) / d2 : 0.0)
 
             post_prob[c, 1] = j11 + j21
             post_prob[c, 2] = j12 + j22
@@ -400,6 +469,9 @@ function fit_mk2_ml(tree_in::PhyloTree; n_maps::Int = 100, rng::AbstractRNG = Ra
         end
     end
 
+    lrt_bi = max(0.0, 2.0 * (best_ll_bi - ll_uni))
+    pval_bi = lrt_bi <= 0.0 ? 1.0 : 0.5 * ccdf(Chisq(1), lrt_bi)
+
     return (
         q_unidir = q_uni,
         loglik_unidir = ll_uni,
@@ -407,7 +479,10 @@ function fit_mk2_ml(tree_in::PhyloTree; n_maps::Int = 100, rng::AbstractRNG = Ra
         q12_bidir = best_q12,
         q21_bidir = best_q21,
         loglik_bidir = best_ll_bi,
-        LRT_bidir = max(0.0, 2.0 * (best_ll_bi - ll_uni)),
+        LRT_bidir = lrt_bi,
+        pval_bidir = pval_bi,
+        root_prob = (post_prob[root, 1], post_prob[root, 2]),
+        post_prob = post_prob,
         J_ml_bidir_12 = J_bi_12,
         J_ml_bidir_21 = J_bi_21,
         J_ml_bidir_tot = J_bi_12 + J_bi_21,

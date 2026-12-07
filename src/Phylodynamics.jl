@@ -198,6 +198,14 @@ export PhyloTree,
        fit_mk2_ml,
        godambe_sandwich,
 
+       # Molecular clock dating (LSD2 / RLsd2 and treedater)
+       TreeDatingResult,
+       parse_tip_dates,
+       reroot_on_edge,
+       rtt_root,
+       lsd_date,
+       treedater_date,
+
        # Forward-in-time stochastic epidemic particle filtering & CPM-PMMH
        MGPEventType,
        MGP_ROOT,
@@ -267,6 +275,7 @@ include("moments/exact_kingman.jl")
 include("moments/single_deme_closures.jl")
 include("moments/structured_closures.jl")
 include("inference.jl")
+include("tree_dating.jl")
 include("tree_layout.jl")
 include("stochastic_pf/mgp_tree.jl")
 include("stochastic_pf/catalyst_stochastic_model.jl")

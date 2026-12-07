@@ -27,13 +27,16 @@ using Statistics
 using StatsBase
 using JumpProcesses
 
-export ZoonosisParams, model1_params, model2_params, model3_params,
+export ZoonosisParams, R22_of, model1_params, model15_params, model2_params, model3_params,
+       BridgeHostParams, bridge_host_params,
        build_zoonosis_reaction_system, build_zoonosis_catalyst_network,
        simulate_ode_trajectory, simulate_stochastic_trajectory,
        simulate_coalescent_tree, solve_forward_epidemic,
-       zoonosis_demographic_process, compute_canonical_summary,
+       solve_zoonosis_tfgy, zoonosis_demographic_process,
+       solve_bridge_host_tfgy, bridge_host_demographic_process,
+       compute_canonical_summary,
        sweep_sampling_time, sweep_sampling_fraction, sweep_R22, sweep_psi,
-       structured_coalescent_loglik, fit_structured_coalescent,
+       zoonosis_mascot_loglik, structured_coalescent_loglik, fit_structured_coalescent,
        profile_structured_coalescent, generate_all_figures,
        plot_fig1_epidemic_and_coalescent, plot_fig2_simulated_trees,
        plot_fig3_sampling_time_bias, plot_fig4_sampling_fraction_bias,
