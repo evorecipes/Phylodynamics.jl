@@ -190,6 +190,8 @@ function solve_infection_age_pde(kernel::InfectionAgeKernel, beta0::Real, N_pop:
                                  sis::Bool = false, seasonal_amp::Real = 0.0,
                                  seasonal_omega::Real = 2π / 365.0,
                                  seed_mode::Symbol = :equilibrium)
+    seed_mode in (:equilibrium, :first_cohort) ||
+        throw(ArgumentError("seed_mode must be :equilibrium or :first_cohort, got :$seed_mode"))
     dt = Float64(h)
     nt = round(Int, T_sample / dt)
     T_eff = nt * dt

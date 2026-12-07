@@ -803,17 +803,30 @@ end
             u0_params=[:I], susceptible_species=:S, infer_t0=true,
             case_data=cc_good_nb, Np=48, mode=:cle, n_cle_substeps=4, use_crn=true, rng=StableRNG(8680),
         )
-        # θ_log = [log(β), log(I0), log(t0_ref - t0)]; t0_ref = 0.3, so dt0 = 0.3 => t0 = 0.0
-        ll_val_u0t0 = ll_u0t0([log(1.2), log(50.0), log(0.3)])
+        # t0_ref is anchored at min(earliest_nonroot, case_data.t_edges[1]) = 0.0 so all case bins stay in-range
+        @test isapprox(ll_u0t0.t0_ref, 0.0; atol=1e-12)
+        # θ_log = [log(β), log(I0), log(t0_ref - t0)]; dt0 = 0.2 => new_t0 = -0.2
+        ll_val_u0t0 = ll_u0t0([log(1.2), log(50.0), log(0.2)])
         @test isfinite(ll_val_u0t0)
         @test isapprox(sum(ll_u0t0.u0_buf), 1000.0; atol=1e-9)
+        # Cannot anchor t0_ref after case_data.t_edges[1]
+        @test_throws ArgumentError StochasticPhyloLogLik(
+            sir_m, t_cc, u0_cc, (γ=0.4, ω=0.0, ψ=0.0, χ=0.02, pop=1000.0), [:β];
+            u0_params=[:I], susceptible_species=:S, infer_t0=true, t0_ref=0.2,
+            case_data=cc_good_nb, Np=16, mode=:cle,
+        )
+        # Out-of-range case_data or rho_pulses throw ArgumentError in run_rb_pf
+        @test_throws ArgumentError run_rb_pf(sir_m, t_cc, u0_cc, p_cc; Np=16,
+            case_data=CaseCountData([-0.5, 1.0], [10]; reporting_rate=0.5))
+        @test_throws ArgumentError run_rb_pf(sir_m, t_cc, u0_cc, p_cc; Np=16,
+            rho_pulses=[RhoSamplePulse(2.5, 0.3)])
 
         prior_u0t0 = θ -> logpdf(LogNormal(log(1.2), 0.3), θ[1]) +
                           logpdf(LogNormal(log(50.0), 0.3), θ[2]) +
-                          logpdf(LogNormal(log(0.3), 0.3), θ[3])
+                          logpdf(LogNormal(log(0.2), 0.3), θ[3])
         res_u0t0 = run_cpm_pmmh(
             sir_m, t_cc, u0_cc, (γ=0.4, ω=0.0, ψ=0.0, χ=0.02, pop=1000.0), [:β],
-            [1.2, 50.0, 0.3], prior_u0t0;
+            [1.2, 50.0, 0.2], prior_u0t0;
             u0_params=[:I], susceptible_species=:S, infer_t0=true,
             case_data=cc_good_nb,
             n_iter=60, burnin=20, Np=48, ρ=0.90, proposal_sd=0.08,
@@ -879,6 +892,158 @@ end
                              Np=64, mode=:hybrid, hybrid_threshold=25.0, n_cle_substeps=4,
                              twist_strength=0.5, rng=StableRNG(8703))
         @test isfinite(res_hill.loglik) && res_hill.survival_rate > 0.5
+    end
+
+    @testset "8g. Fable 5.2 Audit Regressions (CLE A1, Migration DP, B2-B5)" begin
+        # 1. A1: Cross-deme CLE Esscher tilt + non-coalescence alpha_eff on 15-root SEIR
+        seir_m = make_seir_model()
+        t_15r = parse_mgp_newick(join(fill("[&&PhyloPOMP type=sample]:1.0", 15), ";") * ";"; t0=0.0, time=1.0)
+        u0_seir15 = (S=450.0, E=25.0, I=25.0, R=0.0)
+        p_seir15 = (β=1.5, σ=1.2, γ=0.5, ψ=0.0, χ=0.05, pop=500.0)
+        ll_ej_15 = mean(run_rb_pf(seir_m, t_15r, u0_seir15, p_seir15;
+                                  Np=512, mode=:exact_jump, rng=StableRNG(9000 + r)).loglik for r in 1:6)
+        ll_cle_15 = mean(run_rb_pf(seir_m, t_15r, u0_seir15, p_seir15;
+                                   Np=512, mode=:cle, n_cle_substeps=16, rng=StableRNG(9020 + r)).loglik for r in 1:6)
+        @test isfinite(ll_ej_15) && isfinite(ll_cle_15)
+        @test abs(ll_cle_15 - ll_ej_15) < 0.25
+
+        # 2. Exact leave-one-out migration boundary DP (ns_cap == 0 exact identity + pure-migration MC check)
+        rx_mig = seir_m.reactions[findfirst(rx -> rx.role == Phylodynamics.ROLE_MIGRATION, seir_m.reactions)]
+        Q_mig = [0.4 0.3; 0.6 0.7]
+        X_mig = pack_state(seir_m, (S=4.0, E=0.0, I=3.0, R=0.0)) # post-jump state: E: 1->0, I: 2->3
+        pb_dp_t = zeros(4); pb_tmp_t = zeros(4); pb_q_t = zeros(2); pb_pref_t = zeros(4, 2); pb_suf_t = zeros(4)
+        lw_mig = Phylodynamics._rb_apply_discrete_jump!(
+            Q_mig, rx_mig, X_mig, seir_m.infected_idx, [1, 2], 2,
+            pb_dp_t, pb_tmp_t, pb_q_t, pb_pref_t, pb_suf_t,
+        )
+        # Exact weight: (1-q1)(1-q2)*(nd-2)/nd + (q1(1-q2) + q2(1-q1))/nd
+        w_mig_ex = (0.6 * 0.7) * (1.0 / 3.0) + (0.4 * 0.7 + 0.3 * 0.6) / 3.0
+        @test isapprox(lw_mig, log(w_mig_ex); atol=1e-12)
+        @test Q_mig[1, 1] == 0.0 && Q_mig[1, 2] == 0.0
+        @test isapprox(Q_mig[2, 1], 1.0; atol=1e-12) && isapprox(Q_mig[2, 2], 1.0; atol=1e-12)
+
+        # End-to-end pure-migration (E -> I) multi-root oracle (σ=0.3 keeps E >= n_act, exact product invariance)
+        t_10r = parse_mgp_newick(join(fill("[&&PhyloPOMP type=sample]:1.0", 10), ";") * ";"; t0=0.0, time=1.0)
+        u0_pm = (S=100.0, E=20.0, I=20.0, R=0.0)
+        p_pm = (β=0.0, σ=0.3, γ=0.0, ψ=0.0, χ=0.05, pop=140.0)
+        rng_pm = StableRNG(9050)
+        n_mc_pm = 4000
+        logw_pm = Vector{Float64}(undef, n_mc_pm)
+        for rep in 1:n_mc_pm
+            n_jump = 0
+            int_I = 20.0
+            for _ in 1:20
+                tau = -log(rand(rng_pm)) / 0.3
+                if tau < 1.0
+                    n_jump += 1
+                    int_I += (1.0 - tau)
+                end
+            end
+            I_end = 20 + n_jump
+            lw = -0.05 * int_I
+            for k in 0:9
+                lw += log(0.05 * (I_end - k))
+            end
+            logw_pm[rep] = lw
+        end
+        m_pm = maximum(logw_pm)
+        ll_pm_truth = m_pm + log(mean(exp.(logw_pm .- m_pm)))
+        ll_pm_ej = mean(run_rb_pf(seir_m, t_10r, u0_pm, p_pm;
+                                  Np=512, mode=:exact_jump, rng=StableRNG(9060 + r)).loglik for r in 1:6)
+        @test abs(ll_pm_ej - ll_pm_truth) < 0.12
+
+        # 3. B2: :hybrid mode rounds u0_buf to integers when below hybrid_threshold
+        sir_m = make_sir_model()
+        t_b2 = parse_mgp_newick("([&&PhyloPOMP type=sample]:0.6,[&&PhyloPOMP type=sample]:1.0)[&&PhyloPOMP type=node]:0.4;"; t0=0.0, time=1.4)
+        ll_hyb_u0 = StochasticPhyloLogLik(
+            sir_m, t_b2, (S=980.0, I=20.0, R=0.0), (γ=0.4, ω=0.0, ψ=0.0, χ=0.02, pop=1000.0), [:β];
+            u0_params=[:I], susceptible_species=:S,
+            Np=32, mode=:hybrid, hybrid_threshold=60.0, n_cle_substeps=4, rng=StableRNG(9070),
+        )
+        val_hyb_u0 = ll_hyb_u0([log(1.2), log(20.4)])
+        @test isfinite(val_hyb_u0)
+        @test all(x -> isapprox(x, round(x); atol=1e-12), ll_hyb_u0.u0_buf)
+        @test isapprox(sum(ll_hyb_u0.u0_buf), 1000.0; atol=1e-12)
+
+        # 4. B3: Varying skyline param in infer_params rejected; skyline_infer_params infers per-epoch rates
+        lbdp_m = make_lbdp_model()
+        t_sky2 = parse_mgp_newick("([&&PhyloPOMP type=sample]:0.6,[&&PhyloPOMP type=sample]:1.0)[&&PhyloPOMP type=node]:0.4;"; t0=0.0, time=1.4)
+        sk_var = SkylineSchedule(lbdp_m, [0.7], [(λ=2.6, μ=0.5, ψ=0.3, χ=0.2), (λ=0.9, μ=1.4, ψ=0.7, χ=0.3)])
+        @test_throws ArgumentError StochasticPhyloLogLik(
+            lbdp_m, t_sky2, [6.0], (;), [:λ]; skyline=sk_var, Np=16,
+        )
+        ll_sk_inf = StochasticPhyloLogLik(
+            lbdp_m, t_sky2, [6.0], (;), Symbol[];
+            skyline=sk_var, skyline_infer_params=[:λ => 1, :λ => 2],
+            Np=48, mode=:exact_jump, use_crn=true, rng=StableRNG(9080),
+        )
+        @test isfinite(ll_sk_inf([log(2.4), log(1.1)]))
+        λ_idx = findfirst(==(:λ), lbdp_m.param_names)
+        @test isapprox(ll_sk_inf.skyline_buf.epoch_params[1][λ_idx], 2.4; rtol=1e-12)
+        @test isapprox(ll_sk_inf.skyline_buf.epoch_params[2][λ_idx], 1.1; rtol=1e-12)
+        @test isapprox(sk_var.epoch_params[1][λ_idx], 2.6; rtol=1e-12)
+        prior_sk = θ -> logpdf(LogNormal(log(2.0), 0.5), θ[1]) + logpdf(LogNormal(log(1.0), 0.5), θ[2])
+        res_sk_pmmh = run_cpm_pmmh(
+            lbdp_m, t_sky2, [6.0], (;), Symbol[], [2.4, 1.1], prior_sk;
+            skyline=sk_var, skyline_infer_params=[:λ => 1, :λ => 2],
+            n_iter=30, burnin=10, Np=48, ρ=0.90, proposal_sd=0.12,
+            mode=:exact_jump, rng=StableRNG(9085),
+        )
+        @test res_sk_pmmh.param_names == [:λ_ep1, :λ_ep2]
+        @test all(isfinite, res_sk_pmmh.loglik_trace)
+
+        # 5. B4: Nested threading + deterministic parallel=true
+        res_p1 = run_rb_pf(seir_m, t_b2, (S=450.0, E=25.0, I=25.0, R=0.0), p_seir15;
+                           Np=64, mode=:cle, n_cle_substeps=4, parallel=true, rng=StableRNG(9100))
+        res_p2 = run_rb_pf(seir_m, t_b2, (S=450.0, E=25.0, I=25.0, R=0.0), p_seir15;
+                           Np=64, mode=:cle, n_cle_substeps=4, parallel=true, rng=StableRNG(9100))
+        @test res_p1.loglik == res_p2.loglik
+        nested_lls = Vector{Float64}(undef, 4)
+        Threads.@threads for k in 1:4
+            nested_lls[k] = run_rb_pf(seir_m, t_b2, (S=450.0, E=25.0, I=25.0, R=0.0), p_seir15;
+                                      Np=32, mode=:exact_jump, parallel=true, rng=StableRNG(9110)).loglik
+        end
+        @test all(isfinite, nested_lls)
+        @test all(x -> x == nested_lls[1], nested_lls)
+
+        # 6. B5: Non-mass-action => (only_use_rate=true) & 3rd-order falling factorial
+        rn_nma = @reaction_network NonMassActionSIRTest begin
+            β * S * I / (K + I), S + I => 2I
+            γ, I --> R
+        end
+        m_nma = compile_catalyst_model(
+            rn_nma, [:I];
+            ψ_params=Dict(:I => :ψ), χ_params=Dict(:I => :χ),
+            destruct_targets=Dict(:I => :R), name="NonMassActionSIR",
+        )
+        @test m_nma.reactions[1].only_use_rate
+        @test !m_nma.reactions[2].only_use_rate
+        u_nma = pack_state(m_nma, (S=950.0, I=50.0, R=0.0))
+        p_nma = pack_params(m_nma, (β=1.5, K=200.0, γ=0.4, ψ=0.0, χ=0.02))
+        @test isapprox(eval_propensity(m_nma.reactions[1], u_nma, p_nma), 1.5 * 950.0 * 50.0 / 250.0; rtol=1e-12)
+        u_nma_zero = pack_state(m_nma, (S=0.0, I=50.0, R=950.0))
+        @test eval_propensity(m_nma.reactions[1], u_nma_zero, p_nma) == 0.0
+        res_nma_ej = run_rb_pf(m_nma, t_b2, (S=950.0, I=50.0, R=0.0),
+                               (β=1.5, K=200.0, γ=0.4, ψ=0.0, χ=0.02);
+                               Np=48, mode=:exact_jump, rng=StableRNG(9120))
+        res_nma_cle = run_rb_pf(m_nma, t_b2, (S=950.0, I=50.0, R=0.0),
+                                (β=1.5, K=200.0, γ=0.4, ψ=0.0, χ=0.02);
+                                Np=48, mode=:cle, n_cle_substeps=4, rng=StableRNG(9121))
+        @test isfinite(res_nma_ej.loglik) && isfinite(res_nma_cle.loglik)
+
+        # 3rd-order mass-action falling factorial: S*(S-1)*(S-2)/6 (demographic reaction)
+        rn_ord3 = @reaction_network TrimolecularTest begin
+            k3, 3S --> 2S + R
+            γ, I --> R
+        end
+        m_ord3 = compile_catalyst_model(
+            rn_ord3, [:I];
+            ψ_params=Dict(:I => :ψ), χ_params=Dict(:I => :χ),
+            destruct_targets=Dict(:I => :R), name="Trimolecular",
+        )
+        u_o3 = pack_state(m_ord3, (S=5.0, I=1.0, R=0.0))
+        p_o3 = pack_params(m_ord3, (k3=0.1, γ=0.5, ψ=0.0, χ=0.0))
+        @test isapprox(eval_propensity(m_ord3.reactions[1], u_o3, p_o3), 0.1 * (5.0 * 4.0 * 3.0 / 6.0); rtol=1e-12)
     end
 
 end

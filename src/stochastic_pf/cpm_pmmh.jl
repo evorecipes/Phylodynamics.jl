@@ -65,6 +65,7 @@ mutable struct StochasticPhyloLogLik{RNG<:AbstractRNG}
     t0_ref::Float64
     base_pvec::Vector{Float64}
     infer_idx::Vector{Int}
+    skyline_infer_idx::Vector{Tuple{Int, Int}}  # (param_idx, epoch_idx)
     pvec_buf::Vector{Float64}
     skyline::Union{Nothing, SkylineSchedule}
     skyline_buf::Union{Nothing, SkylineSchedule}
@@ -93,6 +94,7 @@ function StochasticPhyloLogLik(
     u0,
     fixed_params::NamedTuple,
     infer_params::Vector{Symbol};
+    skyline_infer_params::Vector{Pair{Symbol, Int}}=Pair{Symbol, Int}[],
     u0_params::Vector{Symbol}=Symbol[],
     susceptible_species::Union{Nothing, Symbol}=nothing,
     infer_t0::Bool=false,
@@ -126,23 +128,54 @@ function StochasticPhyloLogLik(
     end
     total_u0 = sum(u0_f)
 
-    extra_times = _collect_extra_epoch_times(skyline, rho_pulses, case_data)
-    tree_eff = isempty(extra_times) ? tree : inject_epoch_events(tree, extra_times)
-
-    earliest_nonroot = tree_eff.tf
-    for ev in tree_eff.events
+    # Compute earliest non-root event on the ORIGINAL tree (before epoch injection) so
+    # injected skyline/case boundaries do not silently truncate t0 support, AND enforce
+    # t0_ref <= case_data.t_edges[1] when infer_t0=true so the observed dataset stays fixed!
+    earliest_nonroot = tree.tf
+    for ev in tree.events
         if ev.type != MGP_ROOT && ev.tbeg < earliest_nonroot
             earliest_nonroot = ev.tbeg
         end
     end
-    t0_ref_val = isnothing(t0_ref) ? earliest_nonroot : Float64(t0_ref)
-    if infer_t0 && t0_ref_val > earliest_nonroot + 1e-12
-        throw(ArgumentError("t0_ref ($t0_ref_val) cannot exceed earliest non-root event time ($earliest_nonroot)"))
+    max_t0_allowed = earliest_nonroot
+    if !isnothing(case_data)
+        max_t0_allowed = min(max_t0_allowed, case_data.t_edges[1])
     end
+    if !isnothing(rho_pulses) && !isempty(rho_pulses)
+        max_t0_allowed = min(max_t0_allowed, minimum(rp.time for rp in rho_pulses))
+    end
+    t0_ref_val = isnothing(t0_ref) ? max_t0_allowed : Float64(t0_ref)
+    if infer_t0 && t0_ref_val > max_t0_allowed + 1e-12
+        throw(ArgumentError("t0_ref ($t0_ref_val) cannot exceed earliest observation/event time ($max_t0_allowed) when infer_t0=true"))
+    end
+
+    extra_times = _collect_extra_epoch_times(skyline, rho_pulses, case_data)
+    tree_eff = isempty(extra_times) ? tree : inject_epoch_events(tree, extra_times)
 
     base_pv = pack_params(model, fixed_params)
     p_map = Dict{Symbol, Int}(nm => i for (i, nm) in enumerate(model.param_names))
     infer_idx = [p_map[s] for s in infer_params]
+
+    sk_infer_idx = Tuple{Int, Int}[]
+    if !isempty(skyline_infer_params)
+        isnothing(skyline) && throw(ArgumentError("`skyline_infer_params` requires `skyline` to be provided"))
+        n_ep = length(skyline.epoch_params)
+        for (psym, ep_i) in skyline_infer_params
+            haskey(p_map, psym) || throw(ArgumentError("skyline_infer_param :$psym not in model.param_names"))
+            1 <= ep_i <= n_ep || throw(ArgumentError("skyline epoch index $ep_i out of range 1:$n_ep"))
+            push!(sk_infer_idx, (p_map[psym], ep_i))
+        end
+    end
+    if !isnothing(skyline) && !isempty(infer_idx)
+        n_ep = length(skyline.epoch_params)
+        for (j, pidx) in enumerate(infer_idx)
+            v1 = skyline.epoch_params[1][pidx]
+            if any(ei -> !isapprox(skyline.epoch_params[ei][pidx], v1; rtol=1e-12, atol=1e-12), 2:n_ep)
+                throw(ArgumentError("Parameter :$(infer_params[j]) varies across skyline epochs; use `skyline_infer_params` (e.g. `[:$(infer_params[j]) => 1, :$(infer_params[j]) => 2]`) to infer epoch-specific values without overwriting all epochs."))
+            end
+        end
+    end
+
     sk_buf = isnothing(skyline) ? nothing : SkylineSchedule(copy(skyline.change_times), [copy(ep) for ep in skyline.epoch_params])
     extra_ev_cap = infer_t0 ? count(t -> t <= tree_eff.t0 + 1e-10, unique(extra_times)) : 0
     ws = RBParticleFilterWorkspace(model, tree_eff, Np; extra_ev_cap=extra_ev_cap)
@@ -170,7 +203,7 @@ function StochasticPhyloLogLik(
     return StochasticPhyloLogLik(
         model, tree_eff, u0_f, copy(u0_f), u0_idx, susc_idx, total_u0,
         infer_t0, t0_ref_val,
-        base_pv, infer_idx, copy(base_pv),
+        base_pv, infer_idx, sk_infer_idx, copy(base_pv),
         skyline, sk_buf, rho_pulses, case_data,
         ws, nz, Np, mode, hybrid_threshold, twist_strength, dt_max,
         n_cle_substeps, resample_threshold, resample_events, sort_resample, sort_mode, sort_scale, parallel, rng,
@@ -192,8 +225,9 @@ end
 
 function (obj::StochasticPhyloLogLik)(θ_log::AbstractVector{<:Real}; noise::Union{Nothing, PFNoise}=obj.noise)::Float64
     n_p = length(obj.infer_idx)
+    n_sk = length(obj.skyline_infer_idx)
     n_u = length(obj.u0_idx)
-    expected_d = n_p + n_u + (obj.infer_t0 ? 1 : 0)
+    expected_d = n_p + n_sk + n_u + (obj.infer_t0 ? 1 : 0)
     length(θ_log) == expected_d ||
         throw(DimensionMismatch("Expected θ_log of length $expected_d, got $(length(θ_log))"))
 
@@ -210,14 +244,24 @@ function (obj::StochasticPhyloLogLik)(θ_log::AbstractVector{<:Real}; noise::Uni
                 sk_use.epoch_params[ei][obj.infer_idx[j]] = obj.pvec_buf[obj.infer_idx[j]]
             end
         end
+        @inbounds for j in 1:n_sk
+            pidx, ei = obj.skyline_infer_idx[j]
+            sk_use.epoch_params[ei][pidx] = exp(Float64(θ_log[n_p + j]))
+        end
     end
 
     copyto!(obj.u0_buf, obj.u0)
     if n_u > 0
         @inbounds for j in 1:n_u
-            val = exp(Float64(θ_log[n_p + j]))
-            # Round to integer for exact_jump mode when no CLE is used? Keep Float64 for CLE/hybrid, round only if exact_jump
-            obj.u0_buf[obj.u0_idx[j]] = (obj.mode === :exact_jump) ? max(1.0, round(val)) : val
+            obj.u0_buf[obj.u0_idx[j]] = exp(Float64(θ_log[n_p + n_sk + j]))
+        end
+        need_int_u0 = (obj.mode === :exact_jump) ||
+            (obj.mode === :hybrid && any(k -> obj.u0_buf[obj.model.infected_idx[k]] < obj.hybrid_threshold, 1:obj.model.n_demes))
+        if need_int_u0
+            @inbounds for j in 1:n_u
+                idx = obj.u0_idx[j]
+                obj.u0_buf[idx] = max(1.0, round(obj.u0_buf[idx]))
+            end
         end
         if obj.susceptible_idx > 0
             s_other = 0.0
@@ -227,7 +271,7 @@ function (obj::StochasticPhyloLogLik)(θ_log::AbstractVector{<:Real}; noise::Uni
             end
             s_rem = obj.total_u0 - s_other
             s_rem >= 0.0 || return -Inf
-            obj.u0_buf[obj.susceptible_idx] = s_rem
+            obj.u0_buf[obj.susceptible_idx] = need_int_u0 ? round(s_rem) : s_rem
         end
     end
 
@@ -235,6 +279,12 @@ function (obj::StochasticPhyloLogLik)(θ_log::AbstractVector{<:Real}; noise::Uni
         dt0 = exp(Float64(θ_log[end]))
         new_t0 = obj.t0_ref - dt0
         isfinite(new_t0) || return -Inf
+        if !isnothing(obj.case_data) && new_t0 > obj.case_data.t_edges[1] + 1e-12
+            return -Inf
+        end
+        if !isnothing(obj.rho_pulses) && !isempty(obj.rho_pulses) && any(rp -> new_t0 > rp.time + 1e-12, obj.rho_pulses)
+            return -Inf
+        end
         shift_tree_t0(obj.tree, new_t0)
     else
         obj.tree
@@ -255,6 +305,7 @@ function (obj::StochasticPhyloLogLik)(θ_log::AbstractVector{<:Real}; noise::Uni
         skyline=sk_use,
         rho_pulses=obj.rho_pulses,
         case_data=obj.case_data,
+        _tree_prepared=!obj.infer_t0,
         noise=noise,
         workspace=obj.workspace,
         rng=obj.rng,
@@ -382,6 +433,7 @@ function run_cpm_pmmh(
     infer_params::Vector{Symbol},
     init_vals::Vector{Float64},
     log_prior_fn::Function;
+    skyline_infer_params::Vector{Pair{Symbol, Int}}=Pair{Symbol, Int}[],
     u0_params::Vector{Symbol}=Symbol[],
     susceptible_species::Union{Nothing, Symbol}=nothing,
     infer_t0::Bool=false,
@@ -413,6 +465,9 @@ function run_cpm_pmmh(
 )
     t_start = time_ns()
     all_param_names = copy(infer_params)
+    for (psym, ep_i) in skyline_infer_params
+        push!(all_param_names, Symbol(string(psym) * "_ep" * string(ep_i)))
+    end
     for sp in u0_params
         push!(all_param_names, Symbol(string(sp) * "_0"))
     end
@@ -437,6 +492,7 @@ function run_cpm_pmmh(
     # CPM-PMMH (ρ>0) target the exact same discretized posterior!
     ll_obj = StochasticPhyloLogLik(
         model, tree, u0, fixed_params, infer_params;
+        skyline_infer_params=skyline_infer_params,
         u0_params=u0_params,
         susceptible_species=susceptible_species,
         infer_t0=infer_t0,
@@ -469,7 +525,16 @@ function run_cpm_pmmh(
     cur_lp = log_prior_fn(cur_θ) + sum(cur_θlog)
     cur_lpost = cur_ll + cur_lp
     use_da = !isnothing(da_loglik)
-    cur_da_lpost = use_da ? (Float64(da_loglik(cur_θlog)) + cur_lp) : 0.0
+    _safe_da(x) = try
+        v = Float64(da_loglik(x))
+        isfinite(v) ? v : -Inf
+    catch
+        -Inf
+    end
+    cur_da_lpost = use_da ? (_safe_da(cur_θlog) + cur_lp) : 0.0
+    if use_da && !isfinite(cur_da_lpost)
+        throw(ArgumentError("Initial Delayed-Acceptance surrogate log-posterior is non-finite ($cur_da_lpost)"))
+    end
     n_stage2_evals = 0
 
     chain = Matrix{Float64}(undef, n_iter, d)
@@ -494,7 +559,7 @@ function run_cpm_pmmh(
             pass_stage1 = true
             prop_da_lpost = 0.0
             if use_da
-                prop_da_lpost = Float64(da_loglik(prop_θlog)) + prop_lp
+                prop_da_lpost = _safe_da(prop_θlog) + prop_lp
                 if !isfinite(prop_da_lpost) || (log(rand(rng)) >= (prop_da_lpost - cur_da_lpost))
                     pass_stage1 = false
                 end

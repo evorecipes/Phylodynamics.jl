@@ -29,14 +29,23 @@ function PhaseTypeSpec(name::String, alpha::AbstractVector{<:Real},
                        A::AbstractMatrix{<:Real};
                        beta_rel::Union{Nothing,AbstractVector{<:Real}} = nothing)
     m = length(alpha)
+    m >= 1 || throw(ArgumentError("alpha must be non-empty"))
     size(A) == (m, m) || throw(ArgumentError("A must be m × m matching length(alpha)"))
     T = promote_type(Float64, eltype(alpha), eltype(A),
                      beta_rel === nothing ? Float64 : eltype(beta_rel))
     α = Vector{T}(alpha)
+    all(x -> _primal_val(x) >= -1e-12, α) || throw(ArgumentError("alpha entries must be nonnegative"))
     s_α = sum(α)
     _primal_val(s_α) > 0 || throw(ArgumentError("alpha must have positive sum"))
     α ./= s_α
     Amat = Matrix{T}(A)
+    for i in 1:m
+        _primal_val(Amat[i, i]) < 0.0 || throw(ArgumentError("diagonal entries of sub-generator A must be strictly negative"))
+        for j in 1:m
+            i == j && continue
+            _primal_val(Amat[i, j]) >= -1e-12 || throw(ArgumentError("off-diagonal entries of sub-generator A must be nonnegative"))
+        end
+    end
     b = -(Amat * ones(T, m))
     all(x -> _primal_val(x) >= -1e-12, b) || throw(ArgumentError("sub-generator row sums must be <= 0"))
     b = T[_primal_val(x) > 0.0 ? x : zero(T) for x in b]
@@ -44,6 +53,7 @@ function PhaseTypeSpec(name::String, alpha::AbstractVector{<:Real},
     mu = sum(e)
     br = beta_rel === nothing ? ones(T, m) : Vector{T}(beta_rel)
     length(br) == m || throw(ArgumentError("beta_rel length must equal m"))
+    all(x -> _primal_val(x) >= -1e-12, br) || throw(ArgumentError("beta_rel entries must be nonnegative"))
     eff_area = dot(br, e)
     _primal_val(eff_area) > 0 || throw(ArgumentError("stage infectivity profile must have positive integral"))
     br = br .* (mu / eff_area)
@@ -118,19 +128,27 @@ end
 """
     R0_euler_lotka(r::Real, cv2::Real, mean_gen::Real)
 
-Wallinga–Lipsitch / Gamma-generation-time Euler–Lotka basic reproduction number
-``R_0 = (1 + r \\, \\mathrm{CV}^2 \\, \\bar{G})^{1/\\mathrm{CV}^2}`` for a Gamma
-generation-time distribution with mean `mean_gen` and squared coefficient of variation
-`cv2`, with smooth limit ``\\exp(r \\bar{G})`` as ``\\mathrm{CV}^2 \\to 0``.
+Wallinga–Lipsitch / Gamma **generation-interval** Euler–Lotka basic reproduction number
+``R_0 = (1 + r \\, \\mathrm{CV}_G^2 \\, \\bar{G})^{1/\\mathrm{CV}_G^2}`` for a Gamma
+generation-time distribution with mean `mean_gen` (``\\bar{G}``) and squared coefficient of
+variation `cv2` (``\\mathrm{CV}_G^2``), with smooth limit ``\\exp(r \\bar{G})`` as
+``\\mathrm{CV}_G^2 \\to 0``.
+
+Note: For a constant-infectivity SIR infectious period with mean ``\\bar{D}`` and squared
+CV ``\\mathrm{CV}_I^2``, the generation interval is the backward-recurrence / equilibrium
+age distribution, whose mean is ``\\bar{G} = \\bar{D}(1 + \\mathrm{CV}_I^2)/2``; use
+`beta0_for_growth_rate(spec, r) * ph_moments(spec).mean` for exact phase-type ``R_0(r)``.
 """
-function R0_euler_lotka(r::Real, cv2::Real, mean_dur::Real)
-    S = promote_type(Float64, typeof(r), typeof(cv2), typeof(mean_dur))
-    rs = S(r); c2 = S(cv2); md = S(mean_dur)
+function R0_euler_lotka(r::Real, cv2::Real, mean_gen::Real)
+    S = promote_type(Float64, typeof(r), typeof(cv2), typeof(mean_gen))
+    rs = S(r); c2 = S(cv2); mg = S(mean_gen)
+    _primal_val(c2) >= 0 || throw(ArgumentError("cv2 must be >= 0"))
+    _primal_val(mg) > 0 || throw(ArgumentError("mean_gen must be > 0"))
     if _primal_val(c2) < 1e-10
-        return exp(rs * md)
+        return exp(rs * mg)
     end
-    base = one(S) + rs * c2 * md
-    _primal_val(base) > 0 || throw(ArgumentError("1 + r * cv2 * mean_dur must be > 0"))
+    base = one(S) + rs * c2 * mg
+    _primal_val(base) > 0 || throw(ArgumentError("1 + r * cv2 * mean_gen must be > 0"))
     return base^(one(S) / c2)
 end
 
@@ -281,6 +299,10 @@ Preserves `ForwardDiff` dual types.
 """
 function ph_seir(m_E::Int, mean_E::Real, m_I::Int, mean_I::Real;
                  name::String = "SEIR(E=$m_E,I=$m_I)")
+    m_E >= 1 || throw(ArgumentError("m_E must be >= 1"))
+    m_I >= 1 || throw(ArgumentError("m_I must be >= 1"))
+    _primal_val(mean_E) > 0 || throw(ArgumentError("mean_E must be > 0"))
+    _primal_val(mean_I) > 0 || throw(ArgumentError("mean_I must be > 0"))
     T = promote_type(Float64, typeof(mean_E), typeof(mean_I))
     m = m_E + m_I
     rE = T(m_E) / T(mean_E)
@@ -655,7 +677,7 @@ function glct_mascot_loglik(bdt::DatedTree, spec::PhaseTypeSpec{TS}, beta0::Real
                             sis::Bool = false,
                             seasonal_amp::Real = 0.0,
                             seasonal_omega::Real = 2π / 365.0,
-                            timeOfOriginBoundaryCondition::Bool = false,
+                            timeOfOriginBoundaryCondition::Bool = true,
                             rtol::Real = 1e-9,
                             atol::Real = 1e-11,
                             eventTimes = nothing,
@@ -663,7 +685,9 @@ function glct_mascot_loglik(bdt::DatedTree, spec::PhaseTypeSpec{TS}, beta0::Real
                             nodesAtHeight = nothing) where {TS<:Real}
     T_end = t_end === nothing ? bdt.maxSampleTime : Float64(t_end)
     T = promote_type(Float64, TS, typeof(beta0), typeof(N_pop), typeof(I0), typeof(u0_R),
-                     typeof(mu_nat), typeof(Lambda_dem))
+                     typeof(mu_nat), typeof(Lambda_dem),
+                     u0_S === nothing ? Float64 : typeof(u0_S),
+                     u0_Y === nothing ? Float64 : eltype(u0_Y))
     y0 = if u0_Y !== nothing
         T.(u0_Y)
     elseif seed === :stable

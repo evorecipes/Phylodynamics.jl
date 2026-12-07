@@ -191,9 +191,13 @@ function solve_single_deme_moments(n::Int, lambda_fn, sgrid::AbstractVector{<:Re
     lam0 = lambda_fn(first(sgrid_f))
     T = promote_type(Float64, typeof(lam0), sample_counts === nothing ? Float64 : eltype(sample_counts))
     alg = _choose_moment_solver(solver, stiff_fallback, T)
-    use_root_sw = exact_root_switch !== nothing && sample_times === nothing && T === Float64
-    if use_root_sw && Int(exact_root_switch) < 2
-        throw(ArgumentError("exact_root_switch must be >= 2, got $exact_root_switch"))
+    use_root_sw = exact_root_switch !== nothing
+    if use_root_sw
+        Int(exact_root_switch) >= 2 || throw(ArgumentError("exact_root_switch must be >= 2, got $exact_root_switch"))
+        sample_times === nothing || throw(ArgumentError("exact_root_switch is only supported for isochronous sampling (sample_times === nothing)"))
+        T === Float64 || throw(ArgumentError("exact_root_switch does not support Dual/non-Float64 differentiation"))
+        cmode in (:LNA, :NMC2, :Gamma2, :LN2, :NB2) ||
+            throw(ArgumentError("exact_root_switch is supported for 2nd-order closures (:LNA, :NMC2, :Gamma2, :LN2, :NB2), got :$cmode"))
     end
 
     # Prepare optional heterochronous PresetTimeCallback
@@ -384,15 +388,37 @@ function solve_single_deme_moments(n::Int, lambda_fn, sgrid::AbstractVector{<:Re
         end
 
         if use_root_sw
+            function _merge_exact_ab_psd!(Smat::Matrix{Float64}, va::Float64, vb::Float64, cab::Float64)
+                old_va = Smat[1, 1]
+                old_vb = Smat[4, 4]
+                s_a = (old_va > 1e-12 && va >= 0.0) ? sqrt(va / old_va) : 0.0
+                s_b = (old_vb > 1e-12 && vb >= 0.0) ? sqrt(vb / old_vb) : 0.0
+                for j in (2, 3, 5)
+                    Smat[1, j] = Smat[j, 1] = Smat[1, j] * s_a
+                    Smat[4, j] = Smat[j, 4] = Smat[4, j] * s_b
+                end
+                Smat[1, 1] = va
+                Smat[4, 4] = vb
+                Smat[1, 4] = Smat[4, 1] = cab
+                eig = eigen(Symmetric(Smat))
+                if minimum(eig.values) < -1e-12
+                    λ_pos = max.(0.0, eig.values)
+                    S_proj = eig.vectors * Diagonal(λ_pos) * eig.vectors'
+                    Smat .= 0.5 .* (S_proj .+ S_proj')
+                    Smat[1, 1] = va
+                    Smat[4, 4] = vb
+                    Smat[1, 4] = Smat[4, 1] = cab
+                end
+                return nothing
+            end
+
             A_star = Float64(exact_root_switch)
             if n <= Int(exact_root_switch)
                 ex_nl = solve_exact_nlft_master(n, lambda_fn, sgrid_f; reltol = reltol, abstol = abstol)
                 for ti in 1:nt
                     mu_mat[1, ti] = ex_nl.A_mean[ti]
                     mu_mat[4, ti] = ex_nl.B_mean[ti]
-                    Sigmas[ti][1, 1] = ex_nl.A_var[ti]
-                    Sigmas[ti][4, 4] = ex_nl.B_var[ti]
-                    Sigmas[ti][1, 4] = Sigmas[ti][4, 1] = ex_nl.cov_AB[ti]
+                    _merge_exact_ab_psd!(Sigmas[ti], ex_nl.A_var[ti], ex_nl.B_var[ti], ex_nl.cov_AB[ti])
                     A_skew[ti] = ex_nl.A_skew[ti]
                 end
             else
@@ -434,26 +460,24 @@ function solve_single_deme_moments(n::Int, lambda_fn, sgrid::AbstractVector{<:Re
                         tail_ts = sgrid_f[tail_idx]
                         sol_m = solve(ODEProblem(rhs_nl_sw!, u_m0, (s_sw, last(sgrid_f))), Vern7();
                                       saveat = tail_ts, reltol = reltol, abstol = abstol)
-                        if SciMLBase.successful_retcode(sol_m)
-                            for (j_t, ti) in enumerate(tail_idx)
-                                um = sol_m.u[j_t]
-                                pk = max.(0.0, @view um[1:K_max])
-                                spk = sum(pk); spk > 0.0 && (pk ./= spk)
-                                ma = sum(k * pk[k] for k in 1:K_max)
-                                va = max(0.0, sum((k - ma)^2 * pk[k] for k in 1:K_max))
-                                k3a = sum((k - ma)^3 * pk[k] for k in 1:K_max)
-                                m1 = @view um[(K_max + 1):(2 * K_max)]
-                                m2 = @view um[(2 * K_max + 1):(3 * K_max)]
-                                mb = sum(m1)
-                                vb = max(0.0, sum(m2) - mb * mb)
-                                cab = sum(k * m1[k] for k in 1:K_max) - ma * mb
-                                mu_mat[1, ti] = ma
-                                mu_mat[4, ti] = mb
-                                Sigmas[ti][1, 1] = va
-                                Sigmas[ti][4, 4] = vb
-                                Sigmas[ti][1, 4] = Sigmas[ti][4, 1] = cab
-                                A_skew[ti] = va > 1e-12 ? k3a / (va^(3 / 2)) : 0.0
-                            end
+                        SciMLBase.successful_retcode(sol_m) ||
+                            error("exact_root_switch tail master solve failed with retcode $(sol_m.retcode)")
+                        for (j_t, ti) in enumerate(tail_idx)
+                            um = sol_m.u[j_t]
+                            pk = max.(0.0, @view um[1:K_max])
+                            spk = sum(pk); spk > 0.0 && (pk ./= spk)
+                            ma = sum(k * pk[k] for k in 1:K_max)
+                            va = max(0.0, sum((k - ma)^2 * pk[k] for k in 1:K_max))
+                            k3a = sum((k - ma)^3 * pk[k] for k in 1:K_max)
+                            m1 = @view um[(K_max + 1):(2 * K_max)]
+                            m2 = @view um[(2 * K_max + 1):(3 * K_max)]
+                            mb = sum(m1)
+                            vb = max(0.0, sum(m2) - mb * mb)
+                            cab = sum(k * m1[k] for k in 1:K_max) - ma * mb
+                            mu_mat[1, ti] = ma
+                            mu_mat[4, ti] = mb
+                            _merge_exact_ab_psd!(Sigmas[ti], va, vb, cab)
+                            A_skew[ti] = va > 1e-12 ? k3a / (va^(3 / 2)) : 0.0
                         end
                     end
                 end
@@ -712,10 +736,13 @@ function solve_single_deme_sackin_moments(n::Int, lambda_fn, sgrid::AbstractVect
     alg = _choose_moment_solver(solver, stiff_fallback, T)
     nf = T(n)
     n2 = nf * nf
-    use_root_sw = exact_root_switch !== nothing && T === Float64
+    use_root_sw = exact_root_switch !== nothing
     if use_root_sw
         A_star_int = Int(exact_root_switch)
         A_star_int >= 2 || throw(ArgumentError("exact_root_switch must be >= 2, got $exact_root_switch"))
+        T === Float64 || throw(ArgumentError("exact_root_switch does not support Dual/non-Float64 differentiation"))
+        cmode in (:LNA, :NMC2, :Gamma2, :NB2) ||
+            throw(ArgumentError("exact_root_switch is supported for 2nd-order closures (:LNA, :NMC2, :Gamma2, :NB2), got :$cmode"))
         if n <= A_star_int
             ex_sk = solve_exact_sackin_master(n, lambda_fn, sgrid_f; reltol = reltol, abstol = abstol)
             return (
@@ -725,8 +752,8 @@ function solve_single_deme_sackin_moments(n::Int, lambda_fn, sgrid::AbstractVect
                 Q_mean = ex_sk.Q_mean,
                 K_mean = ex_sk.K_mean,
                 A_var = ex_sk.A_var,
-                cov_AQ = zeros(Float64, nt),
-                cov_AK = zeros(Float64, nt),
+                cov_AQ = ex_sk.cov_AQ,
+                cov_AK = ex_sk.cov_AK,
                 K_var = ex_sk.K_var,
                 K_std = ex_sk.K_std,
                 has_negative_variance = false,

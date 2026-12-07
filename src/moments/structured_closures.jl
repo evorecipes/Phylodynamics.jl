@@ -1281,7 +1281,7 @@ function multi_time_moments(res, vars, s_times::AbstractVector{<:Real})
     s_vec = Float64.(s_times)
     nt_q = length(s_vec)
     nt_q >= 1 || throw(ArgumentError("s_times must be non-empty"))
-    issorted(s_vec) || throw(ArgumentError("s_times must be sorted in nondecreasing order"))
+    issorted(s_vec; lt = <=) || throw(ArgumentError("s_times must be strictly increasing (duplicate times yield a singular joint covariance)"))
     if nt_q > 1 && !hasproperty(res, :J)
         throw(ArgumentError("multi_time_moments with multiple times requires `solve_structured_moments(...; save_jacobians = true)`"))
     end
@@ -1357,13 +1357,14 @@ function multi_time_mahalanobis(obs::AbstractVector{<:Real}, res, vars,
     T = promote_type(eltype(mt.mean), eltype(obs))
     r = T.(obs) .- T.(mt.mean)
     quad, _, ok = _generic_cholesky_quad_logdet(r, Matrix{T}(mt.cov), Float64(ridge))
-    stat = ok ? quad : T(Inf)
-    pval = (ok && isfinite(_primal_val(stat))) ? ccdf(Chisq(p), max(0.0, _primal_val(stat))) : 0.0
+    stat = ok ? quad : T(NaN)
+    pval = (ok && isfinite(_primal_val(stat))) ? ccdf(Chisq(p), max(0.0, _primal_val(stat))) : NaN
     z_scores = [_primal_val(mt.sd[i]) > 0.0 ? r[i] / mt.sd[i] : zero(T) for i in 1:p]
     return (
         stat = stat,
         df = p,
         pvalue = pval,
+        cholesky_ok = ok,
         z_scores = z_scores,
         mean = mt.mean,
         cov = mt.cov,

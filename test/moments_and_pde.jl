@@ -87,11 +87,32 @@ using StableRNGs
                     glct_mascot_loglik(bdt, spec_fn, θ0 .- eps_l .* (1:2 .== j); N_pop = 5000.0, I0 = 1.0, res = 200)) / (2 * eps_l) for j in 1:2]
         @test all(isfinite, g_ll_ad)
         @test isapprox(g_ll_ad, g_ll_fd; rtol = 5e-3, atol = 5e-3)
+
+        # Dual promotion through u0_Y / u0_S arguments of glct_mascot_loglik
+        sp_fixed = ph_hyperexponential(7.0, 3.0)
+        b0_fixed = beta0_for_R0(sp_fixed, 2.5)
+        f_u0(v) = glct_mascot_loglik(bdt, _ -> (sp_fixed, b0_fixed), Float64[];
+                                     u0_S = v[1], u0_Y = [v[2], v[3]], N_pop = 5000.0, res = 150)
+        v0 = [4999.0, 0.5, 0.5]
+        g_u0_ad = ForwardDiff.gradient(f_u0, v0)
+        eps_u = 1e-4
+        g_u0_fd = [(f_u0(v0 .+ eps_u .* (1:3 .== j)) - f_u0(v0 .- eps_u .* (1:3 .== j))) / (2 * eps_u) for j in 1:3]
+        @test all(isfinite, g_u0_ad)
+        @test isapprox(g_u0_ad, g_u0_fd; rtol = 5e-3, atol = 5e-3)
+
+        # Input validation for PhaseTypeSpec & ph_seir
+        @test_throws ArgumentError PhaseTypeSpec("bad_alpha", [-0.1, 1.1], [-1.0 0.0; 0.0 -1.0])
+        @test_throws ArgumentError PhaseTypeSpec("pos_diag", [1.0, 0.0], [1.0 0.0; 0.0 -1.0])
+        @test_throws ArgumentError PhaseTypeSpec("neg_offdiag", [1.0, 0.0], [-1.0 -0.2; 0.0 -1.0])
+        @test_throws ArgumentError PhaseTypeSpec("neg_beta", [1.0, 0.0], [-1.0 0.0; 0.0 -1.0]; beta_rel = [1.0, -0.5])
+        @test_throws ArgumentError ph_seir(0, 3.0, 1, 5.0)
+        @test_throws ArgumentError ph_seir(1, -3.0, 1, 5.0)
     end
 
     @testset "Godambe / Huber-White sandwich covariance" begin
         # Under normal negative log-likelihood f_i(θ) = 0.5 * (θ - y_i)^2 / σ^2:
-        # H_bar = 1/σ^2, J_score = var(y_i) / σ^4, V_sand = var(y_i), se_inflation = sqrt(var(y_i)) / σ
+        # H_bar = 1/σ^2, J_score = sample_var(y_i) / σ^4 (centered default, 1/(B-1)),
+        # V_sand = sample_var(y_i), se_inflation = sqrt(sample_var(y_i)) / σ
         rng = StableRNG(1234)
         σ_model = 1.0
         σ_true = 2.0
@@ -99,12 +120,27 @@ using StableRNGs
         ybar = sum(ys) / length(ys)
         fns = [θ -> 0.5 * ((θ[1] - y) / σ_model)^2 for y in ys]
         gs = godambe_sandwich(fns, [ybar])
-        emp_var = sum((y - ybar)^2 for y in ys) / length(ys)
+        sample_var = sum((y - ybar)^2 for y in ys) / (length(ys) - 1)
+        emp_var_1b = sum((y - ybar)^2 for y in ys) / length(ys)
+        @test gs.H_is_posdef
         @test isapprox(gs.H_bar[1, 1], 1.0; atol = 1e-10)
-        @test isapprox(gs.V_sand[1, 1], emp_var; rtol = 1e-8)
-        @test isapprox(gs.se_inflation[1], sqrt(emp_var) / σ_model; rtol = 1e-8)
+        @test isapprox(gs.V_sand[1, 1], sample_var; rtol = 1e-8)
+        @test isapprox(gs.se_inflation[1], sqrt(sample_var) / σ_model; rtol = 1e-8)
         @test abs(gs.mean_score[1]) < 1e-10
         @test abs(gs.one_step_bias[1]) < 1e-10
+
+        # Uncentered (1/B) mode explicitly matches 1/B empirical outer product
+        gs_unc = godambe_sandwich(fns, [ybar]; centered = false)
+        @test isapprox(gs_unc.V_sand[1, 1], emp_var_1b; rtol = 1e-8)
+
+        # Indefinite / negative-definite Hessian flags H_is_posdef == false and NaN SEs
+        scores_indef = [[1.0], [-1.0], [0.5], [-0.5]]
+        hess_indef = [fill(-2.0, 1, 1) for _ in 1:4]
+        gs_indef = godambe_sandwich(scores_indef, hess_indef)
+        @test !gs_indef.H_is_posdef
+        @test all(isnan, gs_indef.se_hess)
+        @test all(isnan, gs_indef.se_sand)
+        @test all(isnan, gs_indef.se_inflation)
     end
 
     @testset "Infection-Age PDE & stepped PhaseType grid equivalence" begin
@@ -131,6 +167,8 @@ using StableRNGs
             @test pde.cherries > 0.0 && pde.sackin > 0.0
             @test !pde.early_foi_break
         end
+        @test_throws ArgumentError solve_infection_age_pde(k_ph, b_ph_el, 10_000.0, 20.0, 25.0, 50.0;
+                                                           h = 0.05, seed_mode = :invalid_mode)
     end
 
     @testset "Exact Kingman masters & single-deme typed closures" begin
@@ -378,10 +416,59 @@ using StableRNGs
 
         # Mahalanobis test: exact 0 at obs == mean, strongly rejected under large shift
         mh0 = multi_time_mahalanobis(mt.mean, res_jac, (:A_tot, :C_tot), s_pts)
+        @test mh0.cholesky_ok
         @test isapprox(mh0.stat, 0.0; atol = 1e-12)
         @test isapprox(mh0.pvalue, 1.0; atol = 1e-12)
         mh_bad = multi_time_mahalanobis(mt.mean .+ 6.0 .* mt.sd, res_jac, (:A_tot, :C_tot), s_pts)
-        @test mh_bad.stat > 20.0 && mh_bad.pvalue < 1e-3
+        @test mh_bad.cholesky_ok && mh_bad.stat > 20.0 && mh_bad.pvalue < 1e-3
+
+        # Duplicate query times are rejected; non-PD covariance returns NaN (never false p=0 rejection)
+        @test_throws ArgumentError multi_time_moments(res_jac, (:A_tot,), [1.0, 1.0, 2.5])
+        bad_sigmas = [-10.0 .* Matrix{Float64}(I, size(S, 1), size(S, 1)) for S in res_jac.Sigma]
+        res_bad_cov = merge(res_jac, (Sigma = bad_sigmas,))
+        mh_fail = multi_time_mahalanobis(mt.mean, res_bad_cov, (:A_tot, :C_tot), s_pts; ridge = 0.0)
+        @test !mh_fail.cholesky_ok && isnan(mh_fail.stat) && isnan(mh_fail.pvalue)
+
+        # Quantitative check of multi-time cross-covariance Cov(A_tot(s1), A_tot(s2)) vs exact Gillespie MC
+        rng_mt = StableRNG(4049)
+        n_rep_mt = 600
+        a_s1 = Vector{Float64}(undef, n_rep_mt)
+        a_s2 = Vector{Float64}(undef, n_rep_mt)
+        for rep in 1:n_rep_mt
+            a1, a2 = 10, 10
+            s_cur = 0.0
+            rec1 = false
+            while s_cur < 2.5
+                s_lim = (!rec1 && s_cur < 1.0) ? 1.0 : 2.5
+                r11 = w11 * a1 * (a1 - 1); r22 = w22 * a2 * (a2 - 1)
+                r12 = w12 * a1 * a2;       r21 = w21 * a2 * a1
+                j12 = max(0.0, tr12 - w12 * a1) * a2
+                j21 = max(0.0, tr21 - w21 * a2) * a1
+                rtot = r11 + r22 + r12 + r21 + j12 + j21
+                dt = rtot > 0.0 ? (-log(rand(rng_mt)) / rtot) : Inf
+                if s_cur + dt >= s_lim
+                    s_cur = s_lim
+                    if !rec1 && s_cur >= 1.0 - 1e-12
+                        a_s1[rep] = Float64(a1 + a2)
+                        rec1 = true
+                    end
+                    continue
+                end
+                s_cur += dt
+                u = rand(rng_mt) * rtot
+                if (u -= r11) <= 0.0; a1 -= 1
+                elseif (u -= r22) <= 0.0; a2 -= 1
+                elseif (u -= r12) <= 0.0; a2 -= 1
+                elseif (u -= r21) <= 0.0; a1 -= 1
+                elseif (u -= j12) <= 0.0; a2 -= 1; a1 += 1
+                else; a1 -= 1; a2 += 1
+                end
+            end
+            a_s2[rep] = Float64(a1 + a2)
+        end
+        m_s1 = sum(a_s1) / n_rep_mt; m_s2 = sum(a_s2) / n_rep_mt
+        emp_cov_12 = sum((a_s1[k] - m_s1) * (a_s2[k] - m_s2) for k in 1:n_rep_mt) / (n_rep_mt - 1)
+        @test isapprox(mt.cov[1, 3], emp_cov_12; rtol = 0.25, atol = 0.35)
 
         # ForwardDiff gradient through multi-time gaussian_synthetic_loglik
         obs_gsl = mt.mean .+ 0.3 .* mt.sd
@@ -425,8 +512,9 @@ using StableRNGs
         r_nb2 = solve_structured_moments(tf2_s, [4, 4]; states = (:lineages, :cherries), closure = NB2(), sgrid = sgrid_2)
         r_spx2 = solve_structured_moments(tf2_s, [4, 4]; states = (:lineages, :cherries), closure = NB2Simplex(), sgrid = sgrid_2)
         @test !r_spx2.has_negative_variance
-        # Near the MRCA (end of horizon), NB2Simplex respects sum(A_i) >= 1 and avoids over-inflated A_tot variance
+        # Near the MRCA (end of horizon), NB2Simplex respects sum(A_i) >= 1 and tracks exact tail A_tot variance
         @test r_spx2.A_tot_var[end] <= r_nb2.A_tot_var[end] + 1e-6
+        @test abs(r_spx2.A_tot_var[end] - ex2.A_var[end]) <= abs(r_nb2.A_tot_var[end] - ex2.A_var[end]) + 1e-3
         @test maximum(abs.(r_spx2.A_tot_mean .- ex2.A_mean)) < 0.35
 
         # ForwardDiff gradient through NB2Simplex() matches central finite differences
@@ -466,10 +554,25 @@ using StableRNGs
         @test abs(sk_hyb.K_std[end] - ex_sk.K_std[end]) < abs(sk_plain.K_std[end] - ex_sk.K_std[end]) + 1.0
         @test isapprox(sk_hyb.K_std[end], ex_sk.K_std[end]; rtol = 0.05)
 
-        # Small-n direct exact master delegation when n <= exact_root_switch
+        # Small-n direct exact master delegation when n <= exact_root_switch + PSD covariance check
+        for S_mat in r_hyb.Sigma
+            @test isapprox(S_mat, S_mat'; atol = 1e-12)
+            @test minimum(eigvals(Symmetric(S_mat))) >= -1e-10
+        end
         sk_small = solve_single_deme_sackin_moments(8, _ -> 0.5, sgrid_hyb; closure = NB2(), exact_root_switch = 10)
         ex_sk8 = solve_exact_sackin_master(8, _ -> 0.5, sgrid_hyb)
         @test isapprox(sk_small.K_std[end], ex_sk8.K_std[end]; atol = 1e-10)
+        @test isapprox(sk_small.cov_AQ, ex_sk8.cov_AQ; atol = 1e-10)
+        @test isapprox(sk_small.cov_AK, ex_sk8.cov_AK; atol = 1e-10)
+        @test any(x -> abs(x) > 1e-4, ex_sk8.cov_AK)
+
+        # Unsupported exact_root_switch combinations throw ArgumentError instead of silently ignoring
+        @test_throws ArgumentError solve_single_deme_moments(15, _ -> 0.5, sgrid_hyb;
+            closure = NB2(), sample_times = [2.0], sample_counts = [5], exact_root_switch = 10)
+        @test_throws ArgumentError solve_single_deme_moments(15, _ -> ForwardDiff.Dual(0.5, 1.0), sgrid_hyb;
+            closure = NB2(), exact_root_switch = 10)
+        @test_throws ArgumentError solve_single_deme_sackin_moments(15, _ -> ForwardDiff.Dual(0.5, 1.0), sgrid_hyb;
+            closure = NB2(), exact_root_switch = 10)
     end
 end
 

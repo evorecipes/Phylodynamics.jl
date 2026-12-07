@@ -36,6 +36,7 @@ struct CompiledReaction
     rate_fn::Any
     has_custom_rate::Bool
     is_time_varying::Bool
+    only_use_rate::Bool
 end
 
 function CompiledReaction(
@@ -48,7 +49,7 @@ function CompiledReaction(
         name, role, src_deme, dst_deme, same_deme,
         rate_param_idx, rate_scale, div_pop, pop_param_idx,
         reactant_idx, reactant_stoich, net_stoich, nz_stoich,
-        nothing, false, false,
+        nothing, false, false, false,
     )
 end
 
@@ -217,10 +218,11 @@ function compile_catalyst_model(
 
         rname = Symbol("rxn_", r_i, "_", lowercase(string(spec.role)))
         nz_st = [(si, net[si]) for si in 1:n_sp if net[si] != 0]
+        only_ur = hasproperty(rx, :only_use_rate) ? Bool(rx.only_use_rate) : false
         push!(compiled, CompiledReaction(
             rname, role, src_d, dst_d, same_d,
             rate_idx, rate_scale, div_pop, pop_idx,
-            r_idx, r_st, net, nz_st, rfn, !isnothing(rfn), is_tv,
+            r_idx, r_st, net, nz_st, rfn, !isnothing(rfn), is_tv, only_ur,
         ))
     end
 
@@ -311,6 +313,12 @@ fallback `rx.rate_fn(X, p, t)` for nonlinear, state-dependent, or seasonal rate 
         _eval_custom_rate_f64(rx, X, p, t)
     end
     rate > 0.0 || return 0.0
+    if rx.only_use_rate
+        @inbounds for j in eachindex(rx.reactant_idx)
+            Float64(X[rx.reactant_idx[j]]) >= Float64(rx.reactant_stoich[j]) - 1e-9 || return 0.0
+        end
+        return rate
+    end
     prod_val = 1.0
     @inbounds for j in eachindex(rx.reactant_idx)
         xj = Float64(X[rx.reactant_idx[j]])
@@ -321,7 +329,13 @@ fallback `rx.rate_fn(X, p, t)` for nonlinear, state-dependent, or seasonal rate 
         elseif st == 2
             prod_val *= xj * max(0.0, xj - 1.0) * 0.5
         else
-            prod_val *= xj^st
+            ff = xj
+            fac = 1.0
+            for k in 1:(st - 1)
+                ff *= max(0.0, xj - k)
+                fac *= (k + 1)
+            end
+            prod_val *= ff / fac
         end
     end
     return max(0.0, rate * prod_val)
@@ -346,6 +360,12 @@ end
         T(_eval_custom_rate_generic(rx, X, p, t))
     end
     _primal_val(rate) > 0.0 || return zero(T)
+    if rx.only_use_rate
+        @inbounds for j in eachindex(rx.reactant_idx)
+            _primal_val(X[rx.reactant_idx[j]]) >= Float64(rx.reactant_stoich[j]) - 1e-9 || return zero(T)
+        end
+        return rate
+    end
     prod_val = one(T)
     @inbounds for j in eachindex(rx.reactant_idx)
         xj = T(X[rx.reactant_idx[j]])
@@ -356,7 +376,13 @@ end
         elseif st == 2
             prod_val *= xj * max(zero(T), xj - one(T)) * T(0.5)
         else
-            prod_val *= xj^st
+            ff = xj
+            fac = one(T)
+            for k in 1:(st - 1)
+                ff *= max(zero(T), xj - T(k))
+                fac *= T(k + 1)
+            end
+            prod_val *= ff / fac
         end
     end
     val = rate * prod_val

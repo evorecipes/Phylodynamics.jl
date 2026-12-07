@@ -448,16 +448,18 @@ function solve_coalescent_odes(tfgy::TFGY, samples::AbstractVector{<:Real};
     layout = _coalescent_moment_layout(m, states, character_states, costs;
         max_states, max_parsimony_classes)
     u0 = _coalescent_moment_initial(layout, samples)
+    T_s = Float64(T_sample)
+    t_0 = Float64(t0)
     F_buf = zeros(Float64, m, m)
     G_buf = zeros(Float64, m, m)
     Y_buf = zeros(Float64, m)
     p_buf = zeros(Float64, m)
     means_buf = zeros(Float64, m)
     function rhs!(du, u, p, s)
-        _moment_fgy_at!(F_buf, G_buf, Y_buf, tfgy, Float64(clamp(T_sample - s, t0, T_sample)))
+        _moment_fgy_at!(F_buf, G_buf, Y_buf, tfgy, clamp(T_s - Float64(s), t_0, T_s))
         _coalescent_moment_rhs!(du, u, F_buf, G_buf, Y_buf, layout; p_buf=p_buf, means_buf=means_buf)
     end
-    duration = Float64(T_sample - t0)
+    duration = T_s - t_0
     grid = collect(0.0:Float64(dt):duration)
     last(grid) < duration && push!(grid, duration)
     root = ContinuousCallback((u, t, integrator) -> sum(view(u, layout.groups[:lineages])) - 1,
@@ -465,12 +467,26 @@ function solve_coalescent_odes(tfgy::TFGY, samples::AbstractVector{<:Real};
     problem = ODEProblem(rhs!, u0, (0.0, duration))
     sol = solve(problem, solver; saveat=grid, callback=root, reltol, abstol)
     SciMLBase.successful_retcode(sol) || error("coalescent moment integration failed: $(sol.retcode)")
+    times_tf = tfgy.times
     for (s, u) in zip(sol.t, sol.u)
-        _, _, Y = _moment_fgy_at(tfgy, clamp(T_sample - s, t0, T_sample))
+        t_cur = clamp(T_s - Float64(s), t_0, T_s)
+        h_idx = clamp(searchsortedlast(times_tf, t_cur; rev=true), 1, length(times_tf) - 1)
+        w_t = (t_cur - times_tf[h_idx + 1]) / (times_tf[h_idx] - times_tf[h_idx + 1])
+        Yh = tfgy.Ys[h_idx]; Yh1 = tfgy.Ys[h_idx + 1]
+        @inbounds for j in 1:m
+            Y_buf[j] = w_t * Yh[j] + (1.0 - w_t) * Yh1[j]
+        end
         A = view(u, layout.groups[:lineages])
-        tolerance = 100 .* (abstol .+ reltol .* max.(Y, 1))
-        all((-tolerance .<= A) .& (A .<= Y .+ tolerance)) ||
-            throw(DomainError(T_sample - s,
+        ok_bounds = true
+        @inbounds for j in 1:m
+            tol_j = 100.0 * (abstol + reltol * max(Y_buf[j], 1.0))
+            if !(-tol_j <= A[j] <= Y_buf[j] + tol_j)
+                ok_bounds = false
+                break
+            end
+        end
+        ok_bounds ||
+            throw(DomainError(T_s - s,
                 "moment approximation left 0 <= A <= Y; restrict the interval or revise the sampling/demography"))
     end
     final = last(sol.u)

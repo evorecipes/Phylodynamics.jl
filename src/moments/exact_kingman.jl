@@ -129,6 +129,8 @@ function solve_exact_sackin_master(n::Int, lambda_fn, sgrid::AbstractVector{<:Re
     Q_mean = zeros(Float64, nt)
     K_mean = zeros(Float64, nt)
     K_var = zeros(Float64, nt)
+    cov_AQ = zeros(Float64, nt)
+    cov_AK = zeros(Float64, nt)
     for (ti, u) in enumerate(sol.u)
         pk = view(u, 1:n)
         qk = view(u, (n + 1):(2 * n))
@@ -138,11 +140,14 @@ function solve_exact_sackin_master(n::Int, lambda_fn, sgrid::AbstractVector{<:Re
         m2a = sum(k * k * pk[k] for k in 1:n)
         A_mean[ti] = ma
         A_var[ti] = max(0.0, m2a - ma * ma)
-        Q_mean[ti] = sum(qk)
+        mq = sum(qk)
+        Q_mean[ti] = mq
         km = sum(mk)
         km2 = sum(vk)
         K_mean[ti] = km
         K_var[ti] = max(0.0, km2 - km * km)
+        cov_AQ[ti] = sum(k * qk[k] for k in 1:n) - ma * mq
+        cov_AK[ti] = sum(k * mk[k] for k in 1:n) - ma * km
     end
     return (
         s = sgrid_f,
@@ -152,6 +157,8 @@ function solve_exact_sackin_master(n::Int, lambda_fn, sgrid::AbstractVector{<:Re
         K_mean = K_mean,
         K_var = K_var,
         K_std = sqrt.(K_var),
+        cov_AQ = cov_AQ,
+        cov_AK = cov_AK,
     )
 end
 
