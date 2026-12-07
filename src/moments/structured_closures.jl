@@ -226,6 +226,9 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
 
     # Optional heterochronous sampling impulses via PresetTimeCallback
     cb = nothing
+    pulse_ts = Float64[]
+    pulse_u_pre = Vector{Vector{T}}()
+    pulse_u_post = Vector{Vector{T}}()
     if sample_times !== nothing || sample_times_fwd !== nothing || sample_counts !== nothing
         (sample_times !== nothing && sample_times_fwd !== nothing) &&
             throw(ArgumentError("Specify only one of `sample_times` (backward) or `sample_times_fwd` (forward)"))
@@ -277,12 +280,16 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
         if !isempty(pulse_map)
             ts_cb = sort!(collect(keys(pulse_map)))
             dns_cb = Vector{Vector{T}}([pulse_map[t_k] for t_k in ts_cb])
+            pulse_ts = ts_cb
+            pulse_u_pre = Vector{Vector{T}}(undef, length(ts_cb))
+            pulse_u_post = Vector{Vector{T}}(undef, length(ts_cb))
             lin_r = g[:lineages]
             cb = PresetTimeCallback(ts_cb, integrator -> begin
                 t_now = Float64(integrator.t)
                 idx_cb = argmin(abs.(ts_cb .- t_now))
                 dn = dns_cb[idx_cb]
                 u_int = integrator.u
+                pulse_u_pre[idx_cb] = copy(u_int)
                 @inbounds for i in 1:m
                     u_int[lin_r[i]] += dn[i]
                 end
@@ -298,6 +305,7 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
                         u_int[qr[i]] += dn[i]
                     end
                 end
+                pulse_u_post[idx_cb] = copy(u_int)
             end; save_positions = (false, false))
         end
     end
@@ -411,7 +419,21 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
         nt = length(sgrid_f)
         mu_mat = hcat(sol.u...)
         Sigmas = [zeros(T, d, d) for _ in 1:nt]
-        return _pack_structured_result(cmode, layout, sgrid_f, T_s, mu_mat, Sigmas, nothing)
+        pulse_data = if !isempty(pulse_ts) && all(i -> isassigned(pulse_u_pre, i) && isassigned(pulse_u_post, i), eachindex(pulse_ts))
+            np = length(pulse_ts)
+            (
+                times = pulse_ts,
+                mu_pre = [Vector{T}(pulse_u_pre[i][1:d]) for i in 1:np],
+                mu_post = [Vector{T}(pulse_u_post[i][1:d]) for i in 1:np],
+                Sigma_pre = [zeros(T, d, d) for _ in 1:np],
+                Sigma_post = [zeros(T, d, d) for _ in 1:np],
+                J_pre = nothing,
+                J_post = nothing,
+            )
+        else
+            nothing
+        end
+        return _pack_structured_result(cmode, layout, sgrid_f, T_s, mu_mat, Sigmas, nothing, pulse_data)
     end
 
     pair_idx = [(p, q) for p in 1:d for q in p:d]
@@ -873,51 +895,88 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
     SciMLBase.successful_retcode(sol) ||
         error("solve_structured_moments ($cmode) ODE solve failed with retcode $(sol.retcode)")
 
+    function _unpack_sigma(u_vec)
+        Smat = zeros(T, d, d)
+        @inbounds for (idx, (p, q)) in enumerate(pair_idx)
+            Smat[p, q] = Smat[q, p] = u_vec[d + idx]
+        end
+        return Smat
+    end
+
+    du_tmp = save_jacobians ? similar(u0) : nothing
+    function _eval_jeff(u_vec, t_s::Float64)
+        rhs2!(du_tmp, u_vec, nothing, t_s)
+        J_eff = copy(J)
+        if use_k3
+            is_nb = (cmode === :NB2 || cmode === :NB2_simplex)
+            @inbounds for q in 1:d
+                hu_q = H_u[q]; hv_q = H_v[q]; hc_q = H_c[q]
+                for r in eachindex(hc_q)
+                    u_r = hu_q[r]; v_r = hv_q[r]; c_r = hc_q[r]
+                    if u_r == v_r
+                        iu = _mc_safe_inv(z_buf[u_r], 1e-5)
+                        d_u = (is_nb && layout.discrete_mask[u_r]) ? one(T) : zero(T)
+                        J_eff[q, u_r] += c_r * (T(2) * max(zero(T), S[u_r, u_r]) * iu - d_u)
+                    elseif !sackin_mask[u_r] && sackin_mask[v_r]
+                        # Matches _struct_k3 regression branch for mixed non-Sackin/Sackin pairs
+                        if _primal_val(S[u_r, u_r]) > 0.0
+                            iu = _mc_safe_inv(z_buf[u_r], 1e-5)
+                            d_u = (is_nb && layout.discrete_mask[u_r]) ? one(T) : zero(T)
+                            J_eff[q, v_r] += c_r * (T(2) * max(zero(T), S[u_r, u_r]) * iu - d_u)
+                        end
+                    elseif sackin_mask[u_r] && !sackin_mask[v_r]
+                        if _primal_val(S[v_r, v_r]) > 0.0
+                            iv = _mc_safe_inv(z_buf[v_r], 1e-5)
+                            d_v = (is_nb && layout.discrete_mask[v_r]) ? one(T) : zero(T)
+                            J_eff[q, u_r] += c_r * (T(2) * max(zero(T), S[v_r, v_r]) * iv - d_v)
+                        end
+                    else
+                        iu = _mc_safe_inv(z_buf[u_r], 1e-5)
+                        iv = _mc_safe_inv(z_buf[v_r], 1e-5)
+                        J_eff[q, u_r] += c_r * (T(2) / T(3)) * S[u_r, v_r] * iu
+                        J_eff[q, v_r] += c_r * (T(2) / T(3)) * S[u_r, v_r] * iv
+                    end
+                end
+            end
+        end
+        return J_eff
+    end
+
     nt = length(sgrid_f)
     mu_mat = zeros(T, d, nt)
     Sigmas = Vector{Matrix{T}}(undef, nt)
     J_traj = save_jacobians ? Vector{Matrix{T}}(undef, nt) : nothing
-    du_tmp = save_jacobians ? similar(u0) : nothing
     for (ti, u) in enumerate(sol.u)
         mu_mat[:, ti] .= u[1:d]
-        Smat = zeros(T, d, d)
-        for (idx, (p, q)) in enumerate(pair_idx)
-            Smat[p, q] = Smat[q, p] = u[d + idx]
-        end
-        Sigmas[ti] = Smat
+        Sigmas[ti] = _unpack_sigma(u)
         if save_jacobians
-            rhs2!(du_tmp, u, nothing, sgrid_f[ti])
-            J_eff = copy(J)
-            if use_k3
-                is_nb = (cmode === :NB2 || cmode === :NB2_simplex)
-                @inbounds for q in 1:d
-                    hu_q = H_u[q]; hv_q = H_v[q]; hc_q = H_c[q]
-                    for r in eachindex(hc_q)
-                        u_r = hu_q[r]; v_r = hv_q[r]; c_r = hc_q[r]
-                        if u_r == v_r
-                            iu = _mc_safe_inv(z_buf[u_r], 1e-5)
-                            d_u = (is_nb && layout.discrete_mask[u_r]) ? one(T) : zero(T)
-                            J_eff[q, u_r] += c_r * (T(2) * max(zero(T), S[u_r, u_r]) * iu - d_u)
-                        else
-                            iu = _mc_safe_inv(z_buf[u_r], 1e-5)
-                            iv = _mc_safe_inv(z_buf[v_r], 1e-5)
-                            J_eff[q, u_r] += c_r * (T(2) / T(3)) * S[u_r, v_r] * iu
-                            J_eff[q, v_r] += c_r * (T(2) / T(3)) * S[u_r, v_r] * iv
-                        end
-                    end
-                end
-            end
-            J_traj[ti] = J_eff
+            J_traj[ti] = _eval_jeff(u, sgrid_f[ti])
         end
     end
 
-    return _pack_structured_result(cmode, layout, sgrid_f, T_s, mu_mat, Sigmas, J_traj)
+    pulse_data = if !isempty(pulse_ts) && all(i -> isassigned(pulse_u_pre, i) && isassigned(pulse_u_post, i), eachindex(pulse_ts))
+        np = length(pulse_ts)
+        (
+            times = pulse_ts,
+            mu_pre = [Vector{T}(pulse_u_pre[i][1:d]) for i in 1:np],
+            mu_post = [Vector{T}(pulse_u_post[i][1:d]) for i in 1:np],
+            Sigma_pre = [_unpack_sigma(pulse_u_pre[i]) for i in 1:np],
+            Sigma_post = [_unpack_sigma(pulse_u_post[i]) for i in 1:np],
+            J_pre = save_jacobians ? [_eval_jeff(pulse_u_pre[i], pulse_ts[i]) for i in 1:np] : nothing,
+            J_post = save_jacobians ? [_eval_jeff(pulse_u_post[i], pulse_ts[i]) for i in 1:np] : nothing,
+        )
+    else
+        nothing
+    end
+
+    return _pack_structured_result(cmode, layout, sgrid_f, T_s, mu_mat, Sigmas, J_traj, pulse_data)
 end
 
 function _pack_structured_result(closure::Symbol, layout::StructuredMomentLayout,
     sgrid::Vector{Float64}, T_sample::Float64,
     mu_mat::Matrix{T}, Sigmas::Vector{Matrix{T}},
-    J_traj::Union{Nothing,Vector{Matrix{T}}} = nothing) where {T<:Real}
+    J_traj::Union{Nothing,Vector{Matrix{T}}} = nothing,
+    pulse_data = nothing) where {T<:Real}
     nt = length(sgrid)
     g = layout.groups
     m = layout.m
@@ -1015,6 +1074,9 @@ function _pack_structured_result(closure::Symbol, layout::StructuredMomentLayout
 
     if J_traj !== nothing
         out[:J] = J_traj
+    end
+    if pulse_data !== nothing
+        out[:pulse_data] = pulse_data
     end
 
     return (; out...)
@@ -1224,36 +1286,84 @@ function normalized_sackin_moments(res, n::Int)
     )
 end
 
-# Interpolate Jacobian J(s) linearly along saved grid res.s (AD-generic)
-function _interp_jac(J_traj::Vector{Matrix{T}}, sgrid::Vector{Float64}, s_val::Float64) where {T<:Real}
+# Interpolate Jacobian J(s) linearly along saved grid res.s (AD-generic), respecting any pulse discontinuities.
+# `side` is :right (default, right-continuous at pulse times) or :left (left limit approaching a pulse from below).
+function _interp_jac(J_traj::Vector{Matrix{T}}, sgrid::Vector{Float64}, s_val::Float64;
+                     pulse_data = nothing, side::Symbol = :right) where {T<:Real}
     nt = length(sgrid)
+    if pulse_data === nothing || pulse_data.J_pre === nothing || isempty(pulse_data.times)
+        s_val <= first(sgrid) && return J_traj[1]
+        s_val >= last(sgrid) && return J_traj[nt]
+        idx = clamp(searchsortedlast(sgrid, s_val), 1, nt - 1)
+        w = (s_val - sgrid[idx]) / (sgrid[idx + 1] - sgrid[idx])
+        return (1.0 - w) .* J_traj[idx] .+ w .* J_traj[idx + 1]
+    end
+    pts = pulse_data.times
+    for (pi, tp) in enumerate(pts)
+        if abs(s_val - tp) <= 1e-12
+            return side === :left ? pulse_data.J_pre[pi] : pulse_data.J_post[pi]
+        end
+    end
     s_val <= first(sgrid) && return J_traj[1]
     s_val >= last(sgrid) && return J_traj[nt]
     idx = clamp(searchsortedlast(sgrid, s_val), 1, nt - 1)
-    w = (s_val - sgrid[idx]) / (sgrid[idx + 1] - sgrid[idx])
-    return (1.0 - w) .* J_traj[idx] .+ w .* J_traj[idx + 1]
+    t_lo = sgrid[idx]; J_lo = J_traj[idx]
+    t_hi = sgrid[idx + 1]; J_hi = J_traj[idx + 1]
+    # Narrow [t_lo, t_hi] to the continuous sub-interval between adjacent pulses
+    for (pi, tp) in enumerate(pts)
+        if tp > t_lo + 1e-12 && tp < t_hi - 1e-12
+            if tp < s_val
+                t_lo = tp; J_lo = pulse_data.J_post[pi]
+            else
+                t_hi = tp; J_hi = pulse_data.J_pre[pi]
+                break
+            end
+        elseif abs(tp - t_lo) <= 1e-12
+            J_lo = pulse_data.J_post[pi]
+        elseif abs(tp - t_hi) <= 1e-12
+            J_hi = pulse_data.J_pre[pi]
+        end
+    end
+    w = (s_val - t_lo) / max(t_hi - t_lo, 1e-15)
+    return (1.0 - w) .* J_lo .+ w .* J_hi
 end
 
 # Propagate fundamental transition matrix Φ from s_a to s_b along dΦ/ds = J(s) Φ via
 # stability-controlled RK4 (adapting substeps so h * ||J||_1 <= 0.25; AD-generic)
 function _propagate_phi(J_traj::Vector{Matrix{T}}, sgrid::Vector{Float64},
-                        s_a::Float64, s_b::Float64; n_sub_per_grid::Int = 2) where {T<:Real}
+                        s_a::Float64, s_b::Float64; n_sub_per_grid::Int = 2,
+                        pulse_data = nothing) where {T<:Real}
     d = size(J_traj[1], 1)
     Phi = Matrix{T}(I, d, d)
     s_b <= s_a + 1e-14 && return Phi
-    # Collect grid knots strictly between s_a and s_b so piecewise-linear J(s) has no interior kinks
+    # Collect grid knots and pulse times strictly between s_a and s_b so J(s) is smooth on every sub-interval
     knots = Float64[s_a]
     for sg in sgrid
         if sg > s_a + 1e-12 && sg < s_b - 1e-12
             push!(knots, sg)
         end
     end
+    if pulse_data !== nothing && !isempty(pulse_data.times)
+        for tp in pulse_data.times
+            if tp > s_a + 1e-12 && tp < s_b - 1e-12
+                push!(knots, tp)
+            end
+        end
+    end
     push!(knots, s_b)
-    for ki in 1:(length(knots) - 1)
-        ta = knots[ki]; tb = knots[ki + 1]
+    sort!(knots)
+    # Deduplicate near-identical knots
+    uknots = Float64[knots[1]]
+    for kv in knots[2:end]
+        if kv > last(uknots) + 1e-12
+            push!(uknots, kv)
+        end
+    end
+    for ki in 1:(length(uknots) - 1)
+        ta = uknots[ki]; tb = uknots[ki + 1]
         dt_k = tb - ta
-        J_a = _interp_jac(J_traj, sgrid, ta)
-        J_b = _interp_jac(J_traj, sgrid, tb)
+        J_a = _interp_jac(J_traj, sgrid, ta; pulse_data = pulse_data, side = :right)
+        J_b = _interp_jac(J_traj, sgrid, tb; pulse_data = pulse_data, side = :left)
         # 1-norm upper bound on J over [ta, tb] for RK4 stability (h * ||J||_1 <= 0.25 << 2.785)
         norm_J = 0.0
         @inbounds for col in 1:d
@@ -1271,9 +1381,9 @@ function _propagate_phi(J_traj::Vector{Matrix{T}}, sgrid::Vector{Float64},
             t0 = ta + (sub - 1) * h
             tm = t0 + 0.5 * h
             t1 = t0 + h
-            J0 = _interp_jac(J_traj, sgrid, t0)
-            Jm = _interp_jac(J_traj, sgrid, tm)
-            J1 = _interp_jac(J_traj, sgrid, t1)
+            J0 = sub == 1 ? J_a : _interp_jac(J_traj, sgrid, t0; pulse_data = pulse_data, side = :right)
+            Jm = _interp_jac(J_traj, sgrid, tm; pulse_data = pulse_data, side = :right)
+            J1 = sub == n_sub ? J_b : _interp_jac(J_traj, sgrid, t1; pulse_data = pulse_data, side = :left)
             k1 = J0 * Phi
             k2 = Jm * (Phi .+ (0.5 * h) .* k1)
             k3 = Jm * (Phi .+ (0.5 * h) .* k2)
@@ -1349,11 +1459,24 @@ function multi_time_moments(res, vars, s_times::AbstractVector{<:Real})
     T = eltype(res.mu)
     d = res.layout.nstates
 
-    # Extract interpolated (mu, Sigma) at each requested time
+    # Extract piecewise-continuous (mu, Sigma) at each requested time without smearing across pulses
     nt_g = length(sgrid)
+    pulse_data = hasproperty(res, :pulse_data) ? res.pulse_data : nothing
     mus = Vector{Vector{T}}(undef, nt_q)
     Sigs = Vector{Matrix{T}}(undef, nt_q)
     for (ti, sv) in enumerate(s_vec)
+        matched_pulse = false
+        if pulse_data !== nothing && !isempty(pulse_data.times)
+            for (pi, tp) in enumerate(pulse_data.times)
+                if abs(sv - tp) <= 1e-12
+                    mus[ti] = pulse_data.mu_post[pi]
+                    Sigs[ti] = pulse_data.Sigma_post[pi]
+                    matched_pulse = true
+                    break
+                end
+            end
+        end
+        matched_pulse && continue
         if sv <= first(sgrid)
             mus[ti] = Vector{T}(view(res.mu, :, 1))
             Sigs[ti] = res.Sigma[1]
@@ -1362,24 +1485,46 @@ function multi_time_moments(res, vars, s_times::AbstractVector{<:Real})
             Sigs[ti] = res.Sigma[nt_g]
         else
             idx = clamp(searchsortedlast(sgrid, sv), 1, nt_g - 1)
-            w = (sv - sgrid[idx]) / (sgrid[idx + 1] - sgrid[idx])
-            mus[ti] = (1.0 - w) .* view(res.mu, :, idx) .+ w .* view(res.mu, :, idx + 1)
-            Sigs[ti] = (1.0 - w) .* res.Sigma[idx] .+ w .* res.Sigma[idx + 1]
+            t_lo = sgrid[idx]; mu_lo = Vector{T}(view(res.mu, :, idx)); S_lo = res.Sigma[idx]
+            t_hi = sgrid[idx + 1]; mu_hi = Vector{T}(view(res.mu, :, idx + 1)); S_hi = res.Sigma[idx + 1]
+            if pulse_data !== nothing && !isempty(pulse_data.times)
+                for (pi, tp) in enumerate(pulse_data.times)
+                    if tp > t_lo + 1e-12 && tp < t_hi - 1e-12
+                        if tp < sv
+                            t_lo = tp; mu_lo = pulse_data.mu_post[pi]; S_lo = pulse_data.Sigma_post[pi]
+                        else
+                            t_hi = tp; mu_hi = pulse_data.mu_pre[pi]; S_hi = pulse_data.Sigma_pre[pi]
+                            break
+                        end
+                    elseif abs(tp - t_lo) <= 1e-12
+                        mu_lo = pulse_data.mu_post[pi]; S_lo = pulse_data.Sigma_post[pi]
+                    elseif abs(tp - t_hi) <= 1e-12
+                        mu_hi = pulse_data.mu_pre[pi]; S_hi = pulse_data.Sigma_pre[pi]
+                    end
+                end
+            end
+            w = (sv - t_lo) / max(t_hi - t_lo, 1e-15)
+            mus[ti] = (1.0 - w) .* mu_lo .+ w .* mu_hi
+            Sigs[ti] = (1.0 - w) .* S_lo .+ w .* S_hi
         end
     end
 
     # Precompute adjacent step propagators Φ(s_{a+1}, s_a) and enforce Markov innovation PSD
-    # (Σ_{a+1} - Φ_a Σ_a Φ_a' ⪰ 0) whenever all marginal covariances are themselves PSD, so
-    # nonlinear 2nd-order closure mismatches cannot produce an indefinite joint_cov.
-    all_marg_psd = all(S -> minimum(eigvals(Symmetric(Float64.(_primal_val.(S))))) >= -1e-9, Sigs)
+    # (Σ_{a+1} - Φ_a Σ_a Φ_a' ⪰ 0) whenever marginal covariances are PSD on the active subspace.
+    # Exclude inert `descendants_sq` (Q_i) states from the PSD check when Q_i is not queried,
+    # since Q_i never enters non-Q drifts (J[non_Q, Q] == 0) and Q_i diagonal variances are approximate.
+    q_r = haskey(res.layout.groups, :descendants_sq) ? res.layout.groups[:descendants_sq] : (1:0)
+    exclude_q = !isempty(q_r) && all(iszero, view(P, :, q_r))
+    keep_idx = exclude_q ? [i for i in 1:d if !(i in q_r)] : collect(1:d)
+    all_marg_psd = all(S -> minimum(eigvals(Symmetric(Float64.(_primal_val.(view(S, keep_idx, keep_idx)))))) >= -1e-9, Sigs)
     step_phis = Vector{Matrix{T}}(undef, max(0, nt_q - 1))
     for a in 1:(nt_q - 1)
-        Phi_a = _propagate_phi(res.J, sgrid, s_vec[a], s_vec[a + 1])
+        Phi_a = _propagate_phi(res.J, sgrid, s_vec[a], s_vec[a + 1]; pulse_data = pulse_data)
         if all_marg_psd
-            S_next = Float64.(_primal_val.(Sigs[a + 1]))
+            S_next = Float64.(_primal_val.(view(Sigs[a + 1], keep_idx, keep_idx)))
             S_next .= 0.5 .* (S_next .+ S_next')
-            Phi_p = Float64.(_primal_val.(Phi_a))
-            S_cur = Float64.(_primal_val.(Sigs[a]))
+            Phi_p = Float64.(_primal_val.(view(Phi_a, keep_idx, keep_idx)))
+            S_cur = Float64.(_primal_val.(view(Sigs[a], keep_idx, keep_idx)))
             S_cur .= 0.5 .* (S_cur .+ S_cur')
             M_prop = Phi_p * S_cur * Phi_p'
             M_prop .= 0.5 .* (M_prop .+ M_prop')

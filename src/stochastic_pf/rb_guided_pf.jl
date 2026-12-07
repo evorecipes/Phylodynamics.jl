@@ -2058,6 +2058,7 @@ function run_rb_pf(
     rho_pulses::Union{Nothing, Vector{RhoSamplePulse}}=nothing,
     case_data::Union{Nothing, CaseCountData}=nothing,
     _tree_prepared::Bool=false,
+    allow_extra_substeps::Bool=false,
     noise::Union{Nothing, PFNoise}=nothing,
     workspace::Union{Nothing, RBParticleFilterWorkspace}=nothing,
     doob_guide::Union{Nothing, DoobGuide}=nothing,
@@ -2145,7 +2146,7 @@ function run_rb_pf(
         Np, mode, hybrid_threshold, twist_strength, dt_max,
         n_cle_substeps, resample_threshold, resample_events,
         sort_resample, sort_mode, sort_scale, parallel, record_ess,
-        skyline, rho_pulses, case_data, t_start,
+        skyline, rho_pulses, case_data, allow_extra_substeps, t_start,
     )
 end
 
@@ -2183,6 +2184,7 @@ function _propagate_particle_chunk!(
     case_data::CD,
     in_case::Bool,
     case_bin_end::Int,
+    allow_extra_substeps::Bool,
 ) where {DG, LG, NZ, RP, CD, PR, RNG<:AbstractRNG}
     n_sp = model.n_species
     m = model.n_demes
@@ -2534,6 +2536,7 @@ function _propagate_particle_chunk!(
                 hint = ev.deme_hint
                 for k in 1:m
                     u_buf[k] = 0.0
+                    log_g_buf[k] = 0.0
                     if hint > 0 && hint <= m && k != hint
                         continue
                     end
@@ -2586,10 +2589,8 @@ function _propagate_particle_chunk!(
                     end
                     if ψk > 0.0 && exp_nd > 0.0
                         wk_nd = qk * ψk * exp_nd
+                        log_g_buf[k] = wk_nd
                         w_nd_tot += wk_nd
-                        if (is_rho_ev && !rp_cur.destructive) || χk <= 0.0
-                            u_buf[k] = wk_nd
-                        end
                     end
                     if χk > 0.0 && feas_d > 0.0
                         wk_d = qk * χk * nk * feas_d
@@ -2601,8 +2602,11 @@ function _propagate_particle_chunk!(
                 if tot_s > 0.0
                     ll_inc += log(tot_s)
                     took_destructive = false
+                    p_dest_saved = 0.0
+                    u_ts_saved = 0.0
                     if w_d_tot > 0.0
                         p_dest = w_d_tot / tot_s
+                        p_dest_saved = p_dest
                         u_ts = if p_dest >= 1.0 && m == 1
                             0.0
                         elseif has_z_branch
@@ -2610,6 +2614,7 @@ function _propagate_particle_chunk!(
                         else
                             rand(prng)
                         end
+                        u_ts_saved = u_ts
                         if u_ts < p_dest
                             took_destructive = true
                             r_d = (u_ts / p_dest) * w_d_tot
@@ -2646,18 +2651,18 @@ function _propagate_particle_chunk!(
                         if m == 1
                             chosen_nd = 1
                         else
-                            u_nd = has_z_branch ? min(_pf_normcdf(noise.Z_branch[ev_i, p]), 1.0 - 1e-15) : rand(prng)
+                            u_nd = if has_z_branch
+                                if w_d_tot > 0.0
+                                    clamp((u_ts_saved - p_dest_saved) / max(1.0 - p_dest_saved, 1e-15), 0.0, 1.0 - 1e-15)
+                                else
+                                    min(_pf_normcdf(noise.Z_branch[ev_i, p]), 1.0 - 1e-15)
+                                end
+                            else
+                                rand(prng)
+                            end
                             r_nd = u_nd * w_nd_tot
                             for k in 1:m
-                                # Recompute/read non-destructive weight for deme k
-                                qk = Q[k, par]
-                                (qk > 0.0 && (hint <= 0 || hint > m || k == hint)) || continue
-                                ψk = is_rho_ev ? (rp_cur.destructive ? 0.0 : _rho_for_deme(rp_cur, k)) :
-                                     (model.ψ_param_idx[k] > 0 ? pvec[model.ψ_param_idx[k]] : 0.0)
-                                ψk > 0.0 || continue
-                                nk_k = X[inf_idx[k]]
-                                nk_k >= 1.0 - 1e-9 || continue
-                                wk_k = (is_rho_ev && !rp_cur.destructive) ? u_buf[k] : (qk * ψk * max(0.0, nk_k - ell_buf[k]))
+                                wk_k = log_g_buf[k]
                                 if wk_k > 0.0
                                     chosen_nd = k
                                     r_nd -= wk_k
@@ -3027,7 +3032,7 @@ function _propagate_particle_chunk!(
                     was_cle[p] = true
                     dt_rem = tf_int - t_cur
                     n_sub = n_cle_substeps > 0 ? n_cle_substeps : max(1, ceil(Int, dt_rem / dt_max))
-                    if !isnothing(noise)
+                    if !isnothing(noise) && !allow_extra_substeps
                         n_sub <= noise.n_substeps || throw(ArgumentError("PFNoise.n_substeps ($(noise.n_substeps)) < required CLE substeps ($n_sub) on event $ev_i"))
                     end
                     h = dt_rem / n_sub
@@ -3140,7 +3145,7 @@ function _propagate_particle_chunk!(
                                 η = clamp(twist_strength * sq_ar * dv, -eta_max, eta_max)
                             end
 
-                            z = isnothing(noise) ? randn(prng) : noise.Z_cle[r_i, s_i, ev_i, p]
+                            z = (isnothing(noise) || s_i > noise.n_substeps) ? randn(prng) : noise.Z_cle[r_i, s_i, ev_i, p]
                             if η != 0.0
                                 ll_inc += -η * sqh * z - 0.5 * η * η * h
                             end
@@ -3267,6 +3272,7 @@ function _dispatch_particle_chunks!(
     case_data::CD,
     c_in::Bool,
     c_end::Int,
+    allow_extra_substeps::Bool,
 ) where {DG, LG, NZ, PR, RP, CD, RNG<:AbstractRNG}
     base_sz, rem_sz = divrem(Np, n_chunks)
     Threads.@threads :dynamic for ci in 1:n_chunks
@@ -3278,7 +3284,7 @@ function _dispatch_particle_chunks!(
             tr_rx_indices, uninf_idx, dg, lg, noise, has_z_branch,
             chunk_scratches[ci], rng, part_rngs,
             mode, hybrid_threshold, twist_strength, dt_max, n_cle_substeps,
-            rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end,
+            rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end, allow_extra_substeps,
         )
     end
     return nothing
@@ -3310,6 +3316,7 @@ function _run_rb_pf_core(
     skyline::SK,
     rho_pulses::RP,
     case_data::CD,
+    allow_extra_substeps::Bool,
     t_start::UInt64,
 ) where {DG, LG, NZ, RE, SK, RP, CD, RNG<:AbstractRNG}
     n_sp = model.n_species
@@ -3406,7 +3413,7 @@ function _run_rb_pf_core(
             last_in_bin = 0
             for (ei, ev) in enumerate(tree.events)
                 if ev.tbeg >= eb0 - 1e-9 && ev.tend <= eb1 + 1e-9 &&
-                   (ev.tend > ev.tbeg + 1e-12 || ev.tbeg < eb1 - 1e-9)
+                   (ev.tend > ev.tbeg + 1e-12 || ev.tbeg < eb1 - 1e-9 || (b == n_bins && abs(ev.tend - eb1) <= 1e-9))
                     ev_in_case[ei] = true
                     if abs(ev.tend - eb1) <= 1e-9
                         last_in_bin = ei
@@ -3457,7 +3464,7 @@ function _run_rb_pf_core(
                 tr_rx_indices, uninf_idx, dg, lg, noise, has_z_branch,
                 rng, part_rngs,
                 mode, hybrid_threshold, twist_strength, dt_max, n_cle_substeps,
-                rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end,
+                rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end, allow_extra_substeps,
             )
             for ci in 1:n_chunks
                 d_t, d_r, d_b, d_s, d_i, n_ho, n_cl = chunk_stats[ci]
@@ -3476,7 +3483,7 @@ function _run_rb_pf_core(
                 tr_rx_indices, uninf_idx, dg, lg, noise, has_z_branch,
                 ws.serial_scratch, rng, part_rngs,
                 mode, hybrid_threshold, twist_strength, dt_max, n_cle_substeps,
-                rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end,
+                rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end, allow_extra_substeps,
             )
             total_deaths += d_t
             n_deaths_root += d_r

@@ -299,12 +299,6 @@ function (obj::StochasticPhyloLogLik)(θ_log::AbstractVector{<:Real}; noise::Uni
             return -Inf
         end
         t_sh = shift_tree_t0(obj.tree, new_t0)
-        if !isnothing(noise) && obj.n_cle_substeps == 0 && !isempty(t_sh.events)
-            dt1 = t_sh.events[1].tend - t_sh.events[1].tbeg
-            if dt1 > 0.0 && ceil(Int, dt1 / obj.dt_max) > noise.n_substeps
-                return -Inf
-            end
-        end
         t_sh
     else
         obj.tree
@@ -326,6 +320,7 @@ function (obj::StochasticPhyloLogLik)(θ_log::AbstractVector{<:Real}; noise::Uni
         rho_pulses=obj.rho_pulses,
         case_data=obj.case_data,
         _tree_prepared=!obj.infer_t0,
+        allow_extra_substeps=obj.infer_t0,
         noise=noise,
         workspace=obj.workspace,
         rng=obj.rng,

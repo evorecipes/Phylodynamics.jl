@@ -535,7 +535,7 @@ function solve_single_deme_moments(n::Int, lambda_fn, sgrid::AbstractVector{<:Re
                     tail_idx = findall(t -> t >= s_sw - 1e-12, sgrid_f)
                     if !isempty(tail_idx)
                         tail_ts = sgrid_f[tail_idx]
-                        tail_alg = solver === nothing ? (stiff_fallback ? _choose_moment_solver(nothing, true) : Vern7()) : solver
+                        tail_alg = solver === nothing ? (stiff_fallback ? _choose_moment_solver(nothing, true, Float64) : Vern7()) : solver
                         sol_m = solve(ODEProblem(rhs_nl_sw!, u_m0, (s_sw, last(sgrid_f))), tail_alg;
                                       saveat = tail_ts, reltol = reltol, abstol = abstol)
                         SciMLBase.successful_retcode(sol_m) ||
@@ -942,7 +942,7 @@ function solve_single_deme_sackin_moments(n::Int, lambda_fn, sgrid::AbstractVect
                 tail_idx = findall(t -> t >= s_sw - 1e-12, sgrid_f)
                 if !isempty(tail_idx)
                     tail_ts = sgrid_f[tail_idx]
-                    tail_alg = solver === nothing ? (stiff_fallback ? _choose_moment_solver(nothing, true) : Vern7()) : solver
+                    tail_alg = solver === nothing ? (stiff_fallback ? _choose_moment_solver(nothing, true, Float64) : Vern7()) : solver
                     sol_m = solve(ODEProblem(rhs_sk_sw!, u_m0, (s_sw, last(sgrid_f))), tail_alg;
                                   saveat = tail_ts, reltol = reltol, abstol = abstol)
                     SciMLBase.successful_retcode(sol_m) ||

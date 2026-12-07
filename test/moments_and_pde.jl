@@ -92,7 +92,8 @@ using StableRNGs
         sp_fixed = ph_hyperexponential(7.0, 3.0)
         b0_fixed = beta0_for_R0(sp_fixed, 2.5)
         f_u0(v) = glct_mascot_loglik(bdt, _ -> (sp_fixed, b0_fixed), Float64[];
-                                     u0_S = v[1], u0_Y = [v[2], v[3]], N_pop = 5000.0, res = 150)
+                                     u0_S = v[1], u0_Y = [v[2], v[3]], N_pop = 5000.0, res = 150,
+                                     rtol = 1e-10, atol = 1e-12)
         v0 = [4999.0, 0.5, 0.5]
         g_u0_ad = ForwardDiff.gradient(f_u0, v0)
         eps_u = 1e-4
@@ -666,6 +667,34 @@ using StableRNGs
             closure = NB2(), sample_times = [6.0], sample_counts = [2])
         @test_throws ArgumentError solve_structured_moments(tf2_long, [4, 4];
             closure = NB2(), sample_times = [150.0], sample_counts = [[2, 2]])
+    end
+
+    @testset "Round 10 Hardening Regressions (root-switch stiff_fallback, pulse discontinuities, Sackin multi-time)" begin
+        # 1. exact_root_switch + stiff_fallback=true (3-arg _choose_moment_solver fix)
+        sg_r10 = collect(range(0.0, 10.0; length = 41))
+        r_sw_stiff = solve_single_deme_moments(20, _ -> 0.5, sg_r10; closure = NB2(), exact_root_switch = 8, stiff_fallback = true)
+        @test !r_sw_stiff.has_negative_variance && isfinite(r_sw_stiff.A_mean[end])
+        sk_sw_stiff = solve_single_deme_sackin_moments(20, _ -> 0.5, sg_r10; closure = NB2(), exact_root_switch = 8, stiff_fallback = true)
+        @test !sk_sw_stiff.has_negative_variance && isfinite(sk_sw_stiff.K_std[end])
+
+        # 2. Heterochronous pulse discontinuity: off-grid query before pulse must NOT smear post-pulse lineages
+        F0 = reshape([0.0], 1, 1); G0 = reshape([0.0], 1, 1); Y0 = [100.0]; D0 = [1.0]
+        tf0 = TFGY{Float64}([1.0, 0.0], [F0, F0], [G0, G0], [Y0, Y0], [D0, D0], ["I"])
+        r_p0 = solve_structured_moments(tf0, [2]; states = (:lineages,), closure = NB2(),
+            sgrid = [0.0, 1.0], sample_times = [0.5], sample_counts = [[4]], save_jacobians = true)
+        mt_p0 = multi_time_moments(r_p0, (:A_tot,), [0.25, 0.5, 0.75])
+        @test isapprox(mt_p0.mean[1], 2.0; atol = 1e-12)
+        @test isapprox(mt_p0.mean[2], 6.0; atol = 1e-12)
+        @test isapprox(mt_p0.mean[3], 6.0; atol = 1e-12)
+
+        # 3. Multi-deme Sackin multi_time_moments: PSD on non-Q subspace + J_eff regression consistency
+        F2_r10 = [18.0 2.0; 2.0 18.0]; G2_r10 = [0.0 2.0; 2.0 0.0]; Y2_r10 = [40.0, 40.0]; D2_r10 = [1.0, 1.0]
+        tf2_r10 = TFGY{Float64}([4.0, 0.0], [F2_r10, F2_r10], [G2_r10, G2_r10], [Y2_r10, Y2_r10], [D2_r10, D2_r10], ["D1", "D2"])
+        r_sk2 = solve_structured_moments(tf2_r10, [8, 8]; states = (:lineages, :sackin), closure = NB2(), npoints = 41, save_jacobians = true)
+        mt_sk2 = multi_time_moments(r_sk2, (:A_tot, :K), [0.5, 1.5, 3.0])
+        @test minimum(eigvals(Symmetric(mt_sk2.cov))) >= -1e-8
+        mh_sk2 = multi_time_mahalanobis(mt_sk2.mean, r_sk2, (:A_tot, :K), [0.5, 1.5, 3.0])
+        @test mh_sk2.cholesky_ok && isapprox(mh_sk2.stat, 0.0; atol = 1e-10)
     end
 end
 

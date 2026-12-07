@@ -1216,6 +1216,75 @@ end
         # Exact pair non-coalescence hazard matches -h * a_tr * pairs_I / ((E+1)*I) to O(h^2)
         pairs_bal = 10.0 * 9.0 * 0.25
         @test isapprox(ll_bal, -0.1 * 51.0 * pairs_bal / (51.0 * 100.0); atol=1e-4)
+
+        # 9. Exact 2^5 brute-force migration DP check (matching transmission DP coverage)
+        rx_mig_dp = seir_dp.reactions[2] # E -> I (src=1, dst=2)
+        for (E_post, I_post) in [(0.0, 5.0), (1.0, 4.0), (2.0, 3.0), (3.0, 4.0), (8.0, 10.0)]
+            n_l = 5
+            W_bf = 0.0
+            post_bf = zeros(2, n_l)
+            for mask in 0:((1 << n_l) - 1)
+                p_c = 1.0; lE = 0; lI = 0
+                for j in 1:n_l
+                    if ((mask >> (j - 1)) & 1) == 1
+                        p_c *= q0_dp[2, j]; lI += 1
+                    else
+                        p_c *= q0_dp[1, j]; lE += 1
+                    end
+                end
+                if lE <= E_post && lI <= I_post - 1
+                    w_off = p_c * (I_post - lI) / I_post
+                    W_bf += w_off
+                    for j in 1:n_l
+                        post_bf[((mask >> (j - 1)) & 1) == 1 ? 2 : 1, j] += w_off
+                    end
+                end
+                if lE >= 1 && (lE - 1) <= E_post && (lI + 1) <= I_post
+                    w_each = p_c / I_post
+                    for k in 1:n_l
+                        if ((mask >> (k - 1)) & 1) == 0
+                            W_bf += w_each
+                            for j in 1:n_l
+                                post_bf[(j == k) ? 2 : (((mask >> (j - 1)) & 1) == 1 ? 2 : 1), j] += w_each
+                            end
+                        end
+                    end
+                end
+            end
+            Q_dp = copy(q0_dp)
+            X_dp = [10.0, I_post, E_post, 0.0]
+            ll_dp = Phylodynamics._rb_apply_discrete_jump!(
+                Q_dp, rx_mig_dp, X_dp, seir_dp.infected_idx, collect(1:n_l), 2,
+                zeros(n_l + 1), zeros(n_l + 1), zeros(n_l), zeros(n_l + 1, n_l), zeros(n_l + 1), zeros(n_l + 1),
+            )
+            if W_bf == 0.0
+                @test !isfinite(ll_dp)
+            else
+                post_bf ./= W_bf
+                @test isapprox(ll_dp, log(W_bf); atol=1e-13)
+                @test isapprox(Q_dp, post_bf; atol=1e-13)
+            end
+        end
+
+        # 10. infer_t0 with use_crn=true & n_cle_substeps=0 must NOT silently truncate large dt0 > noise.n_substeps*dt_max
+        @test isfinite(ll_t0_crn([log(1.2), log(12.0)]))
+
+        # 11. Multi-deme non-destructive MGP_TERMINAL_SAMPLE when both ψ>0 and χ>0 and nk <= ell_buf[k]
+        # Construct a 2-deme tree with 2 active lineages at a terminal sample, tight capacity in deme I
+        t_nd_tight = parse_mgp_newick("([&&PhyloPOMP type=sample]:0.2,([&&PhyloPOMP type=sample]:0.4,[&&PhyloPOMP type=sample]:0.5)[&&PhyloPOMP type=node]:0.1)[&&PhyloPOMP type=node]:0.1;"; t0=0.0, time=0.6)
+        r_nd_tight = run_rb_pf(seir_dp, t_nd_tight, (S=50.0, E=2.0, I=2.0, R=0.0),
+            (β=0.5, σ=0.5, γ=0.1, ω=0.0, ψ=0.5, χ=0.5, pop=54.0);
+            Np=64, mode=:exact_jump, rng=StableRNG(9310))
+        @test isfinite(r_nd_tight.loglik)
+
+        # 12. CaseCountData ROLE_REMOVAL includes terminal sample at exact final bin edge eb1 == tree.tf
+        # Single lineage with β=0, γ=0, χ=1, I0=5 sampled at t=1.0: exact MGP loglik = -5.0 + log(5.0),
+        # and exact case-count flux = 1.0 -> logpdf(Poisson(1.0), 1) = -1.0 (would be -Inf if terminal sample missed!)
+        t_rem_end = parse_mgp_newick("[&&PhyloPOMP type=sample]:1.0;"; t0=0.0, time=1.0)
+        cc_rem = CaseCountData([0.0, 1.0], [1]; count_role=ROLE_REMOVAL, reporting_rate=1.0, obs_model=:poisson)
+        r_rem_end = run_rb_pf(sir_m, t_rem_end, (S=100.0, I=5.0, R=0.0), (β=0.0, γ=0.0, ω=0.0, ψ=0.0, χ=1.0, pop=105.0);
+            Np=32, mode=:exact_jump, case_data=cc_rem, rng=StableRNG(9320))
+        @test isapprox(r_rem_end.loglik, -5.0 + log(5.0) + logpdf(Poisson(1.0), 1); atol=1e-10)
     end
 
 end
