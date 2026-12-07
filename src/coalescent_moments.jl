@@ -453,11 +453,13 @@ function solve_coalescent_odes(tfgy::TFGY, samples::AbstractVector{<:Real};
     F_buf = zeros(Float64, m, m)
     G_buf = zeros(Float64, m, m)
     Y_buf = zeros(Float64, m)
-    p_buf = zeros(Float64, m)
-    means_buf = zeros(Float64, m)
+    p_buf_f64 = zeros(Float64, m)
+    means_buf_f64 = zeros(Float64, m)
     function rhs!(du, u, p, s)
         _moment_fgy_at!(F_buf, G_buf, Y_buf, tfgy, clamp(T_s - Float64(s), t_0, T_s))
-        _coalescent_moment_rhs!(du, u, F_buf, G_buf, Y_buf, layout; p_buf=p_buf, means_buf=means_buf)
+        pb = eltype(u) === Float64 ? p_buf_f64 : similar(u, m)
+        mb = eltype(u) === Float64 ? means_buf_f64 : similar(u, m)
+        _coalescent_moment_rhs!(du, u, F_buf, G_buf, Y_buf, layout; p_buf=pb, means_buf=mb)
     end
     duration = T_s - t_0
     grid = collect(0.0:Float64(dt):duration)

@@ -418,7 +418,7 @@ function fit_mk2_ml(tree_in::PhyloTree; n_maps::Int = 100, rng::AbstractRNG = Ra
 end
 
 """
-    godambe_sandwich(scores, neg_hessians; ridge=1e-10, centered=true) -> NamedTuple
+    godambe_sandwich(scores, neg_hessians; ridge=1e-10, centered=true, scores_are_nll_grad=true) -> NamedTuple
     godambe_sandwich(negloglik_fns, θ_hat; ridge=1e-10, centered=true) -> NamedTuple
 
 Compute the Godambe / Huber–White sandwich covariance matrix and diagnostic quantities for
@@ -430,9 +430,13 @@ an ensemble of replicate trees or bootstrap draws):
   `(1/(B-1)) ∑_i (g_i - g_bar)(g_i - g_bar)'` when `centered = true` and `B >= 2`
   (or uncentered `(1/B) ∑_i g_i g_i'` when `centered = false` or `B == 1`),
 - `H_is_posdef`: `true` iff `Symmetric(H_bar)` is positive definite; if `false`, `se_hess`,
-  `se_sand`, and `se_inflation` are returned as `NaN` rather than misleading finite values,
-- `V_hess = H_bar^{-1}`, `V_sand = H_bar^{-1} J_score H_bar^{-1}`,
-- `se_hess`, `se_sand`, `se_inflation`, `mean_score`, `one_step_bias = -H_bar^{-1} mean_score`.
+  `se_sand`, `se_inflation`, and `one_step_bias` are returned as `NaN` rather than misleading finite values,
+- `V_hess = H_bar^{-1}`, `V_sand = H_bar^{-1} J_score H_bar^{-1}` are on the **per-replicate**
+  scale (for a joint estimator pooled across all `B` independent replicates, divide `V_hess`/`V_sand`
+  by `B` and `se_hess`/`se_sand` by `sqrt(B)`),
+- `one_step_bias`: `-H_bar^{-1} mean_score` when `scores_are_nll_grad = true` (gradients of the
+  negative log-likelihood, as in the callable overload), or `+H_bar^{-1} mean_score` when
+  `scores_are_nll_grad = false` (conventional positive log-likelihood scores).
 
 The callable method computes both gradient and Hessian in a single `DiffResults.HessianResult`
 pass via `ForwardDiff.hessian!` for each negative log-likelihood `f_i`.
@@ -440,7 +444,8 @@ pass via `ForwardDiff.hessian!` for each negative log-likelihood `f_i`.
 function godambe_sandwich(scores::AbstractVector{<:AbstractVector{<:Real}},
                           neg_hessians::AbstractVector{<:AbstractMatrix{<:Real}};
                           ridge::Real = 1e-10,
-                          centered::Bool = true)
+                          centered::Bool = true,
+                          scores_are_nll_grad::Bool = true)
     B = length(scores)
     B >= 1 || throw(ArgumentError("scores must be non-empty"))
     length(neg_hessians) == B || throw(ArgumentError("scores and neg_hessians must have identical length"))
@@ -453,6 +458,8 @@ function godambe_sandwich(scores::AbstractVector{<:AbstractVector{<:Real}},
         Hi = Float64.(neg_hessians[i])
         length(gi) == p || throw(ArgumentError("all score vectors must have length $p"))
         size(Hi) == (p, p) || throw(ArgumentError("all Hessians must be $p × $p"))
+        all(isfinite, gi) || throw(ArgumentError("score vector $i contains non-finite entries"))
+        all(isfinite, Hi) || throw(ArgumentError("Hessian matrix $i contains non-finite entries"))
         G_mat[:, i] .= gi
         g_bar .+= gi
         H_bar .+= 0.5 .* (Hi .+ Hi')
@@ -489,7 +496,8 @@ function godambe_sandwich(scores::AbstractVector{<:AbstractVector{<:Real}},
 
     se_hess = H_pd ? [V_hess[j, j] > 0.0 ? sqrt(V_hess[j, j]) : NaN for j in 1:p] : fill(NaN, p)
     se_sand = H_pd ? [V_sand[j, j] > 0.0 ? sqrt(V_sand[j, j]) : NaN for j in 1:p] : fill(NaN, p)
-    one_step_bias = -(V_hess * g_bar)
+    bias_sign = scores_are_nll_grad ? -1.0 : 1.0
+    one_step_bias = H_pd ? (bias_sign .* (V_hess * g_bar)) : fill(NaN, p)
     inflation = H_pd ? [isfinite(se_hess[j]) && se_hess[j] > 0.0 ? se_sand[j] / se_hess[j] : NaN for j in 1:p] : fill(NaN, p)
 
     return (

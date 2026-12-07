@@ -574,6 +574,99 @@ using StableRNGs
         @test_throws ArgumentError solve_single_deme_sackin_moments(15, _ -> ForwardDiff.Dual(0.5, 1.0), sgrid_hyb;
             closure = NB2(), exact_root_switch = 10)
     end
+
+    @testset "Round 9 Tri-Model Hardening Regressions (GLCT, PDE, Godambe, Moments)" begin
+        # 1. R0_euler_lotka smooth derivative at cv2 -> 0+ (analytic limit: -exp(1)/2)
+        d_r0_0 = ForwardDiff.derivative(c -> R0_euler_lotka(1.0, c, 1.0), 0.0)
+        @test isapprox(d_r0_0, -exp(1.0) / 2.0; rtol = 1e-10)
+        d_r0_tiny = ForwardDiff.derivative(c -> R0_euler_lotka(1.0, c, 1.0), 1e-12)
+        @test isapprox(d_r0_tiny, -exp(1.0) / 2.0; rtol = 1e-8)
+
+        # 2. exact_growth_rate Dual AD at beta0 == 0 (singular resolvent boundary)
+        sp_exp1 = ph_exponential(5.0)
+        @test isapprox(ForwardDiff.derivative(b -> exact_growth_rate(sp_exp1, b; mu = 0.05, S0_frac = 0.8), 0.0), 0.8; atol = 1e-12)
+        # Subcritical declining 2-stage Erlang satisfies true invasion eigenvector without clamping r at 0
+        sp_e2 = ph_erlang(2, 4.0)
+        r_sub = exact_growth_rate(sp_e2, 0.1; mu = 0.0, S0_frac = 1.0)
+        @test r_sub < 0.0
+        v_sub = stable_stage_distribution(sp_e2, r_sub)
+        J_sub = sp_e2.A' + 0.1 .* (sp_e2.alpha * sp_e2.beta_rel')
+        @test isapprox(J_sub * v_sub, r_sub .* v_sub; atol = 1e-10)
+
+        # 3. solve_glct_tfgy / PhaseTypeSpec bounds & singularity guards
+        @test_throws ArgumentError solve_glct_tfgy(sp_e2, 0.5, 1000.0, 999.0, [1.0], 0.0, (0.0, 5.0))
+        @test_throws ArgumentError solve_glct_tfgy(sp_e2, 0.5, 1000.0, 999.0, [0.5, 0.5, 0.0], 0.0, (0.0, 5.0))
+        @test_throws ArgumentError PhaseTypeSpec("singular", [1.0, 0.0], [-1.0 1.0; 1.0 -1.0])
+
+        # 4. kernel_weibull adaptive bracketing for extreme cv2 = 100 & PDE domain guards
+        kw_hi = kernel_weibull(7.0, 100.0)
+        @test isapprox(kw_hi.cv2, 100.0; atol = 1e-12)
+        # Verify survival integrates to mean ~ 7.0 (not clamped at shape 0.25 -> cv2=69)
+        @test kw_hi.survival(7.0) < 0.2
+        @test_throws ArgumentError kernel_weibull(7.0, -1.0)
+        @test_throws ArgumentError solve_infection_age_pde(kw_hi, 0.5, 1000.0, 10.0, 10.0, 1.0; h = 0.05)
+
+        # 5. godambe_sandwich: NaN one_step_bias on indefinite H, scores_are_nll_grad sign, nonfinite rejection
+        gs_ind = godambe_sandwich([[1.0], [-1.0]], [fill(-2.0, 1, 1), fill(-2.0, 1, 1)])
+        @test !gs_ind.H_is_posdef && all(isnan, gs_ind.one_step_bias)
+        gs_nll = godambe_sandwich([[2.0], [2.0]], [fill(4.0, 1, 1), fill(4.0, 1, 1)]; scores_are_nll_grad = true)
+        gs_pos = godambe_sandwich([[2.0], [2.0]], [fill(4.0, 1, 1), fill(4.0, 1, 1)]; scores_are_nll_grad = false)
+        @test isapprox(gs_nll.one_step_bias[1], -0.5; atol = 1e-10)
+        @test isapprox(gs_pos.one_step_bias[1], +0.5; atol = 1e-10)
+        @test_throws ArgumentError godambe_sandwich([[NaN]], [fill(1.0, 1, 1)])
+
+        # 6. _merge_exact_ab_psd! Schur-complement PSD guarantee on Codex's rank-1 counterexample + 200 random cases
+        S_ce = Matrix{Float64}(I, 5, 5)
+        S_ce[1, 2] = S_ce[2, 1] = 1.0
+        Phylodynamics._merge_exact_ab_psd!(S_ce, 1.0, 1.0, 1.0)
+        @test isapprox(S_ce[1, 1], 1.0; atol = 1e-12)
+        @test isapprox(S_ce[4, 4], 1.0; atol = 1e-12)
+        @test isapprox(S_ce[1, 4], 1.0; atol = 1e-12)
+        @test isapprox(S_ce[1, 2], S_ce[4, 2]; atol = 1e-10)
+        @test minimum(eigvals(Symmetric(S_ce))) >= -1e-11
+        rng_psd = StableRNG(9099)
+        for _ in 1:200
+            A_r = randn(rng_psd, 5, 5)
+            S_r = A_r * A_r'
+            va_r = abs(randn(rng_psd)) + 1e-4
+            vb_r = abs(randn(rng_psd)) + 1e-4
+            cab_r = (2.0 * rand(rng_psd) - 1.0) * sqrt(va_r * vb_r)
+            Phylodynamics._merge_exact_ab_psd!(S_r, va_r, vb_r, cab_r)
+            @test isapprox(S_r[1, 1], va_r; atol = 1e-12)
+            @test isapprox(S_r[4, 4], vb_r; atol = 1e-12)
+            @test isapprox(S_r[1, 4], cab_r; atol = 1e-12)
+            @test minimum(eigvals(Symmetric(S_r))) >= -1e-10
+        end
+
+        # 7. _propagate_phi stiff stability (Codex J*ds = -10 counterexample: exact exp(-10), not 188)
+        phi_stiff = Phylodynamics._propagate_phi([fill(-10.0, 1, 1), fill(-10.0, 1, 1)], [0.0, 1.0], 0.0, 1.0)
+        @test isapprox(phi_stiff[1, 1], exp(-10.0); rtol = 1e-4)
+
+        # 8. multi_time_moments PSD on deep 20-tip Kingman (Gemini counterexample: s = [0.5, 2, 5, 8])
+        F_k = reshape([1.0], 1, 1); G_k = reshape([0.0], 1, 1); Y_k = [1.0]; D_k = [1.0]
+        tf_k = TFGY{Float64}([8.0, 0.0], [F_k, F_k], [G_k, G_k], [Y_k, Y_k], [D_k, D_k], ["I"])
+        r_k20 = solve_structured_moments(tf_k, [20];
+            states = (:lineages, :cherries, :branch_lengths),
+            closure = NB2(), npoints = 201, save_jacobians = true)
+        mt_k20 = multi_time_moments(r_k20, (:A_tot, :L_tot, :C_tot, :B_tot), [0.5, 2.0, 5.0, 8.0])
+        @test minimum(eigvals(Symmetric(mt_k20.cov))) >= -1e-8
+        mh_k20 = multi_time_mahalanobis(mt_k20.mean, r_k20, (:A_tot, :L_tot, :C_tot, :B_tot), [0.5, 2.0, 5.0, 8.0])
+        @test mh_k20.cholesky_ok && isapprox(mh_k20.stat, 0.0; atol = 1e-10)
+        @test_throws ArgumentError multi_time_moments(r_k20, (:A_tot,), [0.5, 9.5])
+
+        # 9. NB2Simplex near-MRCA positivity at s = 100 (Gemini counterexample on Milestone 6 model)
+        F2_s = [18.0 1.5; 1.5 18.0]; G2_s = [0.0 2.0; 2.0 0.0]; Y2_s = [30.0, 30.0]; D2_s = [1.0, 1.0]
+        tf2_long = TFGY{Float64}([100.0, 0.0], [F2_s, F2_s], [G2_s, G2_s], [Y2_s, Y2_s], [D2_s, D2_s], ["D1", "D2"])
+        r_spx_long = solve_structured_moments(tf2_long, [4, 4]; states = (:lineages, :cherries), closure = NB2Simplex(), npoints = 101)
+        @test !r_spx_long.has_negative_variance
+        @test all(v -> v >= -1e-8, r_spx_long.A_tot_var)
+
+        # 10. Out-of-range heterochronous sample_times throw ArgumentError
+        @test_throws ArgumentError solve_single_deme_moments(10, _ -> 0.5, collect(0.0:0.5:5.0);
+            closure = NB2(), sample_times = [6.0], sample_counts = [2])
+        @test_throws ArgumentError solve_structured_moments(tf2_long, [4, 4];
+            closure = NB2(), sample_times = [150.0], sample_counts = [[2, 2]])
+    end
 end
 
 end

@@ -39,26 +39,40 @@ function kernel_fixed(mean_dur::Real; name::String = "Fixed(δ)")
     return InfectionAgeKernel(name, δ, 0.0, a -> a < δ ? 1.0 : 0.0, _ -> 1.0, 1.25 * δ)
 end
 
-"""Gamma infectious period kernel with mean `mean_dur` and squared CV `cv2 > 0`."""
+"""Gamma infectious period kernel with mean `mean_dur > 0` and squared CV `cv2 > 0`."""
 function kernel_gamma(mean_dur::Real, cv2::Real; name::String = "Gamma(cv2=$(round(cv2, digits=3)))")
     μ = Float64(mean_dur)
-    k = 1.0 / Float64(cv2)
+    c2 = Float64(cv2)
+    (isfinite(μ) && μ > 0.0) || throw(ArgumentError("mean_dur must be finite and > 0 (got $mean_dur)"))
+    (isfinite(c2) && c2 > 0.0) || throw(ArgumentError("cv2 must be finite and > 0 (got $cv2)"))
+    k = 1.0 / c2
     θ = μ / k
     d = Gamma(k, θ)
     a_max = max(5.0 * μ, quantile(d, 0.99995))
-    return InfectionAgeKernel(name, μ, Float64(cv2), a -> ccdf(d, a), _ -> 1.0, a_max)
+    return InfectionAgeKernel(name, μ, c2, a -> ccdf(d, a), _ -> 1.0, a_max)
 end
 
-"""Weibull infectious period kernel with mean `mean_dur` and squared CV `cv2 > 0`."""
+"""Weibull infectious period kernel with mean `mean_dur > 0` and squared CV `cv2 > 0`."""
 function kernel_weibull(mean_dur::Real, cv2::Real; name::String = "Weibull(cv2=$(round(cv2, digits=3)))")
     μ = Float64(mean_dur)
-    target = Float64(cv2) + 1.0
+    c2 = Float64(cv2)
+    (isfinite(μ) && μ > 0.0) || throw(ArgumentError("mean_dur must be finite and > 0 (got $mean_dur)"))
+    (isfinite(c2) && c2 > 0.0) || throw(ArgumentError("cv2 must be finite and > 0 (got $cv2)"))
+    target = c2 + 1.0
     f(κ) = exp(Distributions.SpecialFunctions.loggamma(1.0 + 2.0 / κ) -
                2.0 * Distributions.SpecialFunctions.loggamma(1.0 + 1.0 / κ)) - target
     lo, hi = 0.25, 40.0
-    for _ in 1:80
+    while f(lo) < 0.0 && lo > 0.04
+        lo *= 0.5
+    end
+    while f(hi) > 0.0 && hi < 1e4
+        hi *= 2.0
+    end
+    (isfinite(f(lo)) && isfinite(f(hi)) && f(lo) >= 0.0 && f(hi) <= 0.0) ||
+        throw(ArgumentError("cv2=$cv2 is outside the numerically representable Weibull shape bracket [$lo, $hi]"))
+    for _ in 1:90
         mid = 0.5 * (lo + hi)
-        if f(mid) > 0
+        if f(mid) > 0.0
             lo = mid
         else
             hi = mid
@@ -68,17 +82,20 @@ function kernel_weibull(mean_dur::Real, cv2::Real; name::String = "Weibull(cv2=$
     λ = μ / Distributions.SpecialFunctions.gamma(1.0 + 1.0 / κ)
     d = Weibull(κ, λ)
     a_max = max(5.0 * μ, quantile(d, 0.99995))
-    return InfectionAgeKernel(name, μ, Float64(cv2), a -> ccdf(d, a), _ -> 1.0, a_max)
+    return InfectionAgeKernel(name, μ, c2, a -> ccdf(d, a), _ -> 1.0, a_max)
 end
 
-"""Log-normal infectious period kernel with mean `mean_dur` and squared CV `cv2 > 0`."""
+"""Log-normal infectious period kernel with mean `mean_dur > 0` and squared CV `cv2 > 0`."""
 function kernel_lognormal(mean_dur::Real, cv2::Real; name::String = "LogNormal(cv2=$(round(cv2, digits=3)))")
     μ = Float64(mean_dur)
-    σ2 = log(1.0 + Float64(cv2))
+    c2 = Float64(cv2)
+    (isfinite(μ) && μ > 0.0) || throw(ArgumentError("mean_dur must be finite and > 0 (got $mean_dur)"))
+    (isfinite(c2) && c2 > 0.0) || throw(ArgumentError("cv2 must be finite and > 0 (got $cv2)"))
+    σ2 = log(1.0 + c2)
     m_ln = log(μ) - 0.5 * σ2
     d = LogNormal(m_ln, sqrt(σ2))
     a_max = max(6.0 * μ, quantile(d, 0.99995))
-    return InfectionAgeKernel(name, μ, Float64(cv2), a -> ccdf(d, a), _ -> 1.0, a_max)
+    return InfectionAgeKernel(name, μ, c2, a -> ccdf(d, a), _ -> 1.0, a_max)
 end
 
 """
@@ -89,11 +106,11 @@ so uniform age grids in [`solve_infection_age_pde`](@ref) and [`euler_lotka_beta
 use O(M m²) stepped `exp(A * da)` matrix-vector recursion instead of O(M m³) repeated
 matrix exponentials.
 
-Note: when `spec.beta_rel` varies across parallel stages of equal age, collapsing to the
-population-average `beta_eff(a)` preserves forward epidemic dynamics exactly, while
-backward in time ancestral lineages are enriched in higher-infectivity stages at a given
-age; this reduction is exact backward in time when infectivity depends solely on infection
-age (e.g., constant `beta_rel` or serial Erlang chains).
+Note: when `spec.beta_rel` varies across stages, collapsing to the population-average
+`beta_eff(a)` preserves forward epidemic dynamics exactly, while backward in time
+ancestral lineages are enriched in higher-infectivity stages at a given infection age;
+this reduction is exact backward in time only when infectivity is a deterministic
+function of infection age (e.g., constant `beta_rel` or deterministic age-structured profiles).
 """
 function kernel_from_phasetype(spec::PhaseTypeSpec; a_max_mult::Real = 10.0)
     spec_f = PhaseTypeSpec(spec.name, Float64.(_primal_val.(spec.alpha)),
@@ -193,7 +210,15 @@ function solve_infection_age_pde(kernel::InfectionAgeKernel, beta0::Real, N_pop:
     seed_mode in (:equilibrium, :first_cohort) ||
         throw(ArgumentError("seed_mode must be :equilibrium or :first_cohort, got :$seed_mode"))
     dt = Float64(h)
-    nt = round(Int, T_sample / dt)
+    (isfinite(dt) && dt > 0.0) || throw(ArgumentError("h must be finite and > 0 (got $h)"))
+    (isfinite(Float64(T_sample)) && Float64(T_sample) > 0.0) ||
+        throw(ArgumentError("T_sample must be finite and > 0 (got $T_sample)"))
+    (isfinite(Float64(N_pop)) && Float64(N_pop) > 0.0) || throw(ArgumentError("N_pop must be > 0"))
+    (isfinite(Float64(I0)) && Float64(I0) > 0.0) || throw(ArgumentError("I0 must be > 0"))
+    (isfinite(Float64(n_samples)) && Float64(n_samples) > 1.0) ||
+        throw(ArgumentError("n_samples must be > 1 (got $n_samples)"))
+    nt = round(Int, Float64(T_sample) / dt)
+    nt >= 1 || throw(ArgumentError("T_sample / h must round to at least 1 time step (got T_sample=$T_sample, h=$h)"))
     T_eff = nt * dt
     M = max(10, ceil(Int, kernel.a_max / dt))
 
@@ -266,7 +291,11 @@ function solve_infection_age_pde(kernel::InfectionAgeKernel, beta0::Real, N_pop:
     # Backward integration for A(s, a), L(s, a), X(s, a), C(s), K(s)
     I_end = view(I_hist, :, nt + 1)
     I_end_tot = sum(I_end)
+    (isfinite(I_end_tot) && I_end_tot > 1e-12) ||
+        error("Epidemic prevalence at T_sample=$T_sample is non-positive (I_end_tot=$I_end_tot); cannot initialize backward coalescent PDE")
     n_samp = Float64(n_samples)
+    n_samp <= I_end_tot + 1e-9 ||
+        throw(ArgumentError("n_samples ($n_samples) exceeds infected prevalence at T_sample ($(round(I_end_tot, digits=4)))"))
 
     A_cur = n_samp .* (I_end ./ I_end_tot)
     L_cur = copy(A_cur)

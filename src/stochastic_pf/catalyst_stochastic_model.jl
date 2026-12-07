@@ -144,7 +144,8 @@ function compile_catalyst_model(
         pop_idx = 0
         rate_idx = 0
         scale = 1.0
-        # Fast zero-allocation mass-action paths: constant, c * p, or c * p / pop
+        # Exact symbolic recognition for zero-allocation mass-action fast paths:
+        # constant c, linear c * p, or linear c * p / pop (no heuristic point-probing false positives)
         if isempty(vnames)
             scale = Float64(Symbolics.value(rate_expr))
             return (rate_idx, scale, div_pop, pop_idx, nothing, false)
@@ -153,18 +154,44 @@ function compile_catalyst_model(
             if length(other) == 1 && haskey(p_map, other[1])
                 r_sym = only([v for v in vars if _pf_strip_ns(v) == other[1]])
                 p_sym = only([v for v in vars if _pf_strip_ns(v) == pop_param])
-                v1 = try Float64(Symbolics.value(Symbolics.substitute(rate_expr, Dict(r_sym => 1.0, p_sym => 1.0)))) catch; NaN end
-                v2 = try Float64(Symbolics.value(Symbolics.substitute(rate_expr, Dict(r_sym => 2.0, p_sym => 4.0)))) catch; NaN end
-                if isfinite(v1) && isfinite(v2) && isapprox(v2, 0.5 * v1; rtol=1e-10, atol=1e-12)
-                    return (p_map[other[1]], v1, true, p_map[pop_param], nothing, false)
+                ok_lin_pop = try
+                    prod_e = Symbolics.simplify(rate_expr * p_sym)
+                    pvars = [_pf_strip_ns(v) for v in Symbolics.get_variables(prod_e)]
+                    if !(pop_param in pvars) && all(vn -> vn == other[1], pvars)
+                        d_r = Symbolics.simplify(Symbolics.derivative(prod_e, r_sym))
+                        if isempty(Symbolics.get_variables(d_r))
+                            v0 = Float64(Symbolics.value(Symbolics.substitute(prod_e, Dict(r_sym => 0.0))))
+                            c_val = Float64(Symbolics.value(d_r))
+                            (isfinite(v0) && abs(v0) <= 1e-14 && isfinite(c_val)) ? (true, c_val) : (false, 0.0)
+                        else
+                            (false, 0.0)
+                        end
+                    else
+                        (false, 0.0)
+                    end
+                catch
+                    (false, 0.0)
+                end
+                if ok_lin_pop[1]
+                    return (p_map[other[1]], ok_lin_pop[2], true, p_map[pop_param], nothing, false)
                 end
             end
         elseif length(vnames) == 1 && haskey(p_map, vnames[1])
             r_sym = only(vars)
-            v1 = try Float64(Symbolics.value(Symbolics.substitute(rate_expr, Dict(r_sym => 1.0)))) catch; NaN end
-            v2 = try Float64(Symbolics.value(Symbolics.substitute(rate_expr, Dict(r_sym => 2.0)))) catch; NaN end
-            if isfinite(v1) && isfinite(v2) && isapprox(v2, 2.0 * v1; rtol=1e-10, atol=1e-12)
-                return (p_map[vnames[1]], v1, false, 0, nothing, false)
+            ok_lin = try
+                d_r = Symbolics.simplify(Symbolics.derivative(rate_expr, r_sym))
+                if isempty(Symbolics.get_variables(d_r))
+                    v0 = Float64(Symbolics.value(Symbolics.substitute(rate_expr, Dict(r_sym => 0.0))))
+                    c_val = Float64(Symbolics.value(d_r))
+                    (isfinite(v0) && abs(v0) <= 1e-14 && isfinite(c_val)) ? (true, c_val) : (false, 0.0)
+                else
+                    (false, 0.0)
+                end
+            catch
+                (false, 0.0)
+            end
+            if ok_lin[1]
+                return (p_map[vnames[1]], ok_lin[2], false, 0, nothing, false)
             end
         end
 
@@ -310,7 +337,9 @@ fallback `rx.rate_fn(X, p, t)` for nonlinear, state-dependent, or seasonal rate 
         end
         r
     else
-        _eval_custom_rate_f64(rx, X, p, t)
+        r_c = _eval_custom_rate_f64(rx, X, p, t)
+        isfinite(r_c) || throw(DomainError(r_c, "Custom reaction rate evaluated to non-finite value at t=$t"))
+        r_c
     end
     rate > 0.0 || return 0.0
     if rx.only_use_rate

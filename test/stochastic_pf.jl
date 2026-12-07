@@ -1046,4 +1046,111 @@ end
         @test isapprox(eval_propensity(m_ord3.reactions[1], u_o3, p_o3), 0.1 * (5.0 * 4.0 * 3.0 / 6.0); rtol=1e-12)
     end
 
+    @testset "8h. Round 9 Tri-Model Hardening Regressions (Stochastic PF)" begin
+        # 1. mgp_tree: zero-length sampled ancestor under bifurcation does not crash; unknown deme errors
+        t_zsa = parse_mgp_newick("(([&&PhyloPOMP type=sample]:0.5)[&&PhyloPOMP type=sample]:0.0,[&&PhyloPOMP type=sample]:0.5)[&&PhyloPOMP type=node]:0.3;"; t0=0.0, time=0.8)
+        @test t_zsa.n_terminal == 2 && t_zsa.n_inline == 1 && !isempty(t_zsa.events)
+        @test_throws ArgumentError parse_mgp_newick("[&&PhyloPOMP type=sample deme=bogus]:1.0;"; t0=0.0, time=1.0, deme_names=["E", "I"])
+
+        # 2. Exact symbolic rate recognition (Codex polynomial & Fable rational counterexamples)
+        rn_poly = @reaction_network PolyRateTest begin
+            p + (p - 1)^2 * (p - 2)^2, I --> 2I
+            k^3 / pop^2, S + I --> 2I
+            γ, I --> R
+        end
+        m_poly = compile_catalyst_model(
+            rn_poly, [:I];
+            ψ_params=Dict(:I => :ψ), χ_params=Dict(:I => :χ),
+            destruct_targets=Dict(:I => :R), pop_param=:pop, name="PolyRate",
+        )
+        @test m_poly.reactions[1].has_custom_rate
+        @test m_poly.reactions[2].has_custom_rate
+        @test !m_poly.reactions[3].has_custom_rate
+        u_pl = pack_state(m_poly, (S=10.0, I=2.0, R=0.0))
+        p_pl = pack_params(m_poly, (p=3.0, k=2.0, pop=4.0, γ=0.5, ψ=0.0, χ=0.0))
+        # At p = 3: 3 + (2)^2*(1)^2 = 7.0 -> propensity = 7.0 * I = 14.0 (NOT 3.0 * I = 6.0!)
+        @test isapprox(eval_propensity(m_poly.reactions[1], u_pl, p_pl), 14.0; rtol=1e-12)
+        @test isapprox(eval_propensity(m_poly.reactions[2], u_pl, p_pl), (8.0 / 16.0) * 20.0; rtol=1e-12)
+
+        # 3. Exact m==2 ROLE_MIGRATION DP on Codex's unequal-q counterexample (ns=1, nd=2, q=[0.3, 0.8])
+        seir_m = make_seir_model()
+        rx_mig = seir_m.reactions[findfirst(rx -> rx.role == Phylodynamics.ROLE_MIGRATION, seir_m.reactions)]
+        Q_ce = [0.3 0.8; 0.7 0.2]
+        X_ce = pack_state(seir_m, (S=4.0, E=1.0, I=2.0, R=0.0))
+        pb_dp_c = zeros(4); pb_tmp_c = zeros(4); pb_q_c = zeros(2); pb_pref_c = zeros(4, 2); pb_suf_c = zeros(4)
+        lw_ce = Phylodynamics._rb_apply_discrete_jump!(
+            Q_ce, rx_mig, X_ce, seir_m.infected_idx, [1, 2], 2,
+            pb_dp_c, pb_tmp_c, pb_q_c, pb_pref_c, pb_suf_c,
+        )
+        @test isapprox(exp(lw_ce), 0.86; atol=1e-12)
+        @test isapprox(Q_ce[1, 1], 0.15 / 0.86; atol=1e-12)
+        @test isapprox(Q_ce[2, 1], 0.71 / 0.86; atol=1e-12)
+        @test isapprox(Q_ce[1, 2], 0.40 / 0.86; atol=1e-12)
+        @test isapprox(Q_ce[2, 2], 0.46 / 0.86; atol=1e-12)
+
+        # 4. CLE CaseCountData signed flux convergence across n_cle_substeps & exact zero-flux point mass
+        sir_m = make_sir_model()
+        t_cc = parse_mgp_newick("([&&PhyloPOMP type=sample]:0.8,[&&PhyloPOMP type=sample]:1.0)[&&PhyloPOMP type=node]:0.2;"; t0=0.0, time=1.2)
+        cc_sub = CaseCountData([0.0, 1.2], [40]; reporting_rate=0.5, obs_model=:poisson)
+        ll_sub4 = mean(run_rb_pf(sir_m, t_cc, (S=950.0, I=50.0, R=0.0),
+                                 (β=1.2, γ=0.4, ω=0.0, ψ=0.0, χ=0.02, pop=1000.0);
+                                 Np=128, mode=:cle, n_cle_substeps=4, case_data=cc_sub, rng=StableRNG(9200+r)).loglik for r in 1:6)
+        ll_sub32 = mean(run_rb_pf(sir_m, t_cc, (S=950.0, I=50.0, R=0.0),
+                                  (β=1.2, γ=0.4, ω=0.0, ψ=0.0, χ=0.02, pop=1000.0);
+                                  Np=128, mode=:cle, n_cle_substeps=32, case_data=cc_sub, rng=StableRNG(9220+r)).loglik for r in 1:6)
+        @test isfinite(ll_sub4) && isfinite(ll_sub32)
+        @test abs(ll_sub32 - ll_sub4) < 1.0
+        # Zero transmission flux: y_c == 1 impossible (-Inf), y_c == 0 exact (matches without case_data)
+        p_nobeta = (β=0.0, γ=0.0, ω=0.0, ψ=0.0, χ=0.02, pop=1000.0)
+        t_1tip = parse_mgp_newick("[&&PhyloPOMP type=sample]:1.0;"; t0=0.0, time=1.0)
+        @test !isfinite(run_rb_pf(sir_m, t_1tip, (S=950.0, I=50.0, R=0.0), p_nobeta;
+                                  Np=16, mode=:exact_jump, case_data=CaseCountData([0.0, 1.0], [1]; reporting_rate=0.5), rng=StableRNG(9230)).loglik)
+        ll_z0 = run_rb_pf(sir_m, t_1tip, (S=950.0, I=50.0, R=0.0), p_nobeta;
+                          Np=16, mode=:exact_jump, case_data=CaseCountData([0.0, 1.0], [0]; reporting_rate=0.5), rng=StableRNG(9231)).loglik
+        ll_zref = run_rb_pf(sir_m, t_1tip, (S=950.0, I=50.0, R=0.0), p_nobeta;
+                            Np=16, mode=:exact_jump, rng=StableRNG(9231)).loglik
+        @test isapprox(ll_z0, ll_zref; atol=1e-12)
+
+        # 5. Seasonal :exact_jump Lewis-Shedler thinning on a(t) = k * t starting at t = 0 (Codex counterexample)
+        rn_tv = @reaction_network LinearRateTest begin
+            k * t, I --> R
+        end
+        m_tv = compile_catalyst_model(
+            rn_tv, [:I];
+            ψ_params=Dict(:I => :ψ), χ_params=Dict(:I => :χ),
+            destruct_targets=Dict(:I => :R), name="LinearRate",
+        )
+        # Single lineage starting with I0 = 1 sampled at t = 1.0 with χ = 1.0:
+        # Must survive removal over [0,1] (rate k*t -> exp(-k/2)) and sampling over [0,1] (rate χ -> exp(-1))
+        # Exact log-likelihood = -k/2 - 1.0 + log(1.0) = -k/2 - 1.0; dt_max = 1.0 would give -1.0 without thinning!
+        ll_tv_ex = -2.0 / 2.0 - 1.0
+        st_tv = _spf_ratio_stats([run_rb_pf(m_tv, t_1tip, (I=1.0, R=0.0), (k=2.0, ψ=0.0, χ=1.0);
+                                            Np=256, mode=:exact_jump, dt_max=1.0, rng=StableRNG(9250 + r)).loglik for r in 1:16], ll_tv_ex)
+        @test isapprox(st_tv.mean_ratio, 1.0; atol=max(0.08, 3.5 * st_tv.se_ratio))
+
+        # 6. Padé [6/6] overflow-safe fallback on ultra-stiff -1e30 eigenvalue (Codex counterexample)
+        A_stiff = [-1e30 0.0 0.0; 0.0 -1.0 0.2; 0.0 0.3 -0.5]
+        R_p = zeros(3, 3)
+        bufs_p = ntuple(_ -> zeros(3, 3), 7)
+        Phylodynamics._exp_pade6_inplace!(R_p, A_stiff, 1.0, bufs_p...)
+        @test all(isfinite, R_p)
+        @test isapprox(R_p[1, 1], 0.0; atol=1e-12)
+        @test isapprox(R_p[2:3, 2:3], exp([-1.0 0.2; 0.3 -0.5]); atol=1e-12, rtol=1e-12)
+
+        # 7. infer_t0 with use_crn=true, n_cle_substeps=0, skyline & case_data + overlapping param rejection
+        lbdp_m = make_lbdp_model()
+        t_sky2 = parse_mgp_newick("([&&PhyloPOMP type=sample]:0.6,[&&PhyloPOMP type=sample]:1.0)[&&PhyloPOMP type=node]:0.4;"; t0=0.0, time=1.4)
+        sk_var = SkylineSchedule(lbdp_m, [0.7], [(λ=2.0, μ=0.5, ψ=0.3, χ=0.2), (λ=1.0, μ=0.5, ψ=0.3, χ=0.2)])
+        @test_throws ArgumentError StochasticPhyloLogLik(
+            lbdp_m, t_sky2, [6.0], (;), [:μ]; skyline=sk_var, skyline_infer_params=[:μ => 1], Np=16,
+        )
+        ll_t0_crn = StochasticPhyloLogLik(
+            sir_m, t_cc, (S=950.0, I=50.0, R=0.0), (γ=0.4, ω=0.0, ψ=0.0, χ=0.02, pop=1000.0), [:β];
+            infer_t0=true, case_data=cc_sub, Np=32, mode=:hybrid, n_cle_substeps=0, dt_max=0.1,
+            use_crn=true, rng=StableRNG(9280),
+        )
+        @test isfinite(ll_t0_crn([log(1.2), log(0.5)]))
+        @test isfinite(ll_t0_crn([log(1.2), log(1.5)]))
+    end
+
 end

@@ -251,7 +251,7 @@ function build_doob_guide!(
             else
                 abs(_eval_custom_rate_f64(rx, u0, pv_e, 0.5 * (t0 + tf)))
             end
-            if length(rx.reactant_idx) >= 2 || any(>(1), rx.reactant_stoich)
+            if !rx.only_use_rate && (length(rx.reactant_idx) >= 2 || any(>(1), rx.reactant_stoich))
                 max_u = 1.0
                 for ri in rx.reactant_idx
                     ui = max(0.0, u0[ri])
@@ -749,7 +749,8 @@ mutable struct RBParticleFilterWorkspace
     was_cle_new::Vector{Bool}
     flux_arr::Vector{Float64}
     flux_new::Vector{Float64}
-    rho_sampled_k::Matrix{Float64}  # m x Np (counts sampled in active simultaneous rho-pulse)
+    rho_sampled_k::Matrix{Float64}      # m x Np (counts sampled in active simultaneous rho-pulse)
+    rho_sampled_new::Matrix{Float64}    # m x Np (resampling swap buffer)
     serial_scratch::_RBParticleScratch
     thread_scratches::Vector{_RBParticleScratch}
     particle_rngs::Vector{StableRNGs.LehmerRNG}
@@ -806,6 +807,7 @@ function RBParticleFilterWorkspace(
         zeros(Float64, Np),
         zeros(Float64, Np),
         zeros(Float64, m, Np),
+        zeros(Float64, m, Np),
         sc,
         _RBParticleScratch[],
         StableRNGs.LehmerRNG[],
@@ -829,17 +831,22 @@ end
 
 function _ensure_particle_rngs!(ws::RBParticleFilterWorkspace, Np::Int, base_seed::UInt64)
     rngs = ws.particle_rngs
-    if length(rngs) < Np
+    old_len = length(rngs)
+    if old_len < Np
         resize!(rngs, Np)
+        @inbounds for p in (old_len + 1):Np
+            rngs[p] = StableRNG(_splitmix64(base_seed ⊻ UInt64(p)))
+        end
     end
-    @inbounds for p in 1:Np
-        rngs[p] = StableRNG(_splitmix64(base_seed ⊻ UInt64(p)))
+    @inbounds for p in 1:min(old_len, Np)
+        Random.seed!(rngs[p], _splitmix64(base_seed ⊻ UInt64(p)))
     end
     return rngs
 end
 
 # Zero-allocation scaling-and-squaring diagonal Padé(6,6) matrix exponential R = exp(h * A)
-# for m >= 3, using in-place pivoted Gaussian elimination (0 heap bytes per call).
+# for m >= 3, using in-place pivoted Gaussian elimination (0 heap bytes per call for normal norms,
+# with overflow-safe fallback to `exp(h .* A)` for ultra-stiff generators).
 function _exp_pade6_inplace!(
     R::Matrix{Float64},
     A::Matrix{Float64},
@@ -861,7 +868,26 @@ function _exp_pade6_inplace!(
         end
         cs > nrm && (nrm = cs)
     end
-    s = (isfinite(nrm) && nrm > 0.25) ? min(30, ceil(Int, log2(nrm / 0.25))) : 0
+    if !isfinite(nrm) || nrm > 1e8
+        # Overflow-safe fallback for ultra-stiff generators (e.g., decay eigenvalues ~ -1e30
+        # where standard Padé scaling overflows Float64): eigendecomposition first, else exp().
+        M_h = h .* A
+        try
+            F = eigen(M_h)
+            E_vals = exp.(F.values)
+            if all(isfinite, E_vals)
+                R_eig = real.((F.vectors * Diagonal(E_vals)) / F.vectors)
+                if all(isfinite, R_eig)
+                    copyto!(R, R_eig)
+                    return R
+                end
+            end
+        catch
+        end
+        copyto!(R, exp(M_h))
+        return R
+    end
+    s = nrm > 0.25 ? ceil(Int, log2(nrm / 0.25)) : 0
     scale = ldexp(h, -s)
     @inbounds for j in 1:m, i in 1:m
         B[i, j] = scale * A[i, j]
@@ -1319,7 +1345,162 @@ function _rb_apply_discrete_jump!(
             return log(tot)
         else
             ns_cap = floor(Int, ns + 1e-9)
-            ns_cap < 0 && return -Inf
+            nd_cap = floor(Int, nd + 1e-9)
+            (ns_cap >= 0 && nd_cap >= 1) || return -Inf
+
+            # Exact O(n_act * cap) zero-allocation marginal projection for m == 2 whenever
+            # either source (ns_cap < n_act) or destination (nd_cap < n_act) capacity binds!
+            # Enforces BOTH upper source bound L_s <= ns_cap AND lower bound L_s >= n_act - nd_cap
+            # (equivalently L_d <= nd_cap), producing exact scalar W_tot AND exact posterior columns Q[:, lid].
+            if m == 2 && (ns_cap < n_act || nd_cap < n_act) && !isnothing(pb_pref) && !isnothing(pb_suf_cdf)
+                ns_cap + nd_cap >= n_act || return -Inf
+                cap_hi = min(n_act - 1, ns_cap + 1)
+                c_lo_off = max(0, n_act - nd_cap + 1)
+                c_lo_sw = max(0, n_act - nd_cap)
+
+                @inbounds for j in 1:n_act
+                    pb_q[j] = clamp(Q[ks, alllins[j]], 0.0, 1.0)
+                end
+                # Forward prefix DP: pb_pref[a+1, j] = P(L_{s, 1:(j-1)} = a) for a in 0:cap_hi
+                @inbounds for c in 1:(cap_hi + 1)
+                    pb_dp[c] = 0.0
+                end
+                @inbounds pb_dp[1] = 1.0
+                @inbounds for j in 1:n_act
+                    for c in 1:(cap_hi + 1)
+                        pb_pref[c, j] = pb_dp[c]
+                    end
+                    q_j = pb_q[j]
+                    omq = 1.0 - q_j
+                    for c in (cap_hi + 1):-1:2
+                        pb_dp[c] = pb_dp[c] * omq + pb_dp[c - 1] * q_j
+                    end
+                    pb_dp[1] *= omq
+                end
+
+                # Backward suffix DP in pb_tmp[1:(cap_hi+1)]; reuse pb_dp as weighted suffix CDF pb_suf_wcdf
+                @inbounds for c in 1:(cap_hi + 1)
+                    pb_tmp[c] = 0.0
+                end
+                @inbounds pb_tmp[1] = 1.0
+
+                W_tot_ex = 0.0
+                @inbounds for j in n_act:-1:1
+                    acc_f = 0.0
+                    acc_g = 0.0
+                    for c in 0:cap_hi
+                        pc = pb_tmp[c + 1]
+                        acc_f += pc
+                        acc_g += c * pc
+                        pb_suf_cdf[c + 1] = acc_f
+                        pb_dp[c + 1] = acc_g
+                    end
+
+                    qs = pb_q[j]
+                    qd = 1.0 - qs
+                    lid = alllins[j]
+
+                    # Helper to evaluate (sum_{c=L}^U P(L_{s,-j}=c), sum_{c=L}^U c*P(L_{s,-j}=c))
+                    # 1) j stays in ks via off-tree migration: c in [max(0, c_lo_off - 1), min(cap_hi, ns_cap - 1)]
+                    L1 = max(0, c_lo_off - 1)
+                    U1 = min(cap_hi, ns_cap - 1)
+                    p_os = 0.0; e_os = 0.0
+                    if L1 <= U1
+                        for a in 0:U1
+                            pa = pb_pref[a + 1, j]
+                            pa == 0.0 && continue
+                            b_hi = U1 - a
+                            b_lo = L1 - a
+                            df = pb_suf_cdf[b_hi + 1] - (b_lo > 0 ? pb_suf_cdf[b_lo] : 0.0)
+                            dg = pb_dp[b_hi + 1] - (b_lo > 0 ? pb_dp[b_lo] : 0.0)
+                            p_os += pa * df
+                            e_os += pa * (a * df + dg)
+                        end
+                    end
+                    # 2) j stays in ks while another lineage k != j migrates: c in [max(1, c_lo_sw), min(cap_hi, ns_cap)]
+                    L2 = max(1, c_lo_sw)
+                    U2 = min(cap_hi, ns_cap)
+                    e_sws = 0.0
+                    if L2 <= U2 && ns_cap >= 1
+                        for a in 0:U2
+                            pa = pb_pref[a + 1, j]
+                            pa == 0.0 && continue
+                            b_hi = U2 - a
+                            b_lo = L2 - a
+                            df = pb_suf_cdf[b_hi + 1] - (b_lo > 0 ? pb_suf_cdf[b_lo] : 0.0)
+                            dg = pb_dp[b_hi + 1] - (b_lo > 0 ? pb_dp[b_lo] : 0.0)
+                            e_sws += pa * (a * df + dg)
+                        end
+                    end
+                    new_s = ns_cap == 0 ? 0.0 : max(0.0, qs * (((nd - n_act + 1.0) * p_os + e_os) + e_sws) / nd)
+
+                    # 3) j itself migrates to kd: c in [c_lo_sw, min(cap_hi, ns_cap)]
+                    L3 = c_lo_sw
+                    U3 = min(cap_hi, ns_cap)
+                    p_self = 0.0
+                    if L3 <= U3
+                        for a in 0:U3
+                            pa = pb_pref[a + 1, j]
+                            pa == 0.0 && continue
+                            b_hi = U3 - a
+                            b_lo = L3 - a
+                            p_self += pa * (pb_suf_cdf[b_hi + 1] - (b_lo > 0 ? pb_suf_cdf[b_lo] : 0.0))
+                        end
+                    end
+                    # 4) j stays in kd via off-tree migration: c in [c_lo_off, min(cap_hi, ns_cap)]
+                    L4 = c_lo_off
+                    U4 = min(cap_hi, ns_cap)
+                    p_od = 0.0; e_od = 0.0
+                    if L4 <= U4
+                        for a in 0:U4
+                            pa = pb_pref[a + 1, j]
+                            pa == 0.0 && continue
+                            b_hi = U4 - a
+                            b_lo = L4 - a
+                            df = pb_suf_cdf[b_hi + 1] - (b_lo > 0 ? pb_suf_cdf[b_lo] : 0.0)
+                            dg = pb_dp[b_hi + 1] - (b_lo > 0 ? pb_dp[b_lo] : 0.0)
+                            p_od += pa * df
+                            e_od += pa * (a * df + dg)
+                        end
+                    end
+                    # 5) j stays in kd while another lineage k != j migrates: c in [max(1, c_lo_sw + 1), min(cap_hi, ns_cap + 1)]
+                    L5 = max(1, c_lo_sw + 1)
+                    U5 = min(cap_hi, ns_cap + 1)
+                    e_swd = 0.0
+                    if L5 <= U5
+                        for a in 0:U5
+                            pa = pb_pref[a + 1, j]
+                            pa == 0.0 && continue
+                            b_hi = U5 - a
+                            b_lo = L5 - a
+                            df = pb_suf_cdf[b_hi + 1] - (b_lo > 0 ? pb_suf_cdf[b_lo] : 0.0)
+                            dg = pb_dp[b_hi + 1] - (b_lo > 0 ? pb_dp[b_lo] : 0.0)
+                            e_swd += pa * (a * df + dg)
+                        end
+                    end
+                    new_d = max(0.0, (qs * p_self + qd * ((nd - n_act) * p_od + e_od + e_swd)) / nd)
+
+                    s_col = new_s + new_d
+                    if j == n_act
+                        W_tot_ex = s_col
+                        W_tot_ex > 0.0 || return -Inf
+                    end
+                    if s_col > 0.0
+                        inv_c = 1.0 / s_col
+                        Q[ks, lid] = new_s * inv_c
+                        Q[kd, lid] = new_d * inv_c
+                    end
+
+                    # Fold lineage j into suffix PMF pb_tmp
+                    omq = 1.0 - qs
+                    for c in (cap_hi + 1):-1:2
+                        pb_tmp[c] = pb_tmp[c] * omq + pb_tmp[c - 1] * qs
+                    end
+                    pb_tmp[1] *= omq
+                end
+                return W_tot_ex > 0.0 ? log(W_tot_ex) : -Inf
+            end
+
             use_cap_dp = ns_cap < n_act
             p_off_feas = 1.0
             e_ls_feas = ℓs
@@ -2270,7 +2451,7 @@ function _propagate_particle_chunk!(
                     if ψk > 0.0 && exp_nd > 0.0
                         wk_nd = qk * ψk * exp_nd
                         w_nd_tot += wk_nd
-                        if is_rho_ev && !rp_cur.destructive
+                        if (is_rho_ev && !rp_cur.destructive) || χk <= 0.0
                             u_buf[k] = wk_nd
                         end
                     end
@@ -2283,23 +2464,7 @@ function _propagate_particle_chunk!(
                 tot_s = w_nd_tot + w_d_tot
                 if tot_s > 0.0
                     ll_inc += log(tot_s)
-                    if is_rho_ev && !rp_cur.destructive
-                        if m == 1
-                            rho_sampled_k[1, p] += 1.0
-                        else
-                            r_nd = rand(prng) * w_nd_tot
-                            chosen_nd = 0
-                            for k in 1:m
-                                wk = u_buf[k]
-                                if wk > 0.0
-                                    chosen_nd = k
-                                    r_nd -= wk
-                                    r_nd <= 0.0 && break
-                                end
-                            end
-                            chosen_nd > 0 && (rho_sampled_k[chosen_nd, p] += 1.0)
-                        end
-                    end
+                    took_destructive = false
                     if w_d_tot > 0.0
                         p_dest = w_d_tot / tot_s
                         u_ts = if p_dest >= 1.0 && m == 1
@@ -2310,6 +2475,7 @@ function _propagate_particle_chunk!(
                             rand(prng)
                         end
                         if u_ts < p_dest
+                            took_destructive = true
                             r_d = (u_ts / p_dest) * w_d_tot
                             chosen_k = 0
                             for k in 1:m
@@ -2336,6 +2502,43 @@ function _propagate_particle_chunk!(
                                         isfinite(c_ll) || (live = false)
                                     end
                                 end
+                            end
+                        end
+                    end
+                    if !took_destructive && w_nd_tot > 0.0
+                        chosen_nd = 0
+                        if m == 1
+                            chosen_nd = 1
+                        else
+                            u_nd = has_z_branch ? min(_pf_normcdf(noise.Z_branch[ev_i, p]), 1.0 - 1e-15) : rand(prng)
+                            r_nd = u_nd * w_nd_tot
+                            for k in 1:m
+                                # Recompute/read non-destructive weight for deme k
+                                qk = Q[k, par]
+                                (qk > 0.0 && (hint <= 0 || hint > m || k == hint)) || continue
+                                ψk = is_rho_ev ? (rp_cur.destructive ? 0.0 : _rho_for_deme(rp_cur, k)) :
+                                     (model.ψ_param_idx[k] > 0 ? pvec[model.ψ_param_idx[k]] : 0.0)
+                                ψk > 0.0 || continue
+                                nk_k = X[inf_idx[k]]
+                                nk_k >= 1.0 - 1e-9 || continue
+                                wk_k = (is_rho_ev && !rp_cur.destructive) ? u_buf[k] : (qk * ψk * max(0.0, nk_k - ell_buf[k]))
+                                if wk_k > 0.0
+                                    chosen_nd = k
+                                    r_nd -= wk_k
+                                    r_nd <= 0.0 && break
+                                end
+                            end
+                        end
+                        if is_rho_ev && !rp_cur.destructive && chosen_nd > 0
+                            rho_sampled_k[chosen_nd, p] += 1.0
+                        end
+                        # Condition remaining active lineage columns Q on L_{k,post} <= floor(nk) - 1
+                        if live && m > 1 && n_act > 0 && chosen_nd > 0
+                            nk_rem = X[inf_idx[chosen_nd]] - 1.0
+                            cap_nd = floor(Int, nk_rem + 1e-9)
+                            if cap_nd < n_act
+                                c_ll = _rb_condition_le_cap!(Q, chosen_nd, active_slots, cap_nd, m, pb_dp, pb_tmp, pb_q, pb_pref, pb_suf_cdf)
+                                isfinite(c_ll) || (live = false)
                             end
                         end
                     end
@@ -2471,17 +2674,28 @@ function _propagate_particle_chunk!(
                         end
 
                         sum_raw = 0.0
+                        t_slice_hi = has_tv ? min(tf_int, t_cur + dt_max) : tf_int
+                        t_slice_mid = 0.5 * (t_cur + t_slice_hi)
                         sum_prop = 0.0
                         for r_i in 1:n_rxns
                             rx = rxns[r_i]
-                            ar = eval_propensity(rx, X, pvec, t_cur)
+                            ar = if has_tv && rx.is_time_varying
+                                ar0 = eval_propensity(rx, X, pvec, t_cur)
+                                arm = eval_propensity(rx, X, pvec, t_slice_mid)
+                                ar1 = eval_propensity(rx, X, pvec, t_slice_hi)
+                                1.25 * max(ar0, arm, ar1)
+                            else
+                                eval_propensity(rx, X, pvec, t_cur)
+                            end
                             a_raw[r_i] = ar
                             if ar <= 0.0
                                 a_prop[r_i] = 0.0
                                 theta_vec[r_i] = 0.0
                                 continue
                             end
-                            sum_raw += ar
+                            if !(has_tv && rx.is_time_varying)
+                                sum_raw += ar
+                            end
                             pi_feas = 1.0
                             if rx.role == ROLE_REMOVAL
                                 k = rx.src_deme
@@ -2528,8 +2742,10 @@ function _propagate_particle_chunk!(
                                 end
                                 th = clamp(twist_strength * th, -2.0, 2.0)
                             end
-                            theta_vec[r_i] = th
-                            ap = ar * pi_feas * exp(th)
+                            # Store pi_feas * exp(th) multiplier in theta_vec[r_i] for exact thinning acceptance
+                            mult_r = pi_feas * exp(th)
+                            theta_vec[r_i] = mult_r
+                            ap = ar * mult_r
                             a_prop[r_i] = ap
                             sum_prop += ap
                         end
@@ -2541,53 +2757,132 @@ function _propagate_particle_chunk!(
                             r_samp += (ψk + χk) * X[inf_idx[k]]
                         end
 
-                        decay = (sum_raw + r_samp) - sum_prop
                         step = sum_prop > 0.0 ? -log(rand(prng)) / sum_prop : Inf
 
-                        if has_tv && step > dt_max && (t_cur + dt_max < tf_int)
-                            ll_inc -= decay * dt_max
-                            t_cur += dt_max
-                        elseif t_cur + step < tf_int
-                            ll_inc -= decay * step
-                            u = rand(prng) * sum_prop
-                            rk = n_rxns
-                            for r_i in 1:n_rxns
-                                ap = a_prop[r_i]
-                                if u <= ap
-                                    rk = r_i
+                        if !has_tv
+                            decay = (sum_raw + r_samp) - sum_prop
+                            if t_cur + step < tf_int
+                                ll_inc -= decay * step
+                                u = rand(prng) * sum_prop
+                                rk = 0
+                                for r_i in 1:n_rxns
+                                    ap = a_prop[r_i]
+                                    if ap > 0.0
+                                        rk = r_i
+                                        if u <= ap
+                                            break
+                                        end
+                                        u -= ap
+                                    end
+                                end
+                                rx = rxns[rk]
+                                ll_inc += log(a_raw[rk] / a_prop[rk])
+                                for (si, st) in rx.nz_stoich
+                                    X[si] += st
+                                end
+                                if in_case && !isnothing(case_data) && rx.role == case_data.count_role
+                                    flux_arr[p] += 1.0
+                                end
+                                j_ll = _rb_apply_discrete_jump!(Q, rx, X, inf_idx, active_slots, m, pb_dp, pb_tmp, pb_q, pb_pref, pb_suf_cdf)
+                                if isfinite(j_ll)
+                                    ll_inc += j_ll
+                                    if m > 1 && rx.role != ROLE_DEMOGRAPHIC
+                                        fill!(ell_buf, 0.0)
+                                        for j in 1:n_act
+                                            sl = active_slots[j]
+                                            for k in 1:m
+                                                ell_buf[k] += Q[k, sl]
+                                            end
+                                        end
+                                    end
+                                else
+                                    live = false
                                     break
                                 end
-                                u -= ap
+                                t_cur += step
+                            else
+                                ll_inc -= decay * (tf_int - t_cur)
+                                t_cur = tf_int
+                                break
                             end
-                            rx = rxns[rk]
-                            ll_inc += log(a_raw[rk] / a_prop[rk])
-                            for (si, st) in rx.nz_stoich
-                                X[si] += st
+                        else
+                            # Exact Lewis-Shedler thinning for time-varying rates with Simpson compensator quadrature
+                            t_next = min(t_slice_hi, t_cur + step)
+                            dt_s = t_next - t_cur
+                            t_s_mid = 0.5 * (t_cur + t_next)
+                            int_raw = sum_raw * dt_s
+                            int_prop = 0.0
+                            for r_i in 1:n_rxns
+                                rx = rxns[r_i]
+                                if rx.is_time_varying
+                                    ar0 = eval_propensity(rx, X, pvec, t_cur)
+                                    arm = eval_propensity(rx, X, pvec, t_s_mid)
+                                    ar1 = eval_propensity(rx, X, pvec, t_next)
+                                    ir = (dt_s / 6.0) * (ar0 + 4.0 * arm + ar1)
+                                    int_raw += ir
+                                    int_prop += ir * theta_vec[r_i]
+                                else
+                                    int_prop += a_prop[r_i] * dt_s
+                                end
                             end
-                            if in_case && !isnothing(case_data) && rx.role == case_data.count_role
-                                flux_arr[p] += 1.0
-                            end
-                            j_ll = _rb_apply_discrete_jump!(Q, rx, X, inf_idx, active_slots, m, pb_dp, pb_tmp, pb_q, pb_pref, pb_suf_cdf)
-                            if isfinite(j_ll)
-                                ll_inc += j_ll
-                                if m > 1 && rx.role != ROLE_DEMOGRAPHIC
-                                    fill!(ell_buf, 0.0)
-                                    for j in 1:n_act
-                                        sl = active_slots[j]
-                                        for k in 1:m
-                                            ell_buf[k] += Q[k, sl]
+                            ll_inc -= (int_raw + r_samp * dt_s) - int_prop
+
+                            if t_cur + step < t_slice_hi
+                                u = rand(prng) * sum_prop
+                                rk = 0
+                                for r_i in 1:n_rxns
+                                    ap = a_prop[r_i]
+                                    if ap > 0.0
+                                        rk = r_i
+                                        if u <= ap
+                                            break
                                         end
+                                        u -= ap
+                                    end
+                                end
+                                rx = rxns[rk]
+                                accepted_jump = true
+                                ar_acc = a_raw[rk]
+                                ap_acc = a_prop[rk]
+                                if rx.is_time_varying
+                                    ar_acc = eval_propensity(rx, X, pvec, t_next)
+                                    ap_acc = ar_acc * theta_vec[rk]
+                                    if ap_acc <= 0.0 || rand(prng) * a_prop[rk] > ap_acc
+                                        accepted_jump = false
+                                    end
+                                end
+                                t_cur = t_next
+                                if accepted_jump
+                                    ll_inc += log(ar_acc / ap_acc)
+                                    for (si, st) in rx.nz_stoich
+                                        X[si] += st
+                                    end
+                                    if in_case && !isnothing(case_data) && rx.role == case_data.count_role
+                                        flux_arr[p] += 1.0
+                                    end
+                                    j_ll = _rb_apply_discrete_jump!(Q, rx, X, inf_idx, active_slots, m, pb_dp, pb_tmp, pb_q, pb_pref, pb_suf_cdf)
+                                    if isfinite(j_ll)
+                                        ll_inc += j_ll
+                                        if m > 1 && rx.role != ROLE_DEMOGRAPHIC
+                                            fill!(ell_buf, 0.0)
+                                            for j in 1:n_act
+                                                sl = active_slots[j]
+                                                for k in 1:m
+                                                    ell_buf[k] += Q[k, sl]
+                                                end
+                                            end
+                                        end
+                                    else
+                                        live = false
+                                        break
                                     end
                                 end
                             else
-                                live = false
-                                break
+                                t_cur = t_slice_hi
+                                if t_cur >= tf_int - 1e-15
+                                    break
+                                end
                             end
-                            t_cur += step
-                        else
-                            ll_inc -= decay * (tf_int - t_cur)
-                            t_cur = tf_int
-                            break
                         end
                     end
                 end
@@ -2717,7 +3012,9 @@ function _propagate_particle_chunk!(
                             for (si, st) in rx.nz_stoich
                                 X[si] += st * dN
                             end
-                            if in_case && !isnothing(case_data) && rx.role == case_data.count_role && dN > 0.0
+                            # Accumulate signed diffusion increment so E[flux] stays unbiased and
+                            # convergent as h -> 0 (clamp nonnegativity once at end of bin, not per substep)
+                            if in_case && !isnothing(case_data) && rx.role == case_data.count_role
                                 flux_arr[p] += dN
                             end
                         end
@@ -2763,14 +3060,22 @@ function _propagate_particle_chunk!(
             # End-of-bin epidemiological case-count observation likelihood
             if live && case_bin_end > 0 && !isnothing(case_data)
                 p_rep = case_data.reporting_param_idx > 0 ? pvec[case_data.reporting_param_idx] : case_data.reporting_rate
-                μ_c = max(1e-12, p_rep * max(0.0, flux_arr[p]))
-                y_c = case_data.counts[case_bin_end]
-                if case_data.obs_model === :poisson
-                    ll_inc += logpdf(Poisson(μ_c), y_c)
+                if !isfinite(p_rep) || p_rep < 0.0
+                    live = false
                 else
-                    r_nb = case_data.dispersion
-                    p_nb = clamp(r_nb / (r_nb + μ_c), 1e-15, 1.0 - 1e-15)
-                    ll_inc += logpdf(NegativeBinomial(r_nb, p_nb), y_c)
+                    μ_c = p_rep * max(0.0, flux_arr[p])
+                    y_c = case_data.counts[case_bin_end]
+                    if μ_c <= 0.0
+                        if y_c > 0
+                            live = false
+                        end
+                    elseif case_data.obs_model === :poisson
+                        ll_inc += logpdf(Poisson(μ_c), y_c)
+                    else
+                        r_nb = case_data.dispersion
+                        p_nb = clamp(r_nb / (r_nb + μ_c), 1e-15, 1.0 - 1e-15)
+                        ll_inc += logpdf(NegativeBinomial(r_nb, p_nb), y_c)
+                    end
                 end
                 flux_arr[p] = 0.0
             end
@@ -2779,10 +3084,68 @@ function _propagate_particle_chunk!(
                 logw[p] += ll_inc
             else
                 logw[p] = -Inf
+                flux_arr[p] = 0.0
+                for k in 1:m
+                    rho_sampled_k[k, p] = 0.0
+                end
                 total_deaths += 1
             end
         end
     return (total_deaths, n_deaths_root, n_deaths_branch, n_deaths_sample, n_deaths_interval, n_hybrid_handoffs, n_cle_clips)
+end
+
+# Function barrier for threaded particle dispatch so X_arr/Q_arr/was_cle/flux_arr/rho_sampled_k
+# are never captured and Core.Box'd inside _run_rb_pf_core across resampling buffer swaps.
+function _dispatch_particle_chunks!(
+    Np::Int,
+    n_chunks::Int,
+    chunk_stats::Vector{NTuple{7, Int}},
+    chunk_scratches::Vector{_RBParticleScratch},
+    ev_i::Int,
+    ev::MGPEvent,
+    model::StochasticPhyloModel,
+    pvec_ev::Vector{Float64},
+    X_arr::Matrix{Float64},
+    Q_arr::Array{Float64, 3},
+    logw::Vector{Float64},
+    was_cle::Vector{Bool},
+    flux_arr::Vector{Float64},
+    rho_sampled_k::Matrix{Float64},
+    tr_rx_indices::Vector{Int},
+    uninf_idx::Int,
+    dg::DG,
+    lg::LG,
+    noise::NZ,
+    has_z_branch::Bool,
+    rng::RNG,
+    part_rngs::PR,
+    mode::Symbol,
+    hybrid_threshold::Float64,
+    twist_strength::Float64,
+    dt_max::Float64,
+    n_cle_substeps::Int,
+    rho_pulses::RP,
+    r_idx::Int,
+    r_last::Bool,
+    r_end::Int,
+    case_data::CD,
+    c_in::Bool,
+    c_end::Int,
+) where {DG, LG, NZ, PR, RP, CD, RNG<:AbstractRNG}
+    base_sz, rem_sz = divrem(Np, n_chunks)
+    Threads.@threads :dynamic for ci in 1:n_chunks
+        p_lo = (ci - 1) * base_sz + min(ci - 1, rem_sz) + 1
+        p_hi = p_lo + base_sz + (ci <= rem_sz ? 1 : 0) - 1
+        chunk_stats[ci] = _propagate_particle_chunk!(
+            p_lo, p_hi, ev_i, ev, model, pvec_ev, X_arr, Q_arr, logw, was_cle,
+            flux_arr, rho_sampled_k,
+            tr_rx_indices, uninf_idx, dg, lg, noise, has_z_branch,
+            chunk_scratches[ci], rng, part_rngs,
+            mode, hybrid_threshold, twist_strength, dt_max, n_cle_substeps,
+            rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end,
+        )
+    end
+    return nothing
 end
 
 function _run_rb_pf_core(
@@ -2836,6 +3199,7 @@ function _run_rb_pf_core(
     flux_arr = ws.flux_arr
     flux_new = ws.flux_new
     rho_sampled_k = ws.rho_sampled_k
+    rho_sampled_new = ws.rho_sampled_new
     has_z_branch = !isnothing(noise) && !isempty(noise.Z_branch)
 
     uninf_idx = 0
@@ -2950,19 +3314,15 @@ function _run_rb_pf_core(
         c_end = isnothing(ev_case_bin_end) ? 0 : ev_case_bin_end[ev_i]
 
         if use_par
-            base_sz, rem_sz = divrem(Np, n_chunks)
-            Threads.@threads :dynamic for ci in 1:n_chunks
-                p_lo = (ci - 1) * base_sz + min(ci - 1, rem_sz) + 1
-                p_hi = p_lo + base_sz + (ci <= rem_sz ? 1 : 0) - 1
-                chunk_stats[ci] = _propagate_particle_chunk!(
-                    p_lo, p_hi, ev_i, ev, model, pvec_ev, X_arr, Q_arr, logw, was_cle,
-                    flux_arr, rho_sampled_k,
-                    tr_rx_indices, uninf_idx, dg, lg, noise, has_z_branch,
-                    chunk_scratches[ci], rng, part_rngs,
-                    mode, hybrid_threshold, twist_strength, dt_max, n_cle_substeps,
-                    rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end,
-                )
-            end
+            _dispatch_particle_chunks!(
+                Np, n_chunks, chunk_stats, chunk_scratches,
+                ev_i, ev, model, pvec_ev, X_arr, Q_arr, logw, was_cle,
+                flux_arr, rho_sampled_k,
+                tr_rx_indices, uninf_idx, dg, lg, noise, has_z_branch,
+                rng, part_rngs,
+                mode, hybrid_threshold, twist_strength, dt_max, n_cle_substeps,
+                rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end,
+            )
             for ci in 1:n_chunks
                 d_t, d_r, d_b, d_s, d_i, n_ho, n_cl = chunk_stats[ci]
                 total_deaths += d_t
@@ -3072,6 +3432,9 @@ function _run_rb_pf_core(
                         a = ord[anc[p]]
                         was_cle_new[p] = was_cle[a]
                         flux_new[p] = flux_arr[a]
+                        for k in 1:m
+                            rho_sampled_new[k, p] = rho_sampled_k[k, a]
+                        end
                         for i in 1:n_sp
                             X_new[i, p] = X_arr[i, a]
                         end
@@ -3088,6 +3451,9 @@ function _run_rb_pf_core(
                         a = anc[p]
                         was_cle_new[p] = was_cle[a]
                         flux_new[p] = flux_arr[a]
+                        for k in 1:m
+                            rho_sampled_new[k, p] = rho_sampled_k[k, a]
+                        end
                         for i in 1:n_sp
                             X_new[i, p] = X_arr[i, a]
                         end
@@ -3103,10 +3469,12 @@ function _run_rb_pf_core(
                 Q_arr, Q_new = Q_new, Q_arr
                 was_cle, was_cle_new = was_cle_new, was_cle
                 flux_arr, flux_new = flux_new, flux_arr
+                rho_sampled_k, rho_sampled_new = rho_sampled_new, rho_sampled_k
                 ws.X_arr, ws.X_new = X_arr, X_new
                 ws.Q_arr, ws.Q_new = Q_arr, Q_new
                 ws.was_cle, ws.was_cle_new = was_cle, was_cle_new
                 ws.flux_arr, ws.flux_new = flux_arr, flux_new
+                ws.rho_sampled_k, ws.rho_sampled_new = rho_sampled_k, rho_sampled_new
                 fill!(logw, 0.0)
                 n_resamples += 1
             end

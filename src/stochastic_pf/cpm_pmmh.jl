@@ -138,6 +138,9 @@ function StochasticPhyloLogLik(
         end
     end
     max_t0_allowed = earliest_nonroot
+    if !isnothing(skyline) && !isempty(skyline.change_times)
+        max_t0_allowed = min(max_t0_allowed, minimum(skyline.change_times))
+    end
     if !isnothing(case_data)
         max_t0_allowed = min(max_t0_allowed, case_data.t_edges[1])
     end
@@ -146,10 +149,13 @@ function StochasticPhyloLogLik(
     end
     t0_ref_val = isnothing(t0_ref) ? max_t0_allowed : Float64(t0_ref)
     if infer_t0 && t0_ref_val > max_t0_allowed + 1e-12
-        throw(ArgumentError("t0_ref ($t0_ref_val) cannot exceed earliest observation/event time ($max_t0_allowed) when infer_t0=true"))
+        throw(ArgumentError("t0_ref ($t0_ref_val) cannot exceed earliest observation/epoch/event time ($max_t0_allowed) when infer_t0=true"))
     end
 
     extra_times = _collect_extra_epoch_times(skyline, rho_pulses, case_data)
+    if infer_t0 && !isnothing(resample_events) && !isempty(extra_times)
+        throw(ArgumentError("Fixed `resample_events` cannot be combined with `infer_t0 = true` and epoch-injecting extensions (skyline/rho_pulses/case_data)"))
+    end
     tree_eff = isempty(extra_times) ? tree : inject_epoch_events(tree, extra_times)
 
     base_pv = pack_params(model, fixed_params)
@@ -162,6 +168,7 @@ function StochasticPhyloLogLik(
         n_ep = length(skyline.epoch_params)
         for (psym, ep_i) in skyline_infer_params
             haskey(p_map, psym) || throw(ArgumentError("skyline_infer_param :$psym not in model.param_names"))
+            !(psym in infer_params) || throw(ArgumentError("Parameter :$psym cannot appear in both `infer_params` and `skyline_infer_params`"))
             1 <= ep_i <= n_ep || throw(ArgumentError("skyline epoch index $ep_i out of range 1:$n_ep"))
             push!(sk_infer_idx, (p_map[psym], ep_i))
         end
@@ -177,7 +184,10 @@ function StochasticPhyloLogLik(
     end
 
     sk_buf = isnothing(skyline) ? nothing : SkylineSchedule(copy(skyline.change_times), [copy(ep) for ep in skyline.epoch_params])
-    extra_ev_cap = infer_t0 ? count(t -> t <= tree_eff.t0 + 1e-10, unique(extra_times)) : 0
+    # Store original un-injected tree when infer_t0=true so shift_tree_t0 never hits an injected epoch
+    # before the first real event and epoch injection stays invariant across all new_t0 < t0_ref.
+    tree_stored = infer_t0 ? tree : tree_eff
+    extra_ev_cap = infer_t0 ? count(t -> t <= tree.t0 + 1e-10, unique(extra_times)) + length(unique(extra_times)) : 0
     ws = RBParticleFilterWorkspace(model, tree_eff, Np; extra_ev_cap=extra_ev_cap)
     # Size CRN noise substeps accurately for both fixed n_cle_substeps > 0 and adaptive dt_max (n_cle_substeps == 0)
     n_sub_noise = if n_cle_substeps > 0
@@ -193,7 +203,7 @@ function StochasticPhyloLogLik(
                 ns > max_sub && (max_sub = ns)
             end
         end
-        max_sub
+        infer_t0 ? max(max_sub, ceil(Int, max(1.0, tree_eff.tf - tree_eff.t0) / dt_max) * 4) : max_sub
     end
     has_ψ = any(k -> model.ψ_param_idx[k] > 0 && (base_pv[model.ψ_param_idx[k]] > 0.0 || model.ψ_param_idx[k] in infer_idx), 1:model.n_demes)
     has_χ = any(k -> model.χ_param_idx[k] > 0 && (base_pv[model.χ_param_idx[k]] > 0.0 || model.χ_param_idx[k] in infer_idx), 1:model.n_demes)
@@ -201,7 +211,7 @@ function StochasticPhyloLogLik(
     nz = use_crn ? PFNoise(Np, length(tree_eff.events) + extra_ev_cap, length(model.reactions), n_sub_noise;
                            need_branch=need_br, rng=rng) : nothing
     return StochasticPhyloLogLik(
-        model, tree_eff, u0_f, copy(u0_f), u0_idx, susc_idx, total_u0,
+        model, tree_stored, u0_f, copy(u0_f), u0_idx, susc_idx, total_u0,
         infer_t0, t0_ref_val,
         base_pv, infer_idx, sk_infer_idx, copy(base_pv),
         skyline, sk_buf, rho_pulses, case_data,
@@ -279,13 +289,23 @@ function (obj::StochasticPhyloLogLik)(θ_log::AbstractVector{<:Real}; noise::Uni
         dt0 = exp(Float64(θ_log[end]))
         new_t0 = obj.t0_ref - dt0
         isfinite(new_t0) || return -Inf
+        if !isnothing(obj.skyline) && !isempty(obj.skyline.change_times) && new_t0 > minimum(obj.skyline.change_times) + 1e-12
+            return -Inf
+        end
         if !isnothing(obj.case_data) && new_t0 > obj.case_data.t_edges[1] + 1e-12
             return -Inf
         end
         if !isnothing(obj.rho_pulses) && !isempty(obj.rho_pulses) && any(rp -> new_t0 > rp.time + 1e-12, obj.rho_pulses)
             return -Inf
         end
-        shift_tree_t0(obj.tree, new_t0)
+        t_sh = shift_tree_t0(obj.tree, new_t0)
+        if !isnothing(noise) && obj.n_cle_substeps == 0 && !isempty(t_sh.events)
+            dt1 = t_sh.events[1].tend - t_sh.events[1].tbeg
+            if dt1 > 0.0 && ceil(Int, dt1 / obj.dt_max) > noise.n_substeps
+                return -Inf
+            end
+        end
+        t_sh
     else
         obj.tree
     end
@@ -525,11 +545,17 @@ function run_cpm_pmmh(
     cur_lp = log_prior_fn(cur_θ) + sum(cur_θlog)
     cur_lpost = cur_ll + cur_lp
     use_da = !isnothing(da_loglik)
+    # Only convert numerical/domain failures to -Inf; let programming errors (MethodError, etc.) surface.
+    # Callers must ensure da_loglik is finite throughout the positive-posterior support.
     _safe_da(x) = try
         v = Float64(da_loglik(x))
         isfinite(v) ? v : -Inf
-    catch
-        -Inf
+    catch e
+        if e isa DomainError || e isa ErrorException
+            -Inf
+        else
+            rethrow(e)
+        end
     end
     cur_da_lpost = use_da ? (_safe_da(cur_θlog) + cur_lp) : 0.0
     if use_da && !isfinite(cur_da_lpost)

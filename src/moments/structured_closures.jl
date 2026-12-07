@@ -179,6 +179,8 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
     cmode = _normalize_closure(closure)
     cmode in (:MF1, :MF1_corr, :LNA, :NMC2, :Gamma2, :NB2, :NB2_simplex) ||
         throw(ArgumentError("Unsupported structured closure: $closure (expected one of :MF1, :MF1_corr, :LNA, :NMC2, :Gamma2, :NB2, :NB2_simplex)"))
+    length(tfgy.times) >= 2 ||
+        throw(ArgumentError("`tfgy.times` must have at least 2 time points (got $(length(tfgy.times)))"))
     m = length(tfgy.demes)
     length(samples) == m ||
         throw(ArgumentError("`samples` length ($(length(samples))) must equal number of demes ($m)"))
@@ -248,6 +250,9 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
         pulse_map = Dict{Float64,Vector{T}}()
         for j in 1:n_pulses
             st = st_bwd[j]
+            isfinite(st) || throw(ArgumentError("`sample_times` must be finite (got $st)"))
+            (st >= s0_g - 1e-12 && st <= s1_g + 1e-12) ||
+                throw(ArgumentError("sample pulse time $st lies outside integration span [$s0_g, $s1_g]"))
             cv = counts_vecs[j]
             all(x -> _primal_val(x) >= 0.0, cv) || throw(ArgumentError("`sample_counts` must be nonnegative"))
             if st <= s0_g + 1e-12
@@ -261,7 +266,7 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
                     mu0[g[:descendants]] .+= cv
                     mu0[g[:descendants_sq]] .+= cv
                 end
-            elseif st <= s1_g + 1e-12
+            else
                 if haskey(pulse_map, st)
                     pulse_map[st] .+= cv
                 else
@@ -271,9 +276,12 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
         end
         if !isempty(pulse_map)
             ts_cb = sort!(collect(keys(pulse_map)))
+            dns_cb = Vector{Vector{T}}([pulse_map[t_k] for t_k in ts_cb])
             lin_r = g[:lineages]
             cb = PresetTimeCallback(ts_cb, integrator -> begin
-                dn = pulse_map[Float64(integrator.t)]
+                t_now = Float64(integrator.t)
+                idx_cb = argmin(abs.(ts_cb .- t_now))
+                dn = dns_cb[idx_cb]
                 u_int = integrator.u
                 @inbounds for i in 1:m
                     u_int[lin_r[i]] += dn[i]
@@ -814,10 +822,21 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
                 @inbounds for i in 1:m
                     A_tot += max(zero(T), mu[lin_base + i - 1])
                 end
-                scale_simplex = _primal_val(A_tot) > 1.0 ? (one(T) - one(T) / A_tot) : zero(T)
+                excess = A_tot - one(T)
                 @inbounds for q in 1:d
                     if q >= lin_base && q < lin_base + m
-                        z_buf[q] = max(zero(T), mu[q]) * scale_simplex
+                        mq = max(zero(T), mu[q])
+                        if _primal_val(A_tot) > 1.0 && _primal_val(mq) > 0.0
+                            πq = mq / A_tot
+                            # Smoothly approaches b = 1 for m = 1 (πq = 1) and b -> 0 as A_tot -> 1+
+                            # for m >= 2 (preserving exact Bernoulli limit z_q = μ_q without variance blow-up)
+                            omπ = max(zero(T), one(T) - πq)
+                            att = _primal_val(omπ) <= 1e-14 ? one(T) :
+                                  (_primal_val(excess) > 1e-6 ? exp(-omπ / excess) : zero(T))
+                            z_buf[q] = max(zero(T), mq - πq * att)
+                        else
+                            z_buf[q] = m == 1 ? zero(T) : mq
+                        end
                     else
                         z_buf[q] = max(zero(T), mu[q] - T(layout.shift_floor[q]))
                     end
@@ -868,7 +887,27 @@ function solve_structured_moments(tfgy::TFGY, samples::AbstractVector{<:Real};
         Sigmas[ti] = Smat
         if save_jacobians
             rhs2!(du_tmp, u, nothing, sgrid_f[ti])
-            J_traj[ti] = copy(J)
+            J_eff = copy(J)
+            if use_k3
+                is_nb = (cmode === :NB2 || cmode === :NB2_simplex)
+                @inbounds for q in 1:d
+                    hu_q = H_u[q]; hv_q = H_v[q]; hc_q = H_c[q]
+                    for r in eachindex(hc_q)
+                        u_r = hu_q[r]; v_r = hv_q[r]; c_r = hc_q[r]
+                        if u_r == v_r
+                            iu = _mc_safe_inv(z_buf[u_r], 1e-5)
+                            d_u = (is_nb && layout.discrete_mask[u_r]) ? one(T) : zero(T)
+                            J_eff[q, u_r] += c_r * (T(2) * max(zero(T), S[u_r, u_r]) * iu - d_u)
+                        else
+                            iu = _mc_safe_inv(z_buf[u_r], 1e-5)
+                            iv = _mc_safe_inv(z_buf[v_r], 1e-5)
+                            J_eff[q, u_r] += c_r * (T(2) / T(3)) * S[u_r, v_r] * iu
+                            J_eff[q, v_r] += c_r * (T(2) / T(3)) * S[u_r, v_r] * iv
+                        end
+                    end
+                end
+            end
+            J_traj[ti] = J_eff
         end
     end
 
@@ -1195,7 +1234,8 @@ function _interp_jac(J_traj::Vector{Matrix{T}}, sgrid::Vector{Float64}, s_val::F
     return (1.0 - w) .* J_traj[idx] .+ w .* J_traj[idx + 1]
 end
 
-# Propagate fundamental transition matrix Φ from s_a to s_b along dΦ/ds = J(s) Φ via RK4 (AD-generic)
+# Propagate fundamental transition matrix Φ from s_a to s_b along dΦ/ds = J(s) Φ via
+# stability-controlled RK4 (adapting substeps so h * ||J||_1 <= 0.25; AD-generic)
 function _propagate_phi(J_traj::Vector{Matrix{T}}, sgrid::Vector{Float64},
                         s_a::Float64, s_b::Float64; n_sub_per_grid::Int = 2) where {T<:Real}
     d = size(J_traj[1], 1)
@@ -1211,8 +1251,23 @@ function _propagate_phi(J_traj::Vector{Matrix{T}}, sgrid::Vector{Float64},
     push!(knots, s_b)
     for ki in 1:(length(knots) - 1)
         ta = knots[ki]; tb = knots[ki + 1]
-        h = (tb - ta) / n_sub_per_grid
-        for sub in 1:n_sub_per_grid
+        dt_k = tb - ta
+        J_a = _interp_jac(J_traj, sgrid, ta)
+        J_b = _interp_jac(J_traj, sgrid, tb)
+        # 1-norm upper bound on J over [ta, tb] for RK4 stability (h * ||J||_1 <= 0.25 << 2.785)
+        norm_J = 0.0
+        @inbounds for col in 1:d
+            s_a_col = 0.0
+            s_b_col = 0.0
+            for row in 1:d
+                s_a_col += abs(_primal_val(J_a[row, col]))
+                s_b_col += abs(_primal_val(J_b[row, col]))
+            end
+            norm_J = max(norm_J, s_a_col, s_b_col)
+        end
+        n_sub = max(n_sub_per_grid, min(4096, ceil(Int, 8.0 * norm_J * dt_k)))
+        h = dt_k / n_sub
+        for sub in 1:n_sub
             t0 = ta + (sub - 1) * h
             tm = t0 + 0.5 * h
             t1 = t0 + h
@@ -1281,7 +1336,11 @@ function multi_time_moments(res, vars, s_times::AbstractVector{<:Real})
     s_vec = Float64.(s_times)
     nt_q = length(s_vec)
     nt_q >= 1 || throw(ArgumentError("s_times must be non-empty"))
+    all(isfinite, s_vec) || throw(ArgumentError("s_times must contain only finite values"))
     issorted(s_vec; lt = <=) || throw(ArgumentError("s_times must be strictly increasing (duplicate times yield a singular joint covariance)"))
+    sgrid = res.s
+    (first(s_vec) >= first(sgrid) - 1e-12 && last(s_vec) <= last(sgrid) + 1e-12) ||
+        throw(ArgumentError("s_times [$(first(s_vec)), $(last(s_vec))] must lie within solved grid [$(first(sgrid)), $(last(sgrid))]"))
     if nt_q > 1 && !hasproperty(res, :J)
         throw(ArgumentError("multi_time_moments with multiple times requires `solve_structured_moments(...; save_jacobians = true)`"))
     end
@@ -1291,7 +1350,6 @@ function multi_time_moments(res, vars, s_times::AbstractVector{<:Real})
     d = res.layout.nstates
 
     # Extract interpolated (mu, Sigma) at each requested time
-    sgrid = res.s
     nt_g = length(sgrid)
     mus = Vector{Vector{T}}(undef, nt_q)
     Sigs = Vector{Matrix{T}}(undef, nt_q)
@@ -1310,10 +1368,35 @@ function multi_time_moments(res, vars, s_times::AbstractVector{<:Real})
         end
     end
 
-    # Precompute adjacent step propagators Φ(s_{a+1}, s_a)
+    # Precompute adjacent step propagators Φ(s_{a+1}, s_a) and enforce Markov innovation PSD
+    # (Σ_{a+1} - Φ_a Σ_a Φ_a' ⪰ 0) whenever all marginal covariances are themselves PSD, so
+    # nonlinear 2nd-order closure mismatches cannot produce an indefinite joint_cov.
+    all_marg_psd = all(S -> minimum(eigvals(Symmetric(Float64.(_primal_val.(S))))) >= -1e-9, Sigs)
     step_phis = Vector{Matrix{T}}(undef, max(0, nt_q - 1))
     for a in 1:(nt_q - 1)
-        step_phis[a] = _propagate_phi(res.J, sgrid, s_vec[a], s_vec[a + 1])
+        Phi_a = _propagate_phi(res.J, sgrid, s_vec[a], s_vec[a + 1])
+        if all_marg_psd
+            S_next = Float64.(_primal_val.(Sigs[a + 1]))
+            S_next .= 0.5 .* (S_next .+ S_next')
+            Phi_p = Float64.(_primal_val.(Phi_a))
+            S_cur = Float64.(_primal_val.(Sigs[a]))
+            S_cur .= 0.5 .* (S_cur .+ S_cur')
+            M_prop = Phi_p * S_cur * Phi_p'
+            M_prop .= 0.5 .* (M_prop .+ M_prop')
+            if minimum(eigvals(Symmetric(S_next .- M_prop))) < -1e-11
+                lo_α, hi_α = 0.0, 1.0
+                for _ in 1:40
+                    mid_α = 0.5 * (lo_α + hi_α)
+                    if minimum(eigvals(Symmetric(S_next .- (mid_α * mid_α) .* M_prop))) >= 0.0
+                        lo_α = mid_α
+                    else
+                        hi_α = mid_α
+                    end
+                end
+                Phi_a = T(lo_α) .* Phi_a
+            end
+        end
+        step_phis[a] = Phi_a
     end
 
     joint_mu = Vector{T}(undef, nt_q * q)
@@ -1359,7 +1442,7 @@ function multi_time_mahalanobis(obs::AbstractVector{<:Real}, res, vars,
     quad, _, ok = _generic_cholesky_quad_logdet(r, Matrix{T}(mt.cov), Float64(ridge))
     stat = ok ? quad : T(NaN)
     pval = (ok && isfinite(_primal_val(stat))) ? ccdf(Chisq(p), max(0.0, _primal_val(stat))) : NaN
-    z_scores = [_primal_val(mt.sd[i]) > 0.0 ? r[i] / mt.sd[i] : zero(T) for i in 1:p]
+    z_scores = [isnan(_primal_val(mt.sd[i])) ? T(NaN) : (_primal_val(mt.sd[i]) > 0.0 ? r[i] / mt.sd[i] : zero(T)) for i in 1:p]
     return (
         stat = stat,
         df = p,

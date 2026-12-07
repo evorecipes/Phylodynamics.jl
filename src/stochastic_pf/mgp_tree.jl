@@ -93,7 +93,12 @@ function _mgp_scan_branch!(nodes::Vector{_MGPRawNode}, input::AbstractString, pa
     end
     md = match(r"\[&&PhyloPOMP[^\]]*deme=(\w+)[^\]]*\]"i, input)
     if !isnothing(md)
-        deme_hint = get(deme_map, lowercase(md.captures[1]), 0)
+        d_raw = lowercase(md.captures[1])
+        if !isempty(deme_map)
+            haskey(deme_map, d_raw) ||
+                throw(ArgumentError("Unrecognized deme annotation '$(md.captures[1])' (expected one of $(sort(collect(keys(deme_map)))))"))
+            deme_hint = deme_map[d_raw]
+        end
     end
     qid = length(nodes) + 1
     t = nodes[parent_id].time + bl
@@ -201,9 +206,10 @@ function parse_mgp_newick(input::AbstractString; t0::Real=0.0, time::Union{Nothi
             if abs(nd.time - par.time) <= 1e-14
                 # Collapse zero-length branches without creating multifurcations (>2 children)
                 # and without merging a sample into an already-sampled parent or into a root.
+                new_nch = length(par.children) - 1 + length(nd.children)
                 if (par.is_root && !nd.is_sample && length(nd.children) == 1) ||
-                   (!par.is_root && !par.is_sample && nd.deme_hint == par.deme_hint &&
-                    (length(par.children) - 1 + length(nd.children) <= 2))
+                   (!par.is_root && !par.is_sample && !(nd.is_sample && new_nch > 1) &&
+                    nd.deme_hint == par.deme_hint && (new_nch <= 2))
                     for ch in nd.children
                         nodes[ch].parent = par.id
                     end

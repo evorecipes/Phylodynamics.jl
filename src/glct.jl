@@ -34,11 +34,13 @@ function PhaseTypeSpec(name::String, alpha::AbstractVector{<:Real},
     T = promote_type(Float64, eltype(alpha), eltype(A),
                      beta_rel === nothing ? Float64 : eltype(beta_rel))
     α = Vector{T}(alpha)
-    all(x -> _primal_val(x) >= -1e-12, α) || throw(ArgumentError("alpha entries must be nonnegative"))
+    all(x -> isfinite(_primal_val(x)) && _primal_val(x) >= -1e-12, α) ||
+        throw(ArgumentError("alpha entries must be finite and nonnegative"))
     s_α = sum(α)
     _primal_val(s_α) > 0 || throw(ArgumentError("alpha must have positive sum"))
     α ./= s_α
     Amat = Matrix{T}(A)
+    all(x -> isfinite(_primal_val(x)), Amat) || throw(ArgumentError("sub-generator A entries must be finite"))
     for i in 1:m
         _primal_val(Amat[i, i]) < 0.0 || throw(ArgumentError("diagonal entries of sub-generator A must be strictly negative"))
         for j in 1:m
@@ -48,6 +50,8 @@ function PhaseTypeSpec(name::String, alpha::AbstractVector{<:Real},
     end
     b = -(Amat * ones(T, m))
     all(x -> _primal_val(x) >= -1e-12, b) || throw(ArgumentError("sub-generator row sums must be <= 0"))
+    abs(det(Float64.(_primal_val.(Amat)))) > 1e-15 ||
+        throw(ArgumentError("sub-generator A must be transient (invertible, with nonzero exit hazard)"))
     b = T[_primal_val(x) > 0.0 ? x : zero(T) for x in b]
     e = (-Amat') \ α
     mu = sum(e)
@@ -144,12 +148,17 @@ function R0_euler_lotka(r::Real, cv2::Real, mean_gen::Real)
     rs = S(r); c2 = S(cv2); mg = S(mean_gen)
     _primal_val(c2) >= 0 || throw(ArgumentError("cv2 must be >= 0"))
     _primal_val(mg) > 0 || throw(ArgumentError("mean_gen must be > 0"))
-    if _primal_val(c2) < 1e-10
-        return exp(rs * mg)
+    x = rs * mg
+    if _primal_val(c2) < 1e-6
+        # Smooth series log(1 + x*c2)/c2 = x - x^2*c2/2 + x^3*c2^2/3 - x^4*c2^3/4
+        # preserves exact primal, 1st, and 2nd derivatives as cv2 -> 0+
+        xc = x * c2
+        log_r0 = x * (one(S) - xc * (S(0.5) - xc * (one(S) / S(3) - S(0.25) * xc)))
+        return exp(log_r0)
     end
-    base = one(S) + rs * c2 * mg
+    base = one(S) + x * c2
     _primal_val(base) > 0 || throw(ArgumentError("1 + r * cv2 * mean_gen must be > 0"))
-    return base^(one(S) / c2)
+    return exp(log1p(x * c2) / c2)
 end
 
 """
@@ -157,14 +166,16 @@ end
 
 Dominant real eigenvalue `r` of the linearized invasion Jacobian `A' - mu*I + S0_frac * alpha * beta'`.
 When called with `ForwardDiff.Dual` arguments, applies two implicit-function Newton refinements
-in the dual arithmetic so first and second derivatives are exact.
+in the dual arithmetic (falling back to left/right eigenvector perturbation when `beta0 == 0` or
+the resolvent is singular) so derivatives are exact.
 """
 function exact_growth_rate(spec::PhaseTypeSpec{TS}, beta0::Real; mu::Real = 0.0, S0_frac::Real = 1.0) where {TS<:Real}
     S = promote_type(Float64, TS, typeof(beta0), typeof(mu), typeof(S0_frac))
     β_p = Float64(_primal_val(S0_frac)) * Float64(_primal_val(beta0)) .* Float64.(_primal_val.(spec.beta_rel))
     A_p = Float64.(_primal_val.(spec.A))
     α_p = Float64.(_primal_val.(spec.alpha))
-    J = A_p' - Float64(_primal_val(mu)) * I + α_p * β_p'
+    μ_p = Float64(_primal_val(mu))
+    J = A_p' - μ_p * I + α_p * β_p'
     r_p = maximum(real.(eigvals(J)))
     if S === Float64
         return r_p
@@ -175,31 +186,59 @@ function exact_growth_rate(spec::PhaseTypeSpec{TS}, beta0::Real; mu::Real = 0.0,
     scale = S(S0_frac) * S(beta0)
     μ_s = S(mu)
     r = S(r_p)
-    # 2 Newton refinements on Euler-Lotka f(r) = scale * alpha' * ((r+mu)I - A)^(-1) * beta_rel - 1 = 0
-    # preserve exact 1st and 2nd ForwardDiff derivatives at the primal root r_p.
-    for _ in 1:2
-        M = (r + μ_s) * I - A
-        v1 = M \ br
-        f_val = scale * dot(α, v1) - one(S)
-        df_val = -scale * dot(α, M \ v1)
-        if abs(_primal_val(df_val)) > 1e-14
-            r = r - f_val / df_val
+    # Check resolvent invertibility (singular at beta0 == 0 where r_p is an eigenvalue of A' - mu*I)
+    M_p = (r_p + μ_p) * I - A_p
+    if abs(_primal_val(scale)) > 1e-12 && abs(det(M_p)) > 1e-12
+        for _ in 1:2
+            M = (r + μ_s) * I - A
+            v1 = M \ br
+            f_val = scale * dot(α, v1) - one(S)
+            df_val = -scale * dot(α, M \ v1)
+            if abs(_primal_val(df_val)) > 1e-14
+                r = r - f_val / df_val
+            end
         end
+        return r
+    else
+        # First-order exact Rayleigh perturbation w' * J_dual * v for simple dominant eigenvalue
+        J_dual = A' - μ_s * I + α * (scale .* br)'
+        F_r = eigen(J)
+        idx_r = argmax(real.(F_r.values))
+        v = real.(F_r.vectors[:, idx_r])
+        F_l = eigen(J')
+        idx_l = argmin(abs.(F_l.values .- F_r.values[idx_r]))
+        w = real.(F_l.vectors[:, idx_l])
+        wv = dot(w, v)
+        if abs(wv) > 1e-12
+            w ./= wv
+            return dot(w, J_dual * v)
+        end
+        return r
     end
-    return r
 end
 
 """
     stable_stage_distribution(spec::PhaseTypeSpec, r::Real; mu=0.0)
 
 Normalized dominant right eigenvector `(rI - A' + mu*I)^(-1) * alpha` during exponential growth
-at rate `r` (or endemic equilibrium when `r = 0`). Preserves element type for `ForwardDiff` AD.
+(or decline) at rate `r` (or endemic equilibrium when `r = 0`). Preserves element type for `ForwardDiff` AD.
 """
 function stable_stage_distribution(spec::PhaseTypeSpec{T}, r::Real; mu::Real = 0.0) where {T<:Real}
     S = promote_type(T, typeof(r), typeof(mu), Float64)
-    v = ((S(r) + S(mu)) * I - S.(spec.A)') \ S.(spec.alpha)
+    M = (S(r) + S(mu)) * I - S.(spec.A)'
+    M_p = Float64.(_primal_val.(M))
+    if abs(det(M_p)) <= 1e-14
+        # Degenerate zero-transmission boundary: fall back to dominant right eigenvector of A'
+        F = eigen(Float64.(_primal_val.(spec.A))')
+        idx = argmax(real.(F.values))
+        v0 = abs.(real.(F.vectors[:, idx]))
+        s0 = sum(v0)
+        return s0 > 0.0 ? S.(v0 ./ s0) : S.(spec.alpha)
+    end
+    v = M \ S.(spec.alpha)
     v = S[_primal_val(x) > 0.0 ? x : zero(S) for x in v]
-    return v ./ sum(v)
+    sv = sum(v)
+    return _primal_val(sv) > 0.0 ? (v ./ sv) : S.(spec.alpha)
 end
 
 """Exponential baseline (`m = 1`, `CV^2 = 1`)."""
@@ -439,6 +478,10 @@ function solve_glct_tfgy(spec::PhaseTypeSpec{TS}, beta0::Real, N_pop::Real,
                          seasonal_amp::Real = 0.0, seasonal_omega::Real = 2π / 365.0,
                          sis::Bool = false, res::Int = 1000, solver = Tsit5()) where {TS<:Real}
     m = nstages(spec)
+    length(u0_Y) == m || throw(ArgumentError("length(u0_Y) ($(length(u0_Y))) must equal nstages(spec) ($m)"))
+    res >= 2 || throw(ArgumentError("res must be >= 2 (got $res)"))
+    Float64(tspan[2]) > Float64(tspan[1]) || throw(ArgumentError("tspan[2] must exceed tspan[1] (got $tspan)"))
+    _primal_val(N_pop) > 0.0 || throw(ArgumentError("N_pop must be > 0"))
     T = promote_type(Float64, TS, typeof(beta0), typeof(N_pop), typeof(u0_S), eltype(u0_Y), typeof(u0_R),
                      typeof(mu_nat), typeof(Lambda_dem), typeof(seasonal_amp), typeof(seasonal_omega))
     α = T.(spec.alpha)
@@ -642,7 +685,7 @@ end
                        finite_sample_F=true, res=400, solver=Tsit5(),
                        mu_nat=0.0, Lambda_dem=0.0, sis=false,
                        seasonal_amp=0.0, seasonal_omega=2π/365.0,
-                       timeOfOriginBoundaryCondition=false,
+                       timeOfOriginBoundaryCondition=true,
                        rtol=1e-9, atol=1e-11,
                        eventTimes=nothing, extantAtEvent_list=nothing, nodesAtHeight=nothing)
 
@@ -684,6 +727,12 @@ function glct_mascot_loglik(bdt::DatedTree, spec::PhaseTypeSpec{TS}, beta0::Real
                             extantAtEvent_list = nothing,
                             nodesAtHeight = nothing) where {TS<:Real}
     T_end = t_end === nothing ? bdt.maxSampleTime : Float64(t_end)
+    abs(T_end - bdt.maxSampleTime) <= 1e-9 ||
+        throw(ArgumentError("t_end ($T_end) must match bdt.maxSampleTime ($(bdt.maxSampleTime)) so backward heights align with forward TFGY times"))
+    m = nstages(spec)
+    if u0_Y !== nothing
+        length(u0_Y) == m || throw(ArgumentError("length(u0_Y) ($(length(u0_Y))) must equal nstages(spec) ($m)"))
+    end
     T = promote_type(Float64, TS, typeof(beta0), typeof(N_pop), typeof(I0), typeof(u0_R),
                      typeof(mu_nat), typeof(Lambda_dem),
                      u0_S === nothing ? Float64 : typeof(u0_S),
@@ -691,8 +740,9 @@ function glct_mascot_loglik(bdt::DatedTree, spec::PhaseTypeSpec{TS}, beta0::Real
     y0 = if u0_Y !== nothing
         T.(u0_Y)
     elseif seed === :stable
-        r_est = exact_growth_rate(spec, beta0; mu = mu_nat)
-        v = stable_stage_distribution(spec, max(0.0, r_est); mu = mu_nat)
+        S0_frac_est = u0_S === nothing ? (T(N_pop) - T(I0) - T(u0_R)) / T(N_pop) : T(u0_S) / T(N_pop)
+        r_est = exact_growth_rate(spec, beta0; mu = mu_nat, S0_frac = S0_frac_est)
+        v = stable_stage_distribution(spec, r_est; mu = mu_nat)
         T(I0) .* T.(v)
     elseif seed === :entry
         T(I0) .* T.(spec.alpha)
@@ -711,7 +761,7 @@ function glct_mascot_loglik(bdt::DatedTree, spec::PhaseTypeSpec{TS}, beta0::Real
                          sampleStates = ssts,
                          finite_sample_F = finite_sample_F,
                          timeOfOriginBoundaryCondition = timeOfOriginBoundaryCondition,
-                         rtol = rtol, atol = atol,
+                         rtol = Float64(rtol), atol = Float64(atol),
                          eventTimes = eventTimes,
                          extantAtEvent_list = extantAtEvent_list,
                          nodesAtHeight = nodesAtHeight)
