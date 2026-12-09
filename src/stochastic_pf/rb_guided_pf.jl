@@ -984,6 +984,16 @@ end
     return d
 end
 
+# Exact non-asymptotic Bernstein tail bound for a Poisson-binomial sum L = sum_j B_j:
+# P(L > cap) <= exp(-t^2 / (2 * (var + t / 3))) for t = cap - mu > 0.
+# When t^2 >= 80 * (var + t / 3), P(L > cap) <= exp(-40) < 4.3e-18 (< 0.02 * eps(1.0)),
+# so L <= cap holds to full Float64 machine precision without running an O(n * cap) DP.
+@inline function _pb_tail_negligible(cap::Int, mu::Float64, var::Float64, n_pos::Int)::Bool
+    cap >= n_pos && return true
+    t = Float64(cap) - mu
+    return t > 0.0 && (t * t >= 80.0 * (var + t / 3.0))
+end
+
 """
     _rb_pb_prob_le(Q, k, alllins, cap, pb_dp) -> Float64
 
@@ -1000,6 +1010,18 @@ function _rb_pb_prob_le(
     n_act = length(alllins)
     cap < 0 && return 0.0
     cap >= n_act && return 1.0
+    mu = 0.0
+    var = 0.0
+    n_pos = 0
+    @inbounds for j in 1:n_act
+        q = clamp(Q[k, alllins[j]], 0.0, 1.0)
+        if q > 0.0
+            n_pos += 1
+            mu += q
+            var += q * (1.0 - q)
+        end
+    end
+    _pb_tail_negligible(cap, mu, var, n_pos) && return 1.0
     @inbounds for c in 1:(cap + 1)
         pb_dp[c] = 0.0
     end
@@ -1061,10 +1083,20 @@ function _rb_condition_le_cap!(
         return logw
     end
 
-    # Snapshot original q_j before in-place column updates
+    # Snapshot original q_j before in-place column updates; fast-path when upper tail < 4.3e-18
+    mu = 0.0
+    var = 0.0
+    n_pos = 0
     @inbounds for j in 1:n_act
-        pb_q[j] = clamp(Q[k, alllins[j]], 0.0, 1.0)
+        q = clamp(Q[k, alllins[j]], 0.0, 1.0)
+        pb_q[j] = q
+        if q > 0.0
+            n_pos += 1
+            mu += q
+            var += q * (1.0 - q)
+        end
     end
+    _pb_tail_negligible(cap - 1, mu, var, n_pos) && return 0.0
 
     use_ps = !isnothing(pb_pref) && !isnothing(pb_suf_cdf)
     # Forward DP for P(L_k = c), c = 0..cap (recording prefix distributions when pb_pref is provided)
@@ -1248,10 +1280,20 @@ function _rb_apply_discrete_jump!(
 
         ℓd = 0.0
         ℓs = 0.0
+        var_s = 0.0
+        n_pos_s = 0
+        n_pos_d = 0
         @inbounds for j in 1:n_act
             lid = alllins[j]
-            ℓd += Q[kd, lid]
-            ℓs += Q[ks, lid]
+            qd = clamp(Q[kd, lid], 0.0, 1.0)
+            qs = clamp(Q[ks, lid], 0.0, 1.0)
+            ℓd += qd
+            ℓs += qs
+            if qs > 0.0
+                n_pos_s += 1
+                var_s += qs * (1.0 - qs)
+            end
+            qd > 0.0 && (n_pos_d += 1)
         end
 
         if n_act == 1
@@ -1276,10 +1318,13 @@ function _rb_apply_discrete_jump!(
             (nd_cap >= 1 && ns_cap >= 1) || return -Inf
 
             # Exact O(n_act * cap) zero-allocation product-measure DP for m == 2 whenever
-            # destination (nd_cap < n_act) or source (ns_cap < n_act) capacity binds!
+            # destination (L_d > nd_cap - 1) or source (L_s > ns_cap) capacity has non-negligible probability!
             # Enforces BOTH L_d <= nd_cap - 1 (so L_d+ <= nd_cap) AND L_s <= ns_cap,
             # matching brute-force 2^{n_act} enumeration to machine precision.
-            if m == 2 && (nd_cap < n_act || ns_cap < n_act) && !isnothing(pb_pref) && !isnothing(pb_suf_cdf) && !isnothing(pb_suf_w2)
+            cap_binds_tr = (nd_cap < n_act || ns_cap < n_act) &&
+                !(_pb_tail_negligible(ns_cap - 1, ℓs, var_s, n_pos_s) &&
+                  _pb_tail_negligible(nd_cap - 2, ℓd, var_s, n_pos_d))
+            if m == 2 && cap_binds_tr && !isnothing(pb_pref) && !isnothing(pb_suf_cdf) && !isnothing(pb_suf_w2)
                 (nd_cap + ns_cap >= n_act) || return -Inf
                 cap_hi = min(n_act - 1, ns_cap)
                 c_lo = max(0, n_act - nd_cap + 1)
@@ -1453,10 +1498,20 @@ function _rb_apply_discrete_jump!(
 
         ℓs = 0.0
         ℓd = 0.0
+        var_s = 0.0
+        n_pos_s = 0
+        n_pos_d = 0
         @inbounds for j in 1:n_act
             lid = alllins[j]
-            ℓs += Q[ks, lid]
-            ℓd += Q[kd, lid]
+            qs = clamp(Q[ks, lid], 0.0, 1.0)
+            qd = clamp(Q[kd, lid], 0.0, 1.0)
+            ℓs += qs
+            ℓd += qd
+            if qs > 0.0
+                n_pos_s += 1
+                var_s += qs * (1.0 - qs)
+            end
+            qd > 0.0 && (n_pos_d += 1)
         end
 
         if n_act == 1
@@ -1481,10 +1536,13 @@ function _rb_apply_discrete_jump!(
             (ns_cap >= 0 && nd_cap >= 1) || return -Inf
 
             # Exact O(n_act * cap) zero-allocation marginal projection for m == 2 whenever
-            # either source (ns_cap < n_act) or destination (nd_cap < n_act) capacity binds!
+            # either source (L_s > ns_cap) or destination (L_d > nd_cap - 1) capacity has non-negligible probability!
             # Enforces BOTH upper source bound L_s <= ns_cap AND lower bound L_s >= n_act - nd_cap
             # (equivalently L_d <= nd_cap), producing exact scalar W_tot AND exact posterior columns Q[:, lid].
-            if m == 2 && (ns_cap < n_act || nd_cap < n_act) && !isnothing(pb_pref) && !isnothing(pb_suf_cdf)
+            cap_binds_mig = (ns_cap < n_act || nd_cap < n_act) &&
+                !(_pb_tail_negligible(ns_cap - 1, ℓs, var_s, n_pos_s) &&
+                  _pb_tail_negligible(nd_cap - 2, ℓd, var_s, n_pos_d))
+            if m == 2 && cap_binds_mig && !isnothing(pb_pref) && !isnothing(pb_suf_cdf)
                 ns_cap + nd_cap >= n_act || return -Inf
                 cap_hi = min(n_act - 1, ns_cap + 1)
                 c_lo_off = max(0, n_act - nd_cap + 1)
@@ -1633,7 +1691,7 @@ function _rb_apply_discrete_jump!(
                 return W_tot_ex > 0.0 ? log(W_tot_ex) : -Inf
             end
 
-            use_cap_dp = ns_cap < n_act
+            use_cap_dp = (ns_cap < n_act) && !_pb_tail_negligible(ns_cap - 1, ℓs, var_s, n_pos_s)
             p_off_feas = 1.0
             e_ls_feas = ℓs
             sum_swap = 0.0
@@ -2260,22 +2318,38 @@ function _propagate_particle_chunk!(
                     elseif n_prev == 0 || cap_prev >= n_prev
                         feas = 1.0
                     else
-                        for c in 1:(cap_prev + 1)
-                            pb_dp[c] = 0.0
-                        end
-                        pb_dp[1] = 1.0
+                        mu_r = 0.0
+                        var_r = 0.0
+                        n_pos_r = 0
                         for sl in active_slots
                             sl == ch && continue
                             q = clamp(Q[k, sl], 0.0, 1.0)
-                            omq = 1.0 - q
-                            for c in (cap_prev + 1):-1:2
-                                pb_dp[c] = pb_dp[c] * omq + pb_dp[c - 1] * q
+                            if q > 0.0
+                                n_pos_r += 1
+                                mu_r += q
+                                var_r += q * (1.0 - q)
                             end
-                            pb_dp[1] *= omq
                         end
-                        feas = 0.0
-                        for c in 1:(cap_prev + 1)
-                            feas += pb_dp[c]
+                        if _pb_tail_negligible(cap_prev, mu_r, var_r, n_pos_r)
+                            feas = 1.0
+                        else
+                            for c in 1:(cap_prev + 1)
+                                pb_dp[c] = 0.0
+                            end
+                            pb_dp[1] = 1.0
+                            for sl in active_slots
+                                sl == ch && continue
+                                q = clamp(Q[k, sl], 0.0, 1.0)
+                                omq = 1.0 - q
+                                for c in (cap_prev + 1):-1:2
+                                    pb_dp[c] = pb_dp[c] * omq + pb_dp[c - 1] * q
+                                end
+                                pb_dp[1] *= omq
+                            end
+                            feas = 0.0
+                            for c in 1:(cap_prev + 1)
+                                feas += pb_dp[c]
+                            end
                         end
                     end
                     u_buf[k] = feas
@@ -2567,24 +2641,38 @@ function _propagate_particle_chunk!(
                         feas_d = (nk - 1.0 >= ℓk_post - 1e-6) ? 1.0 : 0.0
                         exp_nd = feas_d > 0.0 ? max(0.0, nk - ℓk_post) : 0.0
                     else
-                        for c in 1:(cap_post + 1)
-                            pb_dp[c] = 0.0
-                        end
-                        pb_dp[1] = 1.0
+                        var_ts = 0.0
+                        n_pos_ts = 0
                         for sl in active_slots
                             ql = clamp(Q[k, sl], 0.0, 1.0)
-                            omq = 1.0 - ql
-                            for c in (cap_post + 1):-1:2
-                                pb_dp[c] = pb_dp[c] * omq + pb_dp[c - 1] * ql
+                            if ql > 0.0
+                                n_pos_ts += 1
+                                var_ts += ql * (1.0 - ql)
                             end
-                            pb_dp[1] *= omq
                         end
-                        feas_d = 0.0
-                        exp_nd = 0.0
-                        for c in 0:cap_post
-                            pc = pb_dp[c + 1]
-                            feas_d += pc
-                            exp_nd += (nk - Float64(c)) * pc
+                        if _pb_tail_negligible(cap_post - 1, ℓk_post, var_ts, n_pos_ts)
+                            feas_d = 1.0
+                            exp_nd = max(0.0, nk - ℓk_post)
+                        else
+                            for c in 1:(cap_post + 1)
+                                pb_dp[c] = 0.0
+                            end
+                            pb_dp[1] = 1.0
+                            for sl in active_slots
+                                ql = clamp(Q[k, sl], 0.0, 1.0)
+                                omq = 1.0 - ql
+                                for c in (cap_post + 1):-1:2
+                                    pb_dp[c] = pb_dp[c] * omq + pb_dp[c - 1] * ql
+                                end
+                                pb_dp[1] *= omq
+                            end
+                            feas_d = 0.0
+                            exp_nd = 0.0
+                            for c in 0:cap_post
+                                pc = pb_dp[c + 1]
+                                feas_d += pc
+                                exp_nd += (nk - Float64(c)) * pc
+                            end
                         end
                     end
                     if ψk > 0.0 && exp_nd > 0.0
@@ -3361,7 +3449,7 @@ function _run_rb_pf_core(
         was_cle[p] = false
         flux_arr[p] = 0.0
     end
-    fill!(Q_arr, 0.0)
+    fill!(Q_arr, m == 1 ? 1.0 : 0.0)
     if !isnothing(rho_pulses)
         fill!(rho_sampled_k, 0.0)
     end
@@ -3581,10 +3669,12 @@ function _run_rb_pf_core(
                         for i in 1:n_sp
                             X_new[i, p] = X_arr[i, a]
                         end
-                        for j in 1:n_act
-                            sl = active_slots[j]
-                            for k in 1:m
-                                Q_new[k, sl, p] = Q_arr[k, sl, a]
+                        if m > 1
+                            for j in 1:n_act
+                                sl = active_slots[j]
+                                for k in 1:m
+                                    Q_new[k, sl, p] = Q_arr[k, sl, a]
+                                end
                             end
                         end
                     end
@@ -3600,21 +3690,27 @@ function _run_rb_pf_core(
                         for i in 1:n_sp
                             X_new[i, p] = X_arr[i, a]
                         end
-                        for j in 1:n_act
-                            sl = active_slots[j]
-                            for k in 1:m
-                                Q_new[k, sl, p] = Q_arr[k, sl, a]
+                        if m > 1
+                            for j in 1:n_act
+                                sl = active_slots[j]
+                                for k in 1:m
+                                    Q_new[k, sl, p] = Q_arr[k, sl, a]
+                                end
                             end
                         end
                     end
                 end
                 X_arr, X_new = X_new, X_arr
-                Q_arr, Q_new = Q_new, Q_arr
+                if m > 1
+                    Q_arr, Q_new = Q_new, Q_arr
+                end
                 was_cle, was_cle_new = was_cle_new, was_cle
                 flux_arr, flux_new = flux_new, flux_arr
                 rho_sampled_k, rho_sampled_new = rho_sampled_new, rho_sampled_k
                 ws.X_arr, ws.X_new = X_arr, X_new
-                ws.Q_arr, ws.Q_new = Q_arr, Q_new
+                if m > 1
+                    ws.Q_arr, ws.Q_new = Q_arr, Q_new
+                end
                 ws.was_cle, ws.was_cle_new = was_cle, was_cle_new
                 ws.flux_arr, ws.flux_new = flux_arr, flux_new
                 ws.rho_sampled_k, ws.rho_sampled_new = rho_sampled_k, rho_sampled_new
