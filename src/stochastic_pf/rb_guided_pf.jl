@@ -672,6 +672,8 @@ struct _RBParticleScratch
     br_d2::Vector{Int}
     br_wt::Vector{Float64}
     br_prop::Vector{Float64}
+    g_score::Vector{Float64}
+    eta_vec::Vector{Float64}
 end
 
 function _RBParticleScratch(n_sp::Int, m::Int, max_slots::Int, n_rxns::Int, max_br_opts::Int)
@@ -699,6 +701,8 @@ function _RBParticleScratch(n_sp::Int, m::Int, max_slots::Int, n_rxns::Int, max_
         zeros(Int, max_br_opts),
         zeros(Float64, max_br_opts),
         zeros(Float64, max_br_opts),
+        zeros(Float64, n_sp),
+        zeros(Float64, n_rxns),
     )
 end
 
@@ -754,6 +758,8 @@ mutable struct RBParticleFilterWorkspace
     flux_new::Vector{Float64}
     rho_sampled_k::Matrix{Float64}      # m x Np (counts sampled in active simultaneous rho-pulse)
     rho_sampled_new::Matrix{Float64}    # m x Np (resampling swap buffer)
+    log_psi::Vector{Float64}            # Np (active twisted-SMC lookahead log-potential)
+    log_psi_new::Vector{Float64}        # Np (resampling swap buffer)
     serial_scratch::_RBParticleScratch
     thread_scratches::Vector{_RBParticleScratch}
     particle_rngs::Vector{StableRNGs.LehmerRNG}
@@ -811,6 +817,8 @@ function RBParticleFilterWorkspace(
         zeros(Float64, Np),
         zeros(Float64, m, Np),
         zeros(Float64, m, Np),
+        zeros(Float64, Np),
+        zeros(Float64, Np),
         sc,
         _RBParticleScratch[],
         StableRNGs.LehmerRNG[],
@@ -2121,6 +2129,7 @@ function run_rb_pf(
     workspace::Union{Nothing, RBParticleFilterWorkspace}=nothing,
     doob_guide::Union{Nothing, DoobGuide}=nothing,
     lineage_guide::Union{Nothing, FSMarkovGuide}=nothing,
+    mascot_guide::Union{Nothing, MascotBridgeGuide}=nothing,
     rng::AbstractRNG=Random.default_rng(),
 )
     t_start = time_ns()
@@ -2179,7 +2188,9 @@ function run_rb_pf(
     else
         nothing
     end
-    lg = if model.n_demes > 1
+    lg = if !isnothing(mascot_guide)
+        mascot_guide
+    elseif model.n_demes > 1
         pvec_lg = isnothing(skyline) ? pvec : skyline.epoch_params[1]
         if isnothing(lineage_guide)
             if length(ws.lineage_guide.target) != length(tree_eff.events)
@@ -2199,8 +2210,13 @@ function run_rb_pf(
         nothing
     end
 
+    if !isnothing(mascot_guide)
+        mascot_guide.n_ev == length(tree_eff.events) ||
+            throw(DimensionMismatch("MascotBridgeGuide n_ev=$(mascot_guide.n_ev) != length(tree.events)=$(length(tree_eff.events))"))
+    end
+
     return _run_rb_pf_core(
-        model, tree_eff, u0_f, pvec, ws, dg, lg, noise, rng,
+        model, tree_eff, u0_f, pvec, ws, dg, lg, mascot_guide, noise, rng,
         Np, mode, hybrid_threshold, twist_strength, dt_max,
         n_cle_substeps, resample_threshold, resample_events,
         sort_resample, sort_mode, sort_scale, parallel, record_ess,
@@ -2213,11 +2229,13 @@ function _propagate_particle_chunk!(
     p_hi::Int,
     ev_i::Int,
     ev::MGPEvent,
+    is_last_ev::Bool,
     model::StochasticPhyloModel,
     pvec::Vector{Float64},
     X_arr::Matrix{Float64},
     Q_arr::Array{Float64, 3},
     logw::Vector{Float64},
+    log_psi::Vector{Float64},
     was_cle::Vector{Bool},
     flux_arr::Vector{Float64},
     rho_sampled_k::Matrix{Float64},
@@ -2225,6 +2243,7 @@ function _propagate_particle_chunk!(
     uninf_idx::Int,
     dg::DG,
     lg::LG,
+    mg::MG,
     noise::NZ,
     has_z_branch::Bool,
     sc::_RBParticleScratch,
@@ -2243,7 +2262,7 @@ function _propagate_particle_chunk!(
     in_case::Bool,
     case_bin_end::Int,
     allow_extra_substeps::Bool,
-) where {DG, LG, NZ, RP, CD, PR, RNG<:AbstractRNG}
+) where {DG, LG, MG, NZ, RP, CD, PR, RNG<:AbstractRNG}
     n_sp = model.n_species
     m = model.n_demes
     inf_idx = model.infected_idx
@@ -2275,6 +2294,10 @@ function _propagate_particle_chunk!(
     br_d2 = sc.br_d2
     br_wt = sc.br_wt
     br_prop = sc.br_prop
+    g_score = sc.g_score
+    eta_vec = sc.eta_vec
+    use_mg_bridge = !isnothing(mg) && mg.bridge_mode !== :none && (mg.bridge_strength > 0.0 || mg.barrier_strength > 0.0)
+    use_mg_twist = !isnothing(mg) && (mg.use_lineage_twist || mg.use_dem_twist)
 
     active_slots = ev.active_slots
     n_act = length(active_slots)
@@ -2409,8 +2432,14 @@ function _propagate_particle_chunk!(
                                 ns = X[inf_idx[ks]]
                                 if nd >= 1.0 && ns >= 1.0
                                     pres = lg.present[ev_i]
-                                    w1 = pres[kd, 1] * pres[ks, 2]
-                                    w2 = pres[ks, 1] * pres[kd, 2]
+                                    if !isnothing(mg)
+                                        fl_p = mg.min_prob_floor
+                                        w1 = max(fl_p, pres[kd, 1]) * max(fl_p, pres[ks, 2])
+                                        w2 = max(fl_p, pres[ks, 1]) * max(fl_p, pres[kd, 2])
+                                    else
+                                        w1 = pres[kd, 1] * pres[ks, 2]
+                                        w2 = pres[ks, 1] * pres[kd, 2]
+                                    end
                                     sw = w1 + w2
                                     p_opt1 = sw > 0.0 ? (w1 / sw) : 0.5
                                     u_br = has_z_branch ? min(_pf_normcdf(noise.Z_branch[ev_i, p]), 1.0 - 1e-15) : rand(prng)
@@ -2896,7 +2925,15 @@ function _propagate_particle_chunk!(
                             end
                         end
 
-                        if twist_strength > 0.0 && !isnothing(dg)
+                        ssa_mg_scale = 0.0
+                        if use_mg_bridge
+                            _mg_eval_score!(g_score, mg, model, X, ell_buf, t_cur)
+                            tot_inf_ssa = 0.0
+                            for k in 1:m
+                                tot_inf_ssa += X[inf_idx[k]]
+                            end
+                            ssa_mg_scale = min(1.0, tot_inf_ssa / max(10.0, hybrid_threshold))
+                        elseif twist_strength > 0.0 && !isnothing(dg)
                             for k in 1:m
                                 log_g_buf[k] = _interp_log_g(dg, k, t_cur)
                             end
@@ -2957,7 +2994,13 @@ function _propagate_particle_chunk!(
                             end
 
                             th = 0.0
-                            if twist_strength > 0.0 && !isnothing(dg)
+                            if use_mg_bridge
+                                acc_th = 0.0
+                                for (si, st) in rx.nz_stoich
+                                    acc_th += st * g_score[si]
+                                end
+                                th = clamp(ssa_mg_scale * acc_th, -0.8, 0.8)
+                            elseif twist_strength > 0.0 && !isnothing(dg)
                                 for k in 1:m
                                     νk = rx.net_stoich[inf_idx[k]]
                                     if νk != 0
@@ -3202,7 +3245,33 @@ function _propagate_particle_chunk!(
                         end
                         ll_inc += sub_ll
 
-                        if twist_strength > 0.0 && !isnothing(dg)
+                        if use_mg_bridge
+                            _mg_eval_score!(g_score, mg, model, X_old, ell_buf, t_mid)
+                            eta_norm2 = 0.0
+                            for r_i in 1:n_rxns
+                                ar = a_raw[r_i]
+                                ar_eff = ar > 0.0 ? ar * theta_vec[r_i] : 0.0
+                                if ar_eff > 0.0
+                                    rx = rxns[r_i]
+                                    dv = 0.0
+                                    for (si, st) in rx.nz_stoich
+                                        dv += st * g_score[si]
+                                    end
+                                    e_r = sqrt(ar_eff) * dv
+                                    eta_vec[r_i] = e_r
+                                    eta_norm2 += e_r * e_r
+                                else
+                                    eta_vec[r_i] = 0.0
+                                end
+                            end
+                            cap_eff = min(mg.eta_cap, eta_max)
+                            if eta_norm2 > cap_eff * cap_eff
+                                sc_e = cap_eff / sqrt(eta_norm2)
+                                for r_i in 1:n_rxns
+                                    eta_vec[r_i] *= sc_e
+                                end
+                            end
+                        elseif twist_strength > 0.0 && !isnothing(dg)
                             for k in 1:m
                                 log_g_buf[k] = _interp_log_g(dg, k, t_mid)
                             end
@@ -3217,7 +3286,9 @@ function _propagate_particle_chunk!(
                             sq_ar = sqrt(ar_eff)
 
                             η = 0.0
-                            if twist_strength > 0.0 && !isnothing(dg)
+                            if use_mg_bridge
+                                η = eta_vec[r_i]
+                            elseif twist_strength > 0.0 && !isnothing(dg)
                                 dv = 0.0
                                 for k in 1:m
                                     νk = rx.net_stoich[inf_idx[k]]
@@ -3310,9 +3381,15 @@ function _propagate_particle_chunk!(
             end
 
             if live && isfinite(ll_inc)
+                if use_mg_twist
+                    new_lp = _mg_eval_log_psi(mg, model, ev_i, ev.tend, X, Q, active_slots, is_last_ev)
+                    ll_inc += new_lp - log_psi[p]
+                    log_psi[p] = new_lp
+                end
                 logw[p] += ll_inc
             else
                 logw[p] = -Inf
+                log_psi[p] = 0.0
                 flux_arr[p] = 0.0
                 for k in 1:m
                     rho_sampled_k[k, p] = 0.0
@@ -3332,11 +3409,13 @@ function _dispatch_particle_chunks!(
     chunk_scratches::Vector{_RBParticleScratch},
     ev_i::Int,
     ev::MGPEvent,
+    is_last_ev::Bool,
     model::StochasticPhyloModel,
     pvec_ev::Vector{Float64},
     X_arr::Matrix{Float64},
     Q_arr::Array{Float64, 3},
     logw::Vector{Float64},
+    log_psi::Vector{Float64},
     was_cle::Vector{Bool},
     flux_arr::Vector{Float64},
     rho_sampled_k::Matrix{Float64},
@@ -3344,6 +3423,7 @@ function _dispatch_particle_chunks!(
     uninf_idx::Int,
     dg::DG,
     lg::LG,
+    mg::MG,
     noise::NZ,
     has_z_branch::Bool,
     rng::RNG,
@@ -3361,15 +3441,15 @@ function _dispatch_particle_chunks!(
     c_in::Bool,
     c_end::Int,
     allow_extra_substeps::Bool,
-) where {DG, LG, NZ, PR, RP, CD, RNG<:AbstractRNG}
+) where {DG, LG, MG, NZ, PR, RP, CD, RNG<:AbstractRNG}
     base_sz, rem_sz = divrem(Np, n_chunks)
     Threads.@threads :dynamic for ci in 1:n_chunks
         p_lo = (ci - 1) * base_sz + min(ci - 1, rem_sz) + 1
         p_hi = p_lo + base_sz + (ci <= rem_sz ? 1 : 0) - 1
         chunk_stats[ci] = _propagate_particle_chunk!(
-            p_lo, p_hi, ev_i, ev, model, pvec_ev, X_arr, Q_arr, logw, was_cle,
+            p_lo, p_hi, ev_i, ev, is_last_ev, model, pvec_ev, X_arr, Q_arr, logw, log_psi, was_cle,
             flux_arr, rho_sampled_k,
-            tr_rx_indices, uninf_idx, dg, lg, noise, has_z_branch,
+            tr_rx_indices, uninf_idx, dg, lg, mg, noise, has_z_branch,
             chunk_scratches[ci], rng, part_rngs,
             mode, hybrid_threshold, twist_strength, dt_max, n_cle_substeps,
             rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end, allow_extra_substeps,
@@ -3386,6 +3466,7 @@ function _run_rb_pf_core(
     ws::RBParticleFilterWorkspace,
     dg::DG,
     lg::LG,
+    mg::MG,
     noise::NZ,
     rng::RNG,
     Np::Int,
@@ -3406,7 +3487,7 @@ function _run_rb_pf_core(
     case_data::CD,
     allow_extra_substeps::Bool,
     t_start::UInt64,
-) where {DG, LG, NZ, RE, SK, RP, CD, RNG<:AbstractRNG}
+) where {DG, LG, MG, NZ, RE, SK, RP, CD, RNG<:AbstractRNG}
     n_sp = model.n_species
     m = model.n_demes
     inf_idx = model.infected_idx
@@ -3431,6 +3512,8 @@ function _run_rb_pf_core(
     flux_new = ws.flux_new
     rho_sampled_k = ws.rho_sampled_k
     rho_sampled_new = ws.rho_sampled_new
+    log_psi = ws.log_psi
+    log_psi_new = ws.log_psi_new
     has_z_branch = !isnothing(noise) && !isempty(noise.Z_branch)
 
     uninf_idx = 0
@@ -3446,6 +3529,7 @@ function _run_rb_pf_core(
             X_arr[i, p] = u0_f[i]
         end
         logw[p] = 0.0
+        log_psi[p] = 0.0
         was_cle[p] = false
         flux_arr[p] = 0.0
     end
@@ -3544,12 +3628,13 @@ function _run_rb_pf_core(
         c_in = isnothing(ev_in_case) ? false : ev_in_case[ev_i]
         c_end = isnothing(ev_case_bin_end) ? 0 : ev_case_bin_end[ev_i]
 
+        is_last = (ev_i == n_ev)
         if use_par
             _dispatch_particle_chunks!(
                 Np, n_chunks, chunk_stats, chunk_scratches,
-                ev_i, ev, model, pvec_ev, X_arr, Q_arr, logw, was_cle,
+                ev_i, ev, is_last, model, pvec_ev, X_arr, Q_arr, logw, log_psi, was_cle,
                 flux_arr, rho_sampled_k,
-                tr_rx_indices, uninf_idx, dg, lg, noise, has_z_branch,
+                tr_rx_indices, uninf_idx, dg, lg, mg, noise, has_z_branch,
                 rng, part_rngs,
                 mode, hybrid_threshold, twist_strength, dt_max, n_cle_substeps,
                 rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end, allow_extra_substeps,
@@ -3566,9 +3651,9 @@ function _run_rb_pf_core(
             end
         else
             d_t, d_r, d_b, d_s, d_i, n_ho, n_cl = _propagate_particle_chunk!(
-                1, Np, ev_i, ev, model, pvec_ev, X_arr, Q_arr, logw, was_cle,
+                1, Np, ev_i, ev, is_last, model, pvec_ev, X_arr, Q_arr, logw, log_psi, was_cle,
                 flux_arr, rho_sampled_k,
-                tr_rx_indices, uninf_idx, dg, lg, noise, has_z_branch,
+                tr_rx_indices, uninf_idx, dg, lg, mg, noise, has_z_branch,
                 ws.serial_scratch, rng, part_rngs,
                 mode, hybrid_threshold, twist_strength, dt_max, n_cle_substeps,
                 rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end, allow_extra_substeps,
@@ -3602,7 +3687,6 @@ function _run_rb_pf_core(
         n_ess_recorded = ev_i
         ess_trace[ev_i] = ess
 
-        is_last = (ev_i == n_ev)
         in_mid_rho = (r_idx > 0 && !r_last)
         do_resamp = if is_last
             true
@@ -3663,6 +3747,7 @@ function _run_rb_pf_core(
                         a = ord[anc[p]]
                         was_cle_new[p] = was_cle[a]
                         flux_new[p] = flux_arr[a]
+                        log_psi_new[p] = log_psi[a]
                         for k in 1:m
                             rho_sampled_new[k, p] = rho_sampled_k[k, a]
                         end
@@ -3684,6 +3769,7 @@ function _run_rb_pf_core(
                         a = anc[p]
                         was_cle_new[p] = was_cle[a]
                         flux_new[p] = flux_arr[a]
+                        log_psi_new[p] = log_psi[a]
                         for k in 1:m
                             rho_sampled_new[k, p] = rho_sampled_k[k, a]
                         end
@@ -3707,6 +3793,7 @@ function _run_rb_pf_core(
                 was_cle, was_cle_new = was_cle_new, was_cle
                 flux_arr, flux_new = flux_new, flux_arr
                 rho_sampled_k, rho_sampled_new = rho_sampled_new, rho_sampled_k
+                log_psi, log_psi_new = log_psi_new, log_psi
                 ws.X_arr, ws.X_new = X_arr, X_new
                 if m > 1
                     ws.Q_arr, ws.Q_new = Q_arr, Q_new
@@ -3714,6 +3801,7 @@ function _run_rb_pf_core(
                 ws.was_cle, ws.was_cle_new = was_cle, was_cle_new
                 ws.flux_arr, ws.flux_new = flux_arr, flux_new
                 ws.rho_sampled_k, ws.rho_sampled_new = rho_sampled_k, rho_sampled_new
+                ws.log_psi, ws.log_psi_new = log_psi, log_psi_new
                 fill!(logw, 0.0)
                 n_resamples += 1
             end
@@ -3722,7 +3810,7 @@ function _run_rb_pf_core(
 
     rt = (time_ns() - t_start) / 1e6
     surv = 1.0 - total_deaths / (Np * max(1, n_ev))
-    mname = "Catalyst_RBPF_$(mode)" * (twist_strength > 0.0 ? "_twisted" : "_untwisted")
+    mname = "Catalyst_RBPF_$(mode)" * (!isnothing(mg) ? "_mascot_$(mg.bridge_mode)" : (twist_strength > 0.0 ? "_twisted" : "_untwisted"))
     min_e = Inf
     sum_e = 0.0
     @inbounds for i in 1:n_ess_recorded

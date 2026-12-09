@@ -246,6 +246,10 @@ export PhyloTree,
        DoobGuide,
        build_doob_guide,
        build_doob_guide!,
+       MascotBridgeGuide,
+       build_mascot_bridge_guide,
+       eval_mascot_relhaz,
+       mascot_to_fsmarkov_guide,
        build_model_fsmarkov_guide,
        update_model_fsmarkov_guide!,
        PFNoise,
@@ -280,6 +284,7 @@ include("tree_layout.jl")
 include("stochastic_pf/mgp_tree.jl")
 include("stochastic_pf/catalyst_stochastic_model.jl")
 include("stochastic_pf/fsmarkov_guide.jl")
+include("stochastic_pf/mascot_bridge_guide.jl")
 include("stochastic_pf/rb_guided_pf.jl")
 include("stochastic_pf/cpm_pmmh.jl")
 include("zoonosis/Zoonosis.jl")
