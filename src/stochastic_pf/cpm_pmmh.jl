@@ -37,12 +37,77 @@ struct PMMHResult
     ρ::Float64
     Np::Int
     da_stage2_evals::Int
+    n_stage1_accepts::Int
+    stage1_accept_rate::Float64
+    stage2_accept_rate::Float64
+    pf_evals_saved::Float64
 end
 
 function PMMHResult(chain, log_chain, loglik_trace, logpost_trace, accepted,
                     accept_rate, iat, ess, ess_per_sec, runtime_sec, param_names, ρ, Np)
+    n_it = size(chain, 1)
     return PMMHResult(chain, log_chain, loglik_trace, logpost_trace, accepted,
-                      accept_rate, iat, ess, ess_per_sec, runtime_sec, param_names, ρ, Np, size(chain, 1))
+                      accept_rate, iat, ess, ess_per_sec, runtime_sec, param_names, ρ, Np,
+                      n_it, n_it, 1.0, accept_rate, 0.0)
+end
+
+function PMMHResult(chain, log_chain, loglik_trace, logpost_trace, accepted,
+                    accept_rate, iat, ess, ess_per_sec, runtime_sec, param_names, ρ, Np,
+                    da_stage2_evals::Int)
+    n_it = max(1, size(chain, 1))
+    s1_rate = da_stage2_evals / n_it
+    s2_rate = s1_rate > 0.0 ? min(1.0, accept_rate / s1_rate) : 0.0
+    saved = 1.0 - s1_rate
+    return PMMHResult(chain, log_chain, loglik_trace, logpost_trace, accepted,
+                      accept_rate, iat, ess, ess_per_sec, runtime_sec, param_names, ρ, Np,
+                      da_stage2_evals, da_stage2_evals, s1_rate, s2_rate, saved)
+end
+
+# Zero-allocation multivariate Student-t proposal helpers (in unconstrained log-parameter space)
+@inline function _mvt_log_norm(L::LowerTriangular{Float64, Matrix{Float64}}, df::Float64)::Float64
+    d = size(L, 1)
+    log_det_L = 0.0
+    @inbounds for j in 1:d
+        log_det_L += log(L[j, j])
+    end
+    return Distributions.loggamma(0.5 * (df + d)) - Distributions.loggamma(0.5 * df) -
+           0.5 * d * log(df * Float64(π)) - log_det_L
+end
+
+@inline function _sample_mvt!(
+    out::Vector{Float64},
+    μ::Vector{Float64},
+    L::LowerTriangular{Float64, Matrix{Float64}},
+    df::Float64,
+    z_buf::Vector{Float64},
+    step_buf::Vector{Float64},
+    rng::AbstractRNG,
+)
+    randn!(rng, z_buf)
+    w = rand(rng, Chisq(df))
+    scale = sqrt(df / w)
+    mul!(step_buf, L, z_buf)
+    @inbounds for j in eachindex(out)
+        out[j] = μ[j] + scale * step_buf[j]
+    end
+    return out
+end
+
+@inline function _logpdf_mvt(
+    x::Vector{Float64},
+    μ::Vector{Float64},
+    L::LowerTriangular{Float64, Matrix{Float64}},
+    df::Float64,
+    log_norm::Float64,
+    diff_buf::Vector{Float64},
+)::Float64
+    d = length(x)
+    @inbounds for j in 1:d
+        diff_buf[j] = x[j] - μ[j]
+    end
+    ldiv!(L, diff_buf)
+    q = dot(diff_buf, diff_buf)
+    return log_norm - 0.5 * (df + d) * log1p(q / df)
 end
 
 """
@@ -474,11 +539,23 @@ function run_cpm_pmmh(
     sort_scale::Symbol=:minmax,
     parallel::Bool=false,
     da_loglik::Union{Nothing, Function}=nothing,
+    da_temper::Float64=1.0,
+    indep_prop_mean::Union{Nothing, AbstractVector{<:Real}}=nothing,
+    indep_prop_cov::Union{Nothing, AbstractMatrix{<:Real}}=nothing,
+    indep_prop_df::Float64=5.0,
+    indep_prop_prob::Float64=0.0,
     adapt_cov::Bool=false,
     adapt_scale::Float64=2.0,
     rng::AbstractRNG=Random.default_rng(),
 )
     t_start = time_ns()
+    da_temper > 0.0 && isfinite(da_temper) ||
+        throw(ArgumentError("da_temper must be finite and positive, got $da_temper"))
+    0.0 <= indep_prop_prob <= 1.0 ||
+        throw(ArgumentError("indep_prop_prob must be in [0.0, 1.0], got $indep_prop_prob"))
+    indep_prop_df > 0.0 && isfinite(indep_prop_df) ||
+        throw(ArgumentError("indep_prop_df must be finite and positive, got $indep_prop_df"))
+
     all_param_names = copy(infer_params)
     for (psym, ep_i) in skyline_infer_params
         push!(all_param_names, Symbol(string(psym) * "_ep" * string(ep_i)))
@@ -499,6 +576,22 @@ function run_cpm_pmmh(
         Matrix{Float64}(Diagonal(fill(proposal_sd, d)))
     else
         Matrix{Float64}(Diagonal(proposal_sd))
+    end
+
+    use_indep = (indep_prop_prob > 0.0)
+    indep_μ = Vector{Float64}(undef, d)
+    L_indep = LowerTriangular(Matrix{Float64}(I, d, d))
+    indep_log_norm = 0.0
+    if use_indep
+        (!isnothing(indep_prop_mean) && !isnothing(indep_prop_cov)) ||
+            throw(ArgumentError("indep_prop_mean and indep_prop_cov must be provided when indep_prop_prob > 0"))
+        length(indep_prop_mean) == d ||
+            throw(DimensionMismatch("length(indep_prop_mean)=$(length(indep_prop_mean)) != $d"))
+        size(indep_prop_cov) == (d, d) ||
+            throw(DimensionMismatch("size(indep_prop_cov)=$(size(indep_prop_cov)) != ($d, $d)"))
+        indep_μ .= Float64.(indep_prop_mean)
+        L_indep = LowerTriangular(Matrix{Float64}(cholesky(Symmetric(Float64.(indep_prop_cov))).L))
+        indep_log_norm = _mvt_log_norm(L_indep, indep_prop_df)
     end
 
     use_crn = (ρ > 0.0)
@@ -552,7 +645,7 @@ function run_cpm_pmmh(
             rethrow(e)
         end
     end
-    cur_da_lpost = use_da ? (_safe_da(cur_θlog) + cur_lp) : 0.0
+    cur_da_lpost = use_da ? (da_temper * _safe_da(cur_θlog) + cur_lp) : 0.0
     if use_da && !isfinite(cur_da_lpost)
         throw(ArgumentError("Initial Delayed-Acceptance surrogate log-posterior is non-finite ($cur_da_lpost)"))
     end
@@ -563,16 +656,29 @@ function run_cpm_pmmh(
     ll_trace = Vector{Float64}(undef, n_iter)
     lp_trace = Vector{Float64}(undef, n_iter)
     accepted = falses(n_iter)
+    stage1_passed = falses(n_iter)
     z_step = Vector{Float64}(undef, d)
     step_buf = Vector{Float64}(undef, d)
+    mvt_diff_buf = Vector{Float64}(undef, d)
     adapt_start = max(60, div(burnin, 4))
 
     for it in 1:n_iter
-        randn!(rng, z_step)
-        mul!(step_buf, L_prop, z_step)
-        @inbounds for j in 1:d
-            prop_θlog[j] = cur_θlog[j] + step_buf[j]
-            prop_θ[j] = exp(prop_θlog[j])
+        is_indep_step = use_indep && (indep_prop_prob >= 1.0 || rand(rng) < indep_prop_prob)
+        log_q_ratio = 0.0
+        if is_indep_step
+            _sample_mvt!(prop_θlog, indep_μ, L_indep, indep_prop_df, z_step, step_buf, rng)
+            @inbounds for j in 1:d
+                prop_θ[j] = exp(prop_θlog[j])
+            end
+            log_q_ratio = _logpdf_mvt(cur_θlog, indep_μ, L_indep, indep_prop_df, indep_log_norm, mvt_diff_buf) -
+                          _logpdf_mvt(prop_θlog, indep_μ, L_indep, indep_prop_df, indep_log_norm, mvt_diff_buf)
+        else
+            randn!(rng, z_step)
+            mul!(step_buf, L_prop, z_step)
+            @inbounds for j in 1:d
+                prop_θlog[j] = cur_θlog[j] + step_buf[j]
+                prop_θ[j] = exp(prop_θlog[j])
+            end
         end
         prop_lp = log_prior_fn(prop_θ) + sum(prop_θlog)
 
@@ -580,13 +686,16 @@ function run_cpm_pmmh(
             pass_stage1 = true
             prop_da_lpost = 0.0
             if use_da
-                prop_da_lpost = _safe_da(prop_θlog) + prop_lp
-                if !isfinite(prop_da_lpost) || (log(rand(rng)) >= (prop_da_lpost - cur_da_lpost))
+                prop_da_ll = _safe_da(prop_θlog)
+                prop_da_lpost = da_temper * prop_da_ll + prop_lp
+                log_acc1 = (prop_da_lpost - cur_da_lpost) + log_q_ratio
+                if !isfinite(prop_da_lpost) || (log(rand(rng)) >= log_acc1)
                     pass_stage1 = false
                 end
             end
 
             if pass_stage1
+                stage1_passed[it] = true
                 n_stage2_evals += 1
                 if use_crn
                     propose_correlated_noise!(prop_noise, cur_noise, ρ, rng)
@@ -594,9 +703,13 @@ function run_cpm_pmmh(
                 prop_ll = ll_obj(prop_θlog; noise=prop_noise)
                 prop_lpost = prop_ll + prop_lp
 
-                # Exact Delayed-Acceptance Stage-2 MH log-ratio preserving exact target detailed balance:
-                # log α₂ = (π(θ', u') - π(θ, u)) - (π̃(θ') - π̃(θ))
-                log_acc = use_da ? ((prop_lpost - cur_lpost) - (prop_da_lpost - cur_da_lpost)) : (prop_lpost - cur_lpost)
+                # Exact Delayed-Acceptance Stage-2 MH log-ratio preserving exact target detailed balance
+                # (Christen & Fox 2005): for ANY proposal q(θ'|θ) and tempered surrogate π̃(θ) = τ*da_ll(θ) + lp(θ),
+                # log q(θ|θ') - log q(θ'|θ) cancels identically with log α₁(θ'→θ) - log α₁(θ→θ'), leaving:
+                #   log α₂ = (π(θ', u') - π(θ, u)) - (π̃(θ') - π̃(θ))
+                # When use_da == false, single-stage MH includes log_q_ratio directly.
+                log_acc = use_da ? ((prop_lpost - cur_lpost) - (prop_da_lpost - cur_da_lpost)) :
+                                   ((prop_lpost - cur_lpost) + log_q_ratio)
                 if isfinite(prop_lpost) && (log(rand(rng)) < log_acc)
                     copyto!(cur_θlog, prop_θlog)
                     copyto!(cur_θ, prop_θ)
@@ -643,11 +756,17 @@ function run_cpm_pmmh(
     iat = [integrated_autocorrelation_time(@view chain[post_idx, j]) for j in 1:d]
     ess = [n_post / iat[j] for j in 1:d]
     ess_sec = ess ./ max(rt_sec, 1e-9)
-    acc_rate = mean(accepted[post_idx])
+    n_post_acc = count(@view accepted[post_idx])
+    n_post_s1 = count(@view stage1_passed[post_idx])
+    acc_rate = n_post > 0 ? n_post_acc / n_post : 0.0
+    s1_acc_rate = n_post > 0 ? n_post_s1 / n_post : 0.0
+    s2_acc_rate = n_post_s1 > 0 ? n_post_acc / n_post_s1 : 0.0
+    pf_saved = n_iter > 0 ? 1.0 - n_stage2_evals / n_iter : 0.0
 
     return PMMHResult(
         chain, log_chain, ll_trace, lp_trace, accepted,
-        acc_rate, iat, ess, ess_sec, rt_sec, all_param_names, ρ, Np, n_stage2_evals,
+        acc_rate, iat, ess, ess_sec, rt_sec, all_param_names, ρ, Np,
+        n_stage2_evals, n_stage2_evals, s1_acc_rate, s2_acc_rate, pf_saved,
     )
 end
 

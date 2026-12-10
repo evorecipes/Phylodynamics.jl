@@ -258,7 +258,11 @@ export PhyloTree,
        integrated_autocorrelation_time,
        split_rhat,
        run_cpm_pmmh,
-       mascot_laplace_warmstart
+       mascot_laplace_warmstart,
+       MascotSurrogateWorkspace,
+       mascot_mgp_surrogate_loglik,
+       build_mascot_da_surrogate,
+       mascot_mgp_laplace_fit
 
 include("types_and_trees.jl")
 include("coalescent_base.jl")
@@ -281,6 +285,7 @@ include("stochastic_pf/mgp_tree.jl")
 include("stochastic_pf/catalyst_stochastic_model.jl")
 include("stochastic_pf/fsmarkov_guide.jl")
 include("stochastic_pf/rb_guided_pf.jl")
+include("stochastic_pf/mascot_da_proposal.jl")
 include("stochastic_pf/cpm_pmmh.jl")
 include("zoonosis/Zoonosis.jl")
 
