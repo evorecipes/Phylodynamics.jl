@@ -434,6 +434,7 @@ include("coalescent_symbolics.jl")
     include("moments_and_pde.jl")
     include("stochastic_pf.jl")
     include("mascot_bridge_guide.jl")
+    include("mascot_da_proposal.jl")
     include("tree_dating_and_zoonosis.jl")
 
 end
