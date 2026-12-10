@@ -1039,3 +1039,429 @@ function mascot_laplace_warmstart(
     return mascot_laplace_warmstart(bdt, tfgy_fn, init_vals, log_prior_fn;
                                     unobserved_stages=unobserved_stages, kwargs...)
 end
+
+# =============================================================================
+# Exact-on-Target Multi-Step Surrogate-Transition Delayed-Acceptance PMMH
+# (Hybrid CLE Stage 1 -> Exact-Jump SSA Stage 2; Golightly et al. 2015; Liu 2001)
+# =============================================================================
+
+"""
+    ExactDAPMMHResult
+
+Posterior sample chain and efficiency diagnostics returned by [`run_exact_da_pmmh`](@ref):
+natural-scale `chain`, log-scale `log_chain`, Stage-2 `ll_exact_trace`, Stage-1
+`ll_surrogate_trace`, outer acceptance indicators `accepted`, acceptance rates
+(`accept_rate`, `stage1_move_rate`, `stage2_accept_rate`), evaluation counts
+(`n_surrogate_evals`, `n_exact_evals`), `iat`, `ess`, `ess_per_sec`, `runtime_sec`,
+and configuration metadata (`param_names`, `K`, `Np_surrogate`, `Np_exact`).
+"""
+struct ExactDAPMMHResult
+    chain::Matrix{Float64}
+    log_chain::Matrix{Float64}
+    ll_exact_trace::Vector{Float64}
+    ll_surrogate_trace::Vector{Float64}
+    accepted::BitVector
+    accept_rate::Float64
+    stage1_move_rate::Float64
+    stage2_accept_rate::Float64
+    n_surrogate_evals::Int
+    n_exact_evals::Int
+    iat::Vector{Float64}
+    ess::Vector{Float64}
+    ess_per_sec::Vector{Float64}
+    runtime_sec::Float64
+    param_names::Vector{Symbol}
+    K::Int
+    Np_surrogate::Int
+    Np_exact::Int
+end
+
+"""
+    run_exact_da_pmmh(surrogate_ll, exact_ll, param_names, init_vals, log_prior_fn; kwargs...) -> ExactDAPMMHResult
+    run_exact_da_pmmh(model, tree, u0, fixed_params, infer_params, init_vals, log_prior_fn; kwargs...) -> ExactDAPMMHResult
+
+Reference exact-on-target inference via **K-Step Surrogate-Transition Delayed-Acceptance
+PMMH** (Golightly, Henderson & Sherlock 2015; Liu 2001).
+
+Uses a cheap Stage-1 surrogate (`mode=:hybrid` CLE by default) to execute `K` reversible
+symmetric random-walk pseudo-marginal MH steps per outer iteration, followed by a single
+Stage-2 exact-jump SSA particle filter correction (`mode=:exact_jump`, or any custom
+`exact_loglik` callable):
+
+    log α₂ = (ℓ_exact(θ′, u₂′) - ℓ_exact(θ, u₂)) - (ℓ_surr(θ′, u₁′) - ℓ_surr(θ, u₁))
+
+Because `P_surr^K` is reversible with respect to the extended Stage-1 posterior and
+`u₁ ⟂ (θ, u₂)` under the extended Stage-2 target `π̄(θ, u₁, u₂) ∝ π₀(θ) L̂_exact(θ, u₂) p₁(u₁) p₂(u₂)`:
+- The stationary marginal of `θ` is **strictly exact** for `π(θ) ∝ π₀(θ) E[L̂_exact(θ)]`
+  for any `K >= 1`, even when Stage 1 is both biased and noisy.
+- Setting `refresh_u1 = true` (default for `K > 1`) performs an exact Gibbs refresh of
+  `u₁ ~ p₁` before each block, eliminating Stage-1 noise stickiness.
+- For single-deme models (`m == 1`, e.g. SIR/LBDP), `mode=:exact_jump` Stage 2 targets
+  the exact continuous-time phylodynamic likelihood with zero approximation error.
+- For multi-deme models (`m >= 2`, e.g. SEIR), `mode=:exact_jump` eliminates CLE error
+  and targets the exact-jump marginal-lineage likelihood; pass a custom `exact_loglik`
+  (e.g. discrete-lineage `HardSEIR`) if exactness in the stiff `E → 0` corner is required.
+"""
+function run_exact_da_pmmh(
+    surrogate_ll::Function,
+    exact_ll::Function,
+    param_names::Vector{Symbol},
+    init_vals::AbstractVector{<:Real},
+    log_prior_fn::Function;
+    n_iter::Int=400,
+    burnin::Int=80,
+    K::Int=5,
+    refresh_u1::Bool=(K > 1),
+    proposal_sd::Union{Real, AbstractVector{<:Real}}=0.08,
+    proposal_cov::Union{Nothing, AbstractMatrix{<:Real}}=nothing,
+    warmup_surrogate::Int=0,
+    adapt_scale::Float64=2.38,
+    Np_surrogate::Int=0,
+    Np_exact::Int=0,
+    rng::AbstractRNG=Random.default_rng(),
+)
+    K >= 1 || throw(ArgumentError("K must be >= 1; got $K"))
+    n_iter >= 1 || throw(ArgumentError("n_iter must be >= 1; got $n_iter"))
+    0 <= burnin < n_iter || throw(ArgumentError("burnin ($burnin) must satisfy 0 <= burnin < n_iter ($n_iter)"))
+
+    t_start = time_ns()
+    d = length(init_vals)
+    all(>(0.0), init_vals) || throw(ArgumentError("init_vals must be strictly positive"))
+
+    _safe_eval(fn, x) = try
+        v = Float64(fn(x))
+        isfinite(v) ? v : -Inf
+    catch e
+        if e isa DomainError || e isa ErrorException
+            -Inf
+        else
+            rethrow(e)
+        end
+    end
+
+    L_prop = if !isnothing(proposal_cov)
+        Matrix{Float64}(cholesky(Symmetric(Float64.(proposal_cov))).L)
+    elseif proposal_sd isa Real
+        Matrix{Float64}(Float64(proposal_sd) * I, d, d)
+    else
+        length(proposal_sd) == d || throw(DimensionMismatch("proposal_sd length != $d"))
+        Matrix{Float64}(Diagonal(Float64.(proposal_sd)))
+    end
+
+    cur_θlog = log.(Float64.(init_vals))
+    cur_θ = exp.(cur_θlog)
+    n_surr_evals = 0
+    n_exact_evals = 0
+
+    cand_θlog = similar(cur_θlog)
+    cand_θ = similar(cur_θ)
+    inner_θlog = similar(cur_θlog)
+    inner_θ = similar(cur_θ)
+    z_buf = Vector{Float64}(undef, d)
+    step_buf = Vector{Float64}(undef, d)
+
+    # Optional Stage-1-only warmup to calibrate a strictly frozen proposal covariance
+    # before the exact Stage-2 chain begins (zero Stage-2 calls wasted on adaptation).
+    if warmup_surrogate > 0
+        w_log = Matrix{Float64}(undef, warmup_surrogate, d)
+        w_lp = log_prior_fn(cur_θ) + sum(cur_θlog)
+        w_ll = _safe_eval(surrogate_ll, cur_θlog)
+        n_surr_evals += 1
+        isfinite(w_ll) && isfinite(w_lp) ||
+            throw(ArgumentError("Non-finite Stage-1 surrogate log-posterior at init_vals: ll=$w_ll lp=$w_lp"))
+        w_lpost = w_ll + w_lp
+        w_adapt_start = max(40, div(warmup_surrogate, 4))
+        for wit in 1:warmup_surrogate
+            randn!(rng, z_buf)
+            mul!(step_buf, L_prop, z_buf)
+            @inbounds for j in 1:d
+                cand_θlog[j] = cur_θlog[j] + step_buf[j]
+                cand_θ[j] = exp(cand_θlog[j])
+            end
+            clp = log_prior_fn(cand_θ) + sum(cand_θlog)
+            if isfinite(clp)
+                cll = _safe_eval(surrogate_ll, cand_θlog)
+                n_surr_evals += 1
+                if isfinite(cll) && (log(rand(rng)) < (cll + clp - w_lpost))
+                    copyto!(cur_θlog, cand_θlog)
+                    copyto!(cur_θ, cand_θ)
+                    w_lp = clp
+                    w_ll = cll
+                    w_lpost = cll + clp
+                end
+            end
+            @inbounds for j in 1:d
+                w_log[wit, j] = cur_θlog[j]
+            end
+            if wit >= w_adapt_start && (wit == warmup_surrogate || wit % 50 == 0)
+                w0 = max(1, div(wit, 3))
+                if wit - w0 + 1 >= max(30, 5 * d)
+                    C_emp = cov(@view w_log[w0:wit, :])
+                    if all(isfinite, C_emp)
+                        s_fac = (adapt_scale * adapt_scale) / d
+                        C_prop = Symmetric(s_fac .* C_emp .+ 1e-6 .* Matrix{Float64}(I, d, d))
+                        chol = cholesky(C_prop; check=false)
+                        issuccess(chol) && (L_prop = Matrix{Float64}(chol.L))
+                    end
+                end
+            end
+        end
+    end
+
+    # Initialize exact Stage-2 chain with strictly frozen L_prop
+    cur_lp = log_prior_fn(cur_θ) + sum(cur_θlog)
+    cur_surr_ll = _safe_eval(surrogate_ll, cur_θlog)
+    cur_exact_ll = _safe_eval(exact_ll, cur_θlog)
+    n_surr_evals += 1
+    n_exact_evals += 1
+    isfinite(cur_surr_ll) && isfinite(cur_exact_ll) && isfinite(cur_lp) ||
+        throw(ArgumentError("Non-finite initial log-posterior: surr=$cur_surr_ll exact=$cur_exact_ll lp=$cur_lp"))
+
+    chain = Matrix{Float64}(undef, n_iter, d)
+    log_chain = Matrix{Float64}(undef, n_iter, d)
+    ll_exact_trace = Vector{Float64}(undef, n_iter)
+    ll_surr_trace = Vector{Float64}(undef, n_iter)
+    accepted = falses(n_iter)
+    s1_moved = falses(n_iter)
+
+    for it in 1:n_iter
+        # Exact Gibbs refresh of Stage-1 noise u1 (u1 ⟂ (θ, u2) under extended target)
+        if refresh_u1
+            ref_ll = _safe_eval(surrogate_ll, cur_θlog)
+            n_surr_evals += 1
+            if isfinite(ref_ll)
+                cur_surr_ll = ref_ll
+            end
+        end
+
+        # K-step reversible Stage-1 symmetric RW pseudo-marginal transition
+        copyto!(inner_θlog, cur_θlog)
+        copyto!(inner_θ, cur_θ)
+        inner_lp = cur_lp
+        inner_surr_ll = cur_surr_ll
+        inner_surr_lpost = inner_surr_ll + inner_lp
+        moved = false
+
+        for _ in 1:K
+            randn!(rng, z_buf)
+            mul!(step_buf, L_prop, z_buf)
+            @inbounds for j in 1:d
+                cand_θlog[j] = inner_θlog[j] + step_buf[j]
+                cand_θ[j] = exp(cand_θlog[j])
+            end
+            cand_lp = log_prior_fn(cand_θ) + sum(cand_θlog)
+            if isfinite(cand_lp)
+                cand_surr_ll = _safe_eval(surrogate_ll, cand_θlog)
+                n_surr_evals += 1
+                if isfinite(cand_surr_ll)
+                    cand_surr_lpost = cand_surr_ll + cand_lp
+                    if log(rand(rng)) < (cand_surr_lpost - inner_surr_lpost)
+                        copyto!(inner_θlog, cand_θlog)
+                        copyto!(inner_θ, cand_θ)
+                        inner_lp = cand_lp
+                        inner_surr_ll = cand_surr_ll
+                        inner_surr_lpost = cand_surr_lpost
+                        moved = true
+                    end
+                end
+            end
+        end
+
+        # Stage-2 exact correction (skipped cleanly when Stage 1 did not move)
+        if moved
+            s1_moved[it] = true
+            prop_exact_ll = _safe_eval(exact_ll, inner_θlog)
+            n_exact_evals += 1
+            if isfinite(prop_exact_ll)
+                log_acc2 = (prop_exact_ll - cur_exact_ll) - (inner_surr_ll - cur_surr_ll)
+                if log(rand(rng)) < log_acc2
+                    copyto!(cur_θlog, inner_θlog)
+                    copyto!(cur_θ, inner_θ)
+                    cur_lp = inner_lp
+                    cur_surr_ll = inner_surr_ll
+                    cur_exact_ll = prop_exact_ll
+                    accepted[it] = true
+                end
+            end
+        end
+
+        @inbounds for j in 1:d
+            chain[it, j] = cur_θ[j]
+            log_chain[it, j] = cur_θlog[j]
+        end
+        ll_exact_trace[it] = cur_exact_ll
+        ll_surr_trace[it] = cur_surr_ll
+    end
+
+    rt_sec = (time_ns() - t_start) / 1e9
+    post_idx = (burnin + 1):n_iter
+    n_post = length(post_idx)
+    iat = [integrated_autocorrelation_time(@view chain[post_idx, j]) for j in 1:d]
+    ess = [n_post / iat[j] for j in 1:d]
+    ess_sec = ess ./ max(rt_sec, 1e-9)
+    n_post_acc = count(@view accepted[post_idx])
+    n_post_s1 = count(@view s1_moved[post_idx])
+    acc_rate = n_post > 0 ? n_post_acc / n_post : 0.0
+    s1_rate = n_post > 0 ? n_post_s1 / n_post : 0.0
+    s2_rate = n_post_s1 > 0 ? n_post_acc / n_post_s1 : 0.0
+
+    return ExactDAPMMHResult(
+        chain, log_chain, ll_exact_trace, ll_surr_trace, accepted,
+        acc_rate, s1_rate, s2_rate, n_surr_evals, n_exact_evals,
+        iat, ess, ess_sec, rt_sec, param_names, K, Np_surrogate, Np_exact,
+    )
+end
+
+function run_exact_da_pmmh(
+    model::StochasticPhyloModel,
+    tree::MGPTree,
+    u0,
+    fixed_params::NamedTuple,
+    infer_params::Vector{Symbol},
+    init_vals::AbstractVector{<:Real},
+    log_prior_fn::Function;
+    skyline_infer_params::Vector{Pair{Symbol, Int}}=Pair{Symbol, Int}[],
+    u0_params::Vector{Symbol}=Symbol[],
+    susceptible_species::Union{Nothing, Symbol}=nothing,
+    infer_t0::Bool=false,
+    t0_ref::Union{Nothing, Real}=nothing,
+    skyline::Union{Nothing, SkylineSchedule}=nothing,
+    rho_pulses::Union{Nothing, Vector{RhoSamplePulse}}=nothing,
+    case_data::Union{Nothing, CaseCountData}=nothing,
+    n_iter::Int=400,
+    burnin::Int=80,
+    K::Int=5,
+    refresh_u1::Bool=(K > 1),
+    Np_surrogate::Int=64,
+    Np_exact::Int=64,
+    surrogate_mode::Symbol=:hybrid,
+    hybrid_threshold::Float64=25.0,
+    dt_max::Float64=0.25,
+    n_cle_substeps::Int=0,
+    twist_strength::Float64=0.0,
+    resample_threshold::Float64=0.5,
+    sort_resample::Bool=false,
+    sort_mode::Symbol=:hilbert,
+    sort_scale::Symbol=:minmax,
+    parallel::Bool=false,
+    use_mascot_bridge::Bool=false,
+    mascot_bridge_mode::Symbol=:riccati,
+    mascot_bridge_strength::Float64=0.6,
+    mascot_use_lineage_twist::Bool=true,
+    mascot_use_dem_twist::Bool=true,
+    exact_loglik::Union{Nothing, Function}=nothing,
+    proposal_sd::Union{Real, AbstractVector{<:Real}}=0.08,
+    proposal_cov::Union{Nothing, AbstractMatrix{<:Real}}=nothing,
+    warmup_surrogate::Int=(isnothing(proposal_cov) ? 400 : 0),
+    adapt_scale::Float64=2.38,
+    rng::AbstractRNG=Random.default_rng(),
+)
+    # Build independent RNG streams for surrogate, exact Stage-2, and outer MH chain
+    rng_surr = StableRNG(rand(rng, UInt64))
+    rng_ex = StableRNG(rand(rng, UInt64))
+
+    ll_surr = StochasticPhyloLogLik(
+        model, tree, u0, fixed_params, infer_params;
+        skyline_infer_params=skyline_infer_params,
+        u0_params=u0_params,
+        susceptible_species=susceptible_species,
+        infer_t0=infer_t0,
+        t0_ref=t0_ref,
+        skyline=skyline,
+        rho_pulses=rho_pulses,
+        case_data=case_data,
+        Np=Np_surrogate,
+        mode=surrogate_mode,
+        hybrid_threshold=hybrid_threshold,
+        twist_strength=twist_strength,
+        dt_max=dt_max,
+        n_cle_substeps=n_cle_substeps,
+        resample_threshold=resample_threshold,
+        sort_resample=sort_resample,
+        sort_mode=sort_mode,
+        sort_scale=sort_scale,
+        parallel=parallel,
+        use_crn=false,
+        use_mascot_bridge=use_mascot_bridge,
+        mascot_bridge_mode=mascot_bridge_mode,
+        mascot_bridge_strength=mascot_bridge_strength,
+        mascot_use_lineage_twist=mascot_use_lineage_twist,
+        mascot_use_dem_twist=mascot_use_dem_twist,
+        rng=rng_surr,
+    )
+
+    ex_fn = if !isnothing(exact_loglik)
+        exact_loglik
+    else
+        ll_ex = StochasticPhyloLogLik(
+            model, tree, u0, fixed_params, infer_params;
+            skyline_infer_params=skyline_infer_params,
+            u0_params=u0_params,
+            susceptible_species=susceptible_species,
+            infer_t0=infer_t0,
+            t0_ref=t0_ref,
+            skyline=skyline,
+            rho_pulses=rho_pulses,
+            case_data=case_data,
+            Np=Np_exact,
+            mode=:exact_jump,
+            hybrid_threshold=hybrid_threshold,
+            twist_strength=twist_strength,
+            dt_max=dt_max,
+            n_cle_substeps=0,
+            resample_threshold=resample_threshold,
+            sort_resample=sort_resample,
+            sort_mode=sort_mode,
+            sort_scale=sort_scale,
+            parallel=parallel,
+            use_crn=false,
+            use_mascot_bridge=use_mascot_bridge,
+            mascot_bridge_mode=mascot_bridge_mode,
+            mascot_bridge_strength=mascot_bridge_strength,
+            mascot_use_lineage_twist=mascot_use_lineage_twist,
+            mascot_use_dem_twist=mascot_use_dem_twist,
+            rng=rng_ex,
+        )
+        x -> ll_ex(x)
+    end
+
+    all_names = vcat(
+        infer_params,
+        [Symbol("$(p)_ep$(ep)") for (p, ep) in skyline_infer_params],
+        [Symbol("u0_$(s)") for s in u0_params],
+        infer_t0 ? [:t0_offset] : Symbol[],
+    )
+
+    return run_exact_da_pmmh(
+        x -> ll_surr(x), ex_fn, all_names, init_vals, log_prior_fn;
+        n_iter=n_iter,
+        burnin=burnin,
+        K=K,
+        refresh_u1=refresh_u1,
+        proposal_sd=proposal_sd,
+        proposal_cov=proposal_cov,
+        warmup_surrogate=warmup_surrogate,
+        adapt_scale=adapt_scale,
+        Np_surrogate=Np_surrogate,
+        Np_exact=Np_exact,
+        rng=rng,
+    )
+end
+
+function run_exact_da_pmmh(
+    model::StochasticPhyloModel,
+    tree::PhyloTree,
+    u0,
+    fixed_params::NamedTuple,
+    infer_params::Vector{Symbol},
+    init_vals::AbstractVector{<:Real},
+    log_prior_fn::Function;
+    t0::Real=0.0,
+    tf::Union{Nothing, Real}=nothing,
+    kwargs...,
+)
+    return run_exact_da_pmmh(
+        model, mgp_tree(tree; t0=t0, tf=tf), u0, fixed_params, infer_params, init_vals, log_prior_fn;
+        kwargs...,
+    )
+end

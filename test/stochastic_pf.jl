@@ -1287,4 +1287,72 @@ end
         @test isapprox(r_rem_end.loglik, -5.0 + log(5.0) + logpdf(Poisson(1.0), 1); atol=1e-10)
     end
 
+    @testset "8h. Exact-on-Target K-Step Surrogate-Transition DA-PMMH (run_exact_da_pmmh)" begin
+        # 1. Exact invariance check: strongly BIASED & NOISY Stage-1 surrogate vs exact Stage-2
+        #    log-space Gaussian target N(μ_true, Σ_true) with exact unbiased log-normal Stage-2 noise
+        #    (E[exp(N(-σ²/2, σ²))] == 1 identically!).
+        μ_true = [0.2, -0.5]
+        σ_true = [0.35, 0.25]
+        μ_bias = [0.9, -1.0] # deliberately shifted by +2.0 SD / -2.0 SD!
+        σ_n1 = 0.55
+        σ_n2 = 0.40
+        rng_n1 = StableRNG(9401)
+        rng_n2 = StableRNG(9402)
+        surr_ll = x -> -0.5 * sum(((x .- μ_bias) ./ σ_true) .^ 2) - 0.5 * σ_n1^2 + σ_n1 * randn(rng_n1)
+        ex_ll   = x -> -0.5 * sum(((x .- μ_true) ./ σ_true) .^ 2) - 0.5 * σ_n2^2 + σ_n2 * randn(rng_n2)
+        flat_log_prior = θ -> -sum(log.(θ)) # flat in log-θ space (cancels Jacobian sum(log θ))
+
+        for (K_val, ref_u1, sd_i) in [(1, false, 9410), (5, true, 9411)]
+            res_toy = run_exact_da_pmmh(
+                surr_ll, ex_ll, [:p1, :p2], exp.(μ_true), flat_log_prior;
+                n_iter=6000, burnin=1000, K=K_val, refresh_u1=ref_u1,
+                proposal_sd=[0.35, 0.25], rng=StableRNG(sd_i),
+            )
+            @test res_toy isa ExactDAPMMHResult
+            @test res_toy.K == K_val
+            @test res_toy.n_exact_evals <= 6001
+            lc = res_toy.log_chain[1001:end, :]
+            # Must recover EXACT Stage-2 mean & SD, NOT biased Stage-1 mean μ_bias!
+            @test abs(mean(lc[:, 1]) - μ_true[1]) < 0.06
+            @test abs(mean(lc[:, 2]) - μ_true[2]) < 0.05
+            @test abs(std(lc[:, 1]) - σ_true[1]) < 0.06
+            @test abs(std(lc[:, 2]) - σ_true[2]) < 0.05
+        end
+
+        # 2. End-to-end SIR model (m=1 exact continuous-time target) with automatic Stage-1 warmup
+        sir_m = make_sir_model()
+        t_sir = parse_mgp_newick("(([&&PhyloPOMP type=sample]:0.8,[&&PhyloPOMP type=sample]:1.0)[&&PhyloPOMP type=node]:0.5,[&&PhyloPOMP type=sample]:1.2)[&&PhyloPOMP type=node]:0.3;"; t0=0.0, time=2.0)
+        u0_sir = (S=280.0, I=20.0, R=0.0)
+        p_sir = (β=1.0, γ=0.3, ω=0.0, ψ=0.0, χ=0.05, pop=300.0)
+        pr_sir = θ -> logpdf(LogNormal(log(1.0), 0.5), θ[1]) + logpdf(LogNormal(log(0.3), 0.5), θ[2])
+        res_sir_da = run_exact_da_pmmh(
+            sir_m, t_sir, u0_sir, p_sir, [:β, :γ], [1.0, 0.3], pr_sir;
+            n_iter=40, burnin=10, K=3, Np_surrogate=32, Np_exact=32,
+            warmup_surrogate=80, dt_max=0.25, rng=StableRNG(9420),
+        )
+        @test res_sir_da isa ExactDAPMMHResult
+        @test res_sir_da.param_names == [:β, :γ]
+        @test all(isfinite, res_sir_da.ll_exact_trace)
+        @test all(isfinite, res_sir_da.ll_surrogate_trace)
+        @test res_sir_da.n_exact_evals <= 41
+        @test res_sir_da.n_surrogate_evals > 80
+        @test res_sir_da.stage2_accept_rate > 0.0
+
+        # 3. End-to-end SEIR + MascotBridgeGuide on both stages + parallel=true smoke test
+        seir_m = make_seir_model(; destruct_to_R=true)
+        u0_seir = (S=270.0, E=15.0, I=15.0, R=0.0)
+        p_seir = (β=1.0, σ=0.5, γ=0.3, ω=0.0, ψ=0.0, χ=0.05, pop=300.0)
+        pr_seir = θ -> (0.05 <= θ[1] <= 4.0 && 0.05 <= θ[2] <= 2.5) ?
+            (logpdf(LogNormal(log(1.0), 0.5), θ[1]) + logpdf(LogNormal(log(0.5), 0.5), θ[2])) : -Inf
+        res_seir_da = run_exact_da_pmmh(
+            seir_m, t_sir, u0_seir, p_seir, [:β, :σ], [1.0, 0.5], pr_seir;
+            n_iter=25, burnin=5, K=2, Np_surrogate=24, Np_exact=24,
+            warmup_surrogate=0, proposal_sd=0.10, use_mascot_bridge=true,
+            parallel=true, dt_max=0.25, rng=StableRNG(9430),
+        )
+        @test all(isfinite, res_seir_da.ll_exact_trace)
+        @test res_seir_da.n_exact_evals <= 26
+        @test res_seir_da.accept_rate > 0.0
+    end
+
 end
