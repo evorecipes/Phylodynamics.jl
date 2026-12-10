@@ -150,6 +150,11 @@ mutable struct StochasticPhyloLogLik{RNG<:AbstractRNG}
     sort_mode::Symbol
     sort_scale::Symbol
     parallel::Bool
+    use_mascot_bridge::Bool
+    mascot_bridge_mode::Symbol
+    mascot_bridge_strength::Float64
+    mascot_use_lineage_twist::Bool
+    mascot_use_dem_twist::Bool
     rng::RNG
 end
 
@@ -180,6 +185,11 @@ function StochasticPhyloLogLik(
     sort_scale::Symbol=:minmax,
     parallel::Bool=false,
     use_crn::Bool=false,
+    use_mascot_bridge::Bool=false,
+    mascot_bridge_mode::Symbol=:riccati,
+    mascot_bridge_strength::Float64=0.6,
+    mascot_use_lineage_twist::Bool=true,
+    mascot_use_dem_twist::Bool=true,
     rng::AbstractRNG=Random.default_rng(),
 )
     u0_f = u0 isa AbstractVector ? Float64.(u0) : pack_state(model, u0)
@@ -281,7 +291,8 @@ function StochasticPhyloLogLik(
         base_pv, infer_idx, sk_infer_idx, copy(base_pv),
         skyline, sk_buf, rho_pulses, case_data,
         ws, nz, Np, mode, hybrid_threshold, twist_strength, dt_max,
-        n_cle_substeps, resample_threshold, resample_events, sort_resample, sort_mode, sort_scale, parallel, rng,
+        n_cle_substeps, resample_threshold, resample_events, sort_resample, sort_mode, sort_scale, parallel,
+        use_mascot_bridge, mascot_bridge_mode, mascot_bridge_strength, mascot_use_lineage_twist, mascot_use_dem_twist, rng,
     )
 end
 
@@ -369,8 +380,27 @@ function (obj::StochasticPhyloLogLik)(θ_log::AbstractVector{<:Real}; noise::Uni
         obj.tree
     end
 
+    mg_use = nothing
+    tree_run = tree_use
+    tree_prep = !obj.infer_t0
+    if obj.use_mascot_bridge
+        if !tree_prep
+            extra_t = _collect_extra_epoch_times(sk_use, obj.rho_pulses, obj.case_data)
+            tree_run = isempty(extra_t) ? tree_use : inject_epoch_events(tree_use, extra_t)
+            tree_prep = true
+        end
+        mg_use = build_mascot_bridge_guide(
+            obj.model, tree_run, obj.u0_buf, obj.pvec_buf;
+            skyline=sk_use,
+            bridge_mode=obj.mascot_bridge_mode,
+            bridge_strength=obj.mascot_bridge_strength,
+            use_lineage_twist=obj.mascot_use_lineage_twist,
+            use_dem_twist=obj.mascot_use_dem_twist,
+        )
+    end
+
     res = run_rb_pf(
-        obj.model, tree_use, obj.u0_buf, obj.pvec_buf;
+        obj.model, tree_run, obj.u0_buf, obj.pvec_buf;
         Np=obj.Np, mode=obj.mode, hybrid_threshold=obj.hybrid_threshold,
         twist_strength=obj.twist_strength, dt_max=obj.dt_max,
         n_cle_substeps=obj.n_cle_substeps,
@@ -384,10 +414,11 @@ function (obj::StochasticPhyloLogLik)(θ_log::AbstractVector{<:Real}; noise::Uni
         skyline=sk_use,
         rho_pulses=obj.rho_pulses,
         case_data=obj.case_data,
-        _tree_prepared=!obj.infer_t0,
+        _tree_prepared=tree_prep,
         allow_extra_substeps=obj.infer_t0,
         noise=noise,
         workspace=obj.workspace,
+        mascot_guide=mg_use,
         rng=obj.rng,
     )
     return res.loglik
@@ -538,6 +569,11 @@ function run_cpm_pmmh(
     sort_mode::Symbol=:hilbert,
     sort_scale::Symbol=:minmax,
     parallel::Bool=false,
+    use_mascot_bridge::Bool=false,
+    mascot_bridge_mode::Symbol=:riccati,
+    mascot_bridge_strength::Float64=0.6,
+    mascot_use_lineage_twist::Bool=true,
+    mascot_use_dem_twist::Bool=true,
     da_loglik::Union{Nothing, Function}=nothing,
     da_temper::Float64=1.0,
     indep_prop_mean::Union{Nothing, AbstractVector{<:Real}}=nothing,
@@ -618,6 +654,11 @@ function run_cpm_pmmh(
         sort_scale=sort_scale,
         parallel=parallel,
         use_crn=use_crn,
+        use_mascot_bridge=use_mascot_bridge,
+        mascot_bridge_mode=mascot_bridge_mode,
+        mascot_bridge_strength=mascot_bridge_strength,
+        mascot_use_lineage_twist=mascot_use_lineage_twist,
+        mascot_use_dem_twist=mascot_use_dem_twist,
         rng=rng,
     )
 

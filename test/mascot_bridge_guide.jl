@@ -317,4 +317,27 @@
         @test r_par1.loglik == r_par2.loglik
     end
 
+    @testset "5. Combined MascotBridgeGuide + MASCOT DA-PMMH Integration" begin
+        tr100, par100 = trees_seir[100]
+        fix_p = (ω=0.0, ψ=0.0, χ=par100.χ, pop=10000.0)
+        ll_mb = StochasticPhyloLogLik(seir_m, tr100, u0_seir, fix_p, [:β, :σ, :γ];
+                                      Np=32, mode=:hybrid, dt_max=0.25, n_cle_substeps=0,
+                                      use_mascot_bridge=true, rng=StableRNG(101))
+        val_mb = ll_mb(log.([par100.β, par100.σ, par100.γ]))
+        @test isfinite(val_mb)
+        da_fn = build_mascot_da_surrogate(seir_m, tr100, u0_seir, fix_p, [:β, :σ, :γ];
+                                          include_sampling=true)
+        lp_fn(θ) = sum(logpdf.(LogNormal(0.0, 1.0), θ))
+        res_combo = run_cpm_pmmh(seir_m, tr100, u0_seir, fix_p, [:β, :σ, :γ],
+                                 [par100.β, par100.σ, par100.γ], lp_fn;
+                                 n_iter=60, burnin=20, Np=16, ρ=0.0,
+                                 mode=:hybrid, dt_max=0.25, n_cle_substeps=0,
+                                 use_mascot_bridge=true,
+                                 da_loglik=da_fn, da_temper=0.85,
+                                 proposal_sd=0.08, rng=StableRNG(202))
+        @test all(isfinite, res_combo.logpost_trace)
+        @test 0 < res_combo.da_stage2_evals <= 60
+        @test res_combo.accept_rate > 0.0
+    end
+
 end
