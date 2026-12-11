@@ -1,13 +1,13 @@
 # ==============================================================================
-# mascot_ode.jl
-# Exact Müller et al. (2018) Eq. 2 structured coalescent ODE solver (:MASCOT)
+# sc_ode.jl
+# Volz (2012) marginal structured coalescent ODE solver (:SC; see also Müller et al. 2018 Eq. 2)
 # with adaptive Dormand-Prince RK45 (5(4) FSAL) step-size control, full
 # ForwardDiff.Dual compatibility (T <: Real), exact xF-independence, and
 # optional coalescent-conditioned backward kernel recording for `ace`.
 # ==============================================================================
 
-# Exact MASCOT coalescent node update without finite-population A[k] clamping on Y[k]
-function _update_alpha_mascot(
+# Exact SC coalescent node update without finite-population A[k] clamping on Y[k]
+function _update_alpha_sc(
     pu::AbstractVector{T1},
     pv::AbstractVector{T2},
     F::AbstractMatrix{T3},
@@ -52,7 +52,7 @@ function _update_alpha_mascot(
     return pa, corate
 end
 
-@inline function _load_mascot_rates!(
+@inline function _load_sc_rates!(
     R::Matrix{T},
     phi_sym::Matrix{T},
     tfgy::TFGY{T},
@@ -101,8 +101,8 @@ end
 end
 
 # Zero-allocation linear interpolation of (F, G, Y) at tree height h_eval on decreasing tfgy.times.
-# Eliminates piecewise-constant grid-cell jumps and systematic floor(hres*h/T) offset under :MASCOT.
-@inline function _load_mascot_rates_at_height!(
+# Eliminates piecewise-constant grid-cell jumps and systematic floor(hres*h/T) offset under :SC.
+@inline function _load_sc_rates_at_height!(
     R::Matrix{T},
     phi_sym::Matrix{T},
     tfgy::TFGY{T},
@@ -114,13 +114,13 @@ end
 )::Bool where {T<:Real}
     hres = length(tfgy.times)
     if hres <= 1
-        return _load_mascot_rates!(R, phi_sym, tfgy, 1, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
+        return _load_sc_rates!(R, phi_sym, tfgy, 1, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
     end
     t_eval = tfgy.times[1] - h_eval
     if t_eval >= tfgy.times[1]
-        return _load_mascot_rates!(R, phi_sym, tfgy, 1, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
+        return _load_sc_rates!(R, phi_sym, tfgy, 1, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
     elseif t_eval <= tfgy.times[hres]
-        return _load_mascot_rates!(R, phi_sym, tfgy, hres, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
+        return _load_sc_rates!(R, phi_sym, tfgy, hres, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
     end
     idx = clamp(searchsortedlast(tfgy.times, t_eval; rev = true), 1, hres - 1)
     t_hi = tfgy.times[idx]
@@ -176,7 +176,7 @@ end
 
 # Exact Müller et al. (2018) Eq. 2 RHS for general (possibly off-diagonal) phi_sym,
 # with optional Volz (2012) finite-sample (1 - A[k]/Y[k]) depletion on off-diagonal F[k,l].
-@inline function _mascot_rhs_general!(
+@inline function _sc_rhs_general!(
     dP::AbstractMatrix{T},
     P::AbstractMatrix{T},
     R::Matrix{T},
@@ -266,7 +266,7 @@ end
 end
 
 # Fast diagonal-coal_rate Müller et al. (2018) Eq. 2 RHS (zero allocations, ForwardDiff-compatible)
-@inline function _mascot_rhs_diag!(
+@inline function _sc_rhs_diag!(
     dP::AbstractMatrix{T},
     P::AbstractMatrix{T},
     R::Matrix{T},
@@ -309,7 +309,7 @@ end
 end
 
 # Accumulate one coalescent-conditioned backward kernel step (Strang step matching accepted RK45 step)
-@inline function _accumulate_mascot_kernels!(
+@inline function _accumulate_sc_kernels!(
     B_mats::Vector{Matrix{Float64}},
     P_mid::AbstractMatrix{Float64},
     R::Matrix{Float64},
@@ -365,9 +365,9 @@ end
     return nothing
 end
 
-# Adaptive Dormand-Prince RK45 (5(4) FSAL) integrator for constant diagonal island MASCOT ODE.
+# Adaptive Dormand-Prince RK45 (5(4) FSAL) integrator for constant diagonal island SC ODE.
 # Generic over T <: Real so ForwardDiff.Dual derivatives propagate through every stage cleanly.
-function _dopri5_mascot_diag!(
+function _dopri5_sc_diag!(
     P::AbstractMatrix{T},
     P_tmp::AbstractMatrix{T},
     P_new::AbstractMatrix{T},
@@ -410,7 +410,7 @@ function _dopri5_mascot_diag!(
         end
     end
 
-    dL1 = _mascot_rhs_diag!(k1, P, R, coal_rate, A, c_buf, m, n)
+    dL1 = _sc_rhs_diag!(k1, P, R, coal_rate, A, c_buf, m, n)
 
     # Initial step-size estimate strictly from primal values (smooth & deterministic under ForwardDiff)
     max_rate = 0.0
@@ -455,27 +455,27 @@ function _dopri5_mascot_diag!(
         @inbounds for z in 1:n, k in 1:m
             P_tmp[k, z] = P[k, z] + dh * (a21 * k1[k, z])
         end
-        dL2 = _mascot_rhs_diag!(k2, P_tmp, R, coal_rate, A, c_buf, m, n)
+        dL2 = _sc_rhs_diag!(k2, P_tmp, R, coal_rate, A, c_buf, m, n)
 
         @inbounds for z in 1:n, k in 1:m
             P_tmp[k, z] = P[k, z] + dh * (a31 * k1[k, z] + a32 * k2[k, z])
         end
-        dL3 = _mascot_rhs_diag!(k3, P_tmp, R, coal_rate, A, c_buf, m, n)
+        dL3 = _sc_rhs_diag!(k3, P_tmp, R, coal_rate, A, c_buf, m, n)
 
         @inbounds for z in 1:n, k in 1:m
             P_tmp[k, z] = P[k, z] + dh * (a41 * k1[k, z] + a42 * k2[k, z] + a43 * k3[k, z])
         end
-        dL4 = _mascot_rhs_diag!(k4, P_tmp, R, coal_rate, A, c_buf, m, n)
+        dL4 = _sc_rhs_diag!(k4, P_tmp, R, coal_rate, A, c_buf, m, n)
 
         @inbounds for z in 1:n, k in 1:m
             P_tmp[k, z] = P[k, z] + dh * (a51 * k1[k, z] + a52 * k2[k, z] + a53 * k3[k, z] + a54 * k4[k, z])
         end
-        dL5 = _mascot_rhs_diag!(k5, P_tmp, R, coal_rate, A, c_buf, m, n)
+        dL5 = _sc_rhs_diag!(k5, P_tmp, R, coal_rate, A, c_buf, m, n)
 
         @inbounds for z in 1:n, k in 1:m
             P_tmp[k, z] = P[k, z] + dh * (a61 * k1[k, z] + a62 * k2[k, z] + a63 * k3[k, z] + a64 * k4[k, z] + a65 * k5[k, z])
         end
-        dL6 = _mascot_rhs_diag!(k6, P_tmp, R, coal_rate, A, c_buf, m, n)
+        dL6 = _sc_rhs_diag!(k6, P_tmp, R, coal_rate, A, c_buf, m, n)
 
         min_p = Inf
         bad = false
@@ -500,7 +500,7 @@ function _dopri5_mascot_diag!(
             continue
         end
 
-        dL7 = _mascot_rhs_diag!(k7, P_new, R, coal_rate, A, c_buf, m, n)
+        dL7 = _sc_rhs_diag!(k7, P_new, R, coal_rate, A, c_buf, m, n)
 
         err = 0.0
         @inbounds for z in 1:n, k in 1:m
@@ -522,7 +522,7 @@ function _dopri5_mascot_diag!(
                 @inbounds for z in 1:n, k in 1:m
                     P_tmp[k, z] = 0.5 * (P[k, z] + max(0.0, P_new[k, z]))
                 end
-                _accumulate_mascot_kernels!(B_mats, P_tmp, R, phi_diag_f, true, dh, A_k_f, surv_f, tmp_B1, tmp_B2, m, n)
+                _accumulate_sc_kernels!(B_mats, P_tmp, R, phi_diag_f, true, dh, A_k_f, surv_f, tmp_B1, tmp_B2, m, n)
             end
             h += dh
             L = L_new
@@ -553,7 +553,7 @@ function _dopri5_mascot_diag!(
                     end
                     dL1 = dL7
                 else
-                    dL1 = _mascot_rhs_diag!(k1, P, R, coal_rate, A, c_buf, m, n)
+                    dL1 = _sc_rhs_diag!(k1, P, R, coal_rate, A, c_buf, m, n)
                 end
                 fac = err > 0.0 ? clamp(0.9 * err^(-0.2), 0.2, 5.0) : 5.0
                 dh = max(dh_min, dh * fac)
@@ -565,7 +565,7 @@ function _dopri5_mascot_diag!(
     end
 
     if h < h1 - h_eps
-        @warn "MASCOT DOPRI5 integrator reached max_steps=$max_steps before target height" h h1
+        @warn "SC DOPRI5 integrator reached max_steps=$max_steps before target height" h h1
     end
 
     return L
@@ -579,13 +579,12 @@ end
 Integrate lineage state probabilities `Pik` and cumulative coalescent hazard `L` over `[h0, h1]`
 under the Volz (2012) marginal structured coalescent ODE (see also Müller et al. 2017, 2018) with
 an adaptive Dormand–Prince RK45 (5(4) FSAL) step-size controller and positivity/renormalisation
-projection. Also exported under the backwards-compatible alias `solvePikMASCOT`.
-
+projection. 
 Fully compatible with `ForwardDiff.Dual` (`T <: Real`) and exact `xF`-independence on equilibrium
 and skyline island models. When `record_kernels = true` (`T === Float64`), also returns per-lineage
 coalescent-conditioned backward transition kernels `B` for exact backward–forward smoothing in [`ace`](@ref).
 """
-function solvePikMASCOT(
+function solvePikSC(
     tfgy::TFGY{T},
     h0::Float64,
     h1::Float64,
@@ -666,13 +665,13 @@ function solvePikMASCOT(
     B_mats = (record_kernels && T === Float64) ? [Matrix{Float64}(I, m, m) for _ in 1:n] : nothing
 
     is_diag = is_const ?
-        _load_mascot_rates!(R, phi_sym, tfgy, lo_const, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur) :
-        _load_mascot_rates_at_height!(R, phi_sym, tfgy, h0, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
+        _load_sc_rates!(R, phi_sym, tfgy, lo_const, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur) :
+        _load_sc_rates_at_height!(R, phi_sym, tfgy, h0, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
 
     # Fast path: constant diagonal TFGY on [h0, h1]
     if is_const && is_diag
         coal_rate = T[phi_sym[k, k] for k in 1:m]
-        L = _dopri5_mascot_diag!(
+        L = _dopri5_sc_diag!(
             P, P_tmp, P_new, k1, k2, k3, k4, k5, k6, k7,
             R, coal_rate, A, c_buf, h0, h1, rtol, atol;
             B_mats = B_mats
@@ -684,7 +683,7 @@ function solvePikMASCOT(
     dh_min = max(1e-12, dt_tot * 1e-9)
     neg_tol = -max(10.0 * atol, 1e-10)
 
-    dL1 = _mascot_rhs_general!(k1, P, R, phi_sym, A, c_buf, is_diag, m, n;
+    dL1 = _sc_rhs_general!(k1, P, R, phi_sym, A, c_buf, is_diag, m, n;
                                finite_sample_F = finite_sample_F, F_off = F_off, G_off = G_off, Y_cur = Y_cur)
 
     max_rate = 0.0
@@ -726,9 +725,9 @@ function solvePikMASCOT(
 
     @inline function eval_at!(dst, state, h_eval)
         if !is_const
-            is_diag_ref[] = _load_mascot_rates_at_height!(R, phi_sym, tfgy, h_eval, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
+            is_diag_ref[] = _load_sc_rates_at_height!(R, phi_sym, tfgy, h_eval, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
         end
-        return _mascot_rhs_general!(dst, state, R, phi_sym, A, c_buf, is_diag_ref[], m, n;
+        return _sc_rhs_general!(dst, state, R, phi_sym, A, c_buf, is_diag_ref[], m, n;
                                     finite_sample_F = finite_sample_F, F_off = F_off, G_off = G_off, Y_cur = Y_cur)
     end
 
@@ -806,12 +805,12 @@ function solvePikMASCOT(
         if (isfinite(err) && err <= 1.0) || dh <= dh_min
             if rec_k
                 if !is_const
-                    is_diag_ref[] = _load_mascot_rates_at_height!(R, phi_sym, tfgy, h + 0.5 * dh, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
+                    is_diag_ref[] = _load_sc_rates_at_height!(R, phi_sym, tfgy, h + 0.5 * dh, min_y; F_off = F_off, G_off = G_off, Y_cur = Y_cur)
                 end
                 @inbounds for z in 1:n, k in 1:m
                     P_tmp[k, z] = 0.5 * (P[k, z] + max(0.0, P_new[k, z]))
                 end
-                _accumulate_mascot_kernels!(B_mats, P_tmp, R, phi_sym, is_diag_ref[], dh, A_k_f, surv_f, tmp_B1, tmp_B2, m, n)
+                _accumulate_sc_kernels!(B_mats, P_tmp, R, phi_sym, is_diag_ref[], dh, A_k_f, surv_f, tmp_B1, tmp_B2, m, n)
             end
             h += dh
             L = L_new
@@ -863,7 +862,7 @@ function solvePikMASCOT(
     end
 
     if h < h1 - h_eps
-        @warn "solvePikMASCOT reached max_steps=$max_steps before target height" h h1
+        @warn "solvePikSC reached max_steps=$max_steps before target height" h h1
     end
 
     if record_kernels
@@ -881,12 +880,11 @@ Direct fast-path evaluation of the Volz (2012) marginal structured coalescent lo
 for a constant equilibrium island model with effective population sizes `Ne[k]` and
 backward-in-time migration rates `m_back[l, k]` (rate of a lineage moving backwards in time
 from deme `l` to deme `k`, matching `theta["mu\$(l)\$(k)"]` in [`gen_island_model`](@ref)).
-Also exported under the backwards-compatible alias `mascot_colik`.
 
 Bypasses `TFGY` construction and the `xF` scaling parameter altogether, preallocating Dormand–Prince
 RK45 work buffers once across the entire tree, and supports `ForwardDiff.Dual` inputs seamlessly.
 """
-function mascot_colik(
+function sc_colik(
     bdt_in::DatedTree,
     Ne::AbstractVector{T1},
     m_back::AbstractMatrix{T2};
@@ -997,7 +995,7 @@ function mascot_colik(
             end
         end
 
-        L_int = _dopri5_mascot_diag!(
+        L_int = _dopri5_sc_diag!(
             view(P_buf, :, 1:nextant),
             view(P_tmp, :, 1:nextant),
             view(P_new, :, 1:nextant),
@@ -1080,8 +1078,3 @@ function mascot_colik(
     return loglik
 end
 
-"""Backwards-compatible alias for [`solvePikMASCOT`](@ref) (Volz 2012 marginal structured coalescent ODE)."""
-const solvePikSC = solvePikMASCOT
-
-"""Backwards-compatible alias for [`mascot_colik`](@ref) (Volz 2012 equilibrium structured coalescent log-likelihood)."""
-const sc_colik = mascot_colik

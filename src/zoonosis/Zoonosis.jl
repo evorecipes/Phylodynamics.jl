@@ -36,7 +36,7 @@ export ZoonosisParams, R22_of, model1_params, model15_params, model2_params, mod
        solve_bridge_host_tfgy, bridge_host_demographic_process,
        compute_canonical_summary,
        sweep_sampling_time, sweep_sampling_fraction, sweep_R22, sweep_psi,
-       zoonosis_mascot_loglik, structured_coalescent_loglik, fit_structured_coalescent,
+       zoonosis_sc_loglik, structured_coalescent_loglik, fit_structured_coalescent,
        profile_structured_coalescent, generate_all_figures,
        plot_fig1_epidemic_and_coalescent, plot_fig2_simulated_trees,
        plot_fig3_sampling_time_bias, plot_fig4_sampling_fraction_bias,

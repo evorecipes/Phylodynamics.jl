@@ -150,11 +150,11 @@ mutable struct StochasticPhyloLogLik{RNG<:AbstractRNG}
     sort_mode::Symbol
     sort_scale::Symbol
     parallel::Bool
-    use_mascot_bridge::Bool
-    mascot_bridge_mode::Symbol
-    mascot_bridge_strength::Float64
-    mascot_use_lineage_twist::Bool
-    mascot_use_dem_twist::Bool
+    use_sc_bridge::Bool
+    sc_bridge_mode::Symbol
+    sc_bridge_strength::Float64
+    sc_use_lineage_twist::Bool
+    sc_use_dem_twist::Bool
     rng::RNG
 end
 
@@ -190,11 +190,6 @@ function StochasticPhyloLogLik(
     sc_bridge_strength::Float64=0.6,
     sc_use_lineage_twist::Bool=true,
     sc_use_dem_twist::Bool=true,
-    use_mascot_bridge::Bool=false,
-    mascot_bridge_mode::Symbol=sc_bridge_mode,
-    mascot_bridge_strength::Float64=sc_bridge_strength,
-    mascot_use_lineage_twist::Bool=sc_use_lineage_twist,
-    mascot_use_dem_twist::Bool=sc_use_dem_twist,
     rng::AbstractRNG=Random.default_rng(),
 )
     u0_f = u0 isa AbstractVector ? Float64.(u0) : pack_state(model, u0)
@@ -297,7 +292,7 @@ function StochasticPhyloLogLik(
         skyline, sk_buf, rho_pulses, case_data,
         ws, nz, Np, mode, hybrid_threshold, twist_strength, dt_max,
         n_cle_substeps, resample_threshold, resample_events, sort_resample, sort_mode, sort_scale, parallel,
-        (use_sc_bridge || use_mascot_bridge), mascot_bridge_mode, mascot_bridge_strength, mascot_use_lineage_twist, mascot_use_dem_twist, rng,
+        use_sc_bridge, sc_bridge_mode, sc_bridge_strength, sc_use_lineage_twist, sc_use_dem_twist, rng,
     )
 end
 
@@ -388,19 +383,19 @@ function (obj::StochasticPhyloLogLik)(θ_log::AbstractVector{<:Real}; noise::Uni
     mg_use = nothing
     tree_run = tree_use
     tree_prep = !obj.infer_t0
-    if obj.use_mascot_bridge
+    if obj.use_sc_bridge
         if !tree_prep
             extra_t = _collect_extra_epoch_times(sk_use, obj.rho_pulses, obj.case_data)
             tree_run = isempty(extra_t) ? tree_use : inject_epoch_events(tree_use, extra_t)
             tree_prep = true
         end
-        mg_use = build_mascot_bridge_guide(
+        mg_use = build_sc_bridge_guide(
             obj.model, tree_run, obj.u0_buf, obj.pvec_buf;
             skyline=sk_use,
-            bridge_mode=obj.mascot_bridge_mode,
-            bridge_strength=obj.mascot_bridge_strength,
-            use_lineage_twist=obj.mascot_use_lineage_twist,
-            use_dem_twist=obj.mascot_use_dem_twist,
+            bridge_mode=obj.sc_bridge_mode,
+            bridge_strength=obj.sc_bridge_strength,
+            use_lineage_twist=obj.sc_use_lineage_twist,
+            use_dem_twist=obj.sc_use_dem_twist,
         )
     end
 
@@ -423,7 +418,7 @@ function (obj::StochasticPhyloLogLik)(θ_log::AbstractVector{<:Real}; noise::Uni
         allow_extra_substeps=obj.infer_t0,
         noise=noise,
         workspace=obj.workspace,
-        mascot_guide=mg_use,
+        sc_guide=mg_use,
         rng=obj.rng,
     )
     return res.loglik
@@ -579,11 +574,6 @@ function run_cpm_pmmh(
     sc_bridge_strength::Float64=0.6,
     sc_use_lineage_twist::Bool=true,
     sc_use_dem_twist::Bool=true,
-    use_mascot_bridge::Bool=false,
-    mascot_bridge_mode::Symbol=sc_bridge_mode,
-    mascot_bridge_strength::Float64=sc_bridge_strength,
-    mascot_use_lineage_twist::Bool=sc_use_lineage_twist,
-    mascot_use_dem_twist::Bool=sc_use_dem_twist,
     da_loglik::Union{Nothing, Function}=nothing,
     da_temper::Float64=1.0,
     indep_prop_mean::Union{Nothing, AbstractVector{<:Real}}=nothing,
@@ -664,11 +654,11 @@ function run_cpm_pmmh(
         sort_scale=sort_scale,
         parallel=parallel,
         use_crn=use_crn,
-        use_sc_bridge=(use_sc_bridge || use_mascot_bridge),
-        sc_bridge_mode=mascot_bridge_mode,
-        sc_bridge_strength=mascot_bridge_strength,
-        sc_use_lineage_twist=mascot_use_lineage_twist,
-        sc_use_dem_twist=mascot_use_dem_twist,
+        use_sc_bridge=use_sc_bridge,
+        sc_bridge_mode=sc_bridge_mode,
+        sc_bridge_strength=sc_bridge_strength,
+        sc_use_lineage_twist=sc_use_lineage_twist,
+        sc_use_dem_twist=sc_use_dem_twist,
         rng=rng,
     )
 
@@ -924,24 +914,24 @@ function _model_deterministic_tfgy_ad(
 end
 
 """
-    mascot_laplace_warmstart(bdt::DatedTree, tfgy_fn::Function, init_vals, log_prior_fn; kwargs...) -> NamedTuple
-    mascot_laplace_warmstart(model::StochasticPhyloModel, tree::PhyloTree, u0, fixed_params, infer_params, init_vals, log_prior_fn; kwargs...) -> NamedTuple
+    sc_laplace_warmstart(bdt::DatedTree, tfgy_fn::Function, init_vals, log_prior_fn; kwargs...) -> NamedTuple
+    sc_laplace_warmstart(model::StochasticPhyloModel, tree::PhyloTree, u0, fixed_params, infer_params, init_vals, log_prior_fn; kwargs...) -> NamedTuple
 
-Fast deterministic `:MASCOT` Laplace approximation using `Optim.LBFGS` + `ForwardDiff.hessian`
+Fast deterministic `:SC` Laplace approximation using `Optim.LBFGS` + `ForwardDiff.hessian`
 in log-parameter space to precondition [`run_cpm_pmmh`](@ref).
 
 Returns `(init_vals, log_map, proposal_cov, laplace_cov, neg_hessian, logpost_map, converged, da_loglik)`
 where `proposal_cov = (scale_factor^2 / d) * laplace_cov` and `da_loglik(θ_log)` can be passed
 directly to `run_cpm_pmmh(...; da_loglik=ws.da_loglik)` for exact 2-stage Delayed-Acceptance PMMH.
 """
-function mascot_laplace_warmstart(
+function sc_laplace_warmstart(
     bdt::DatedTree,
     tfgy_fn::Function,
     init_vals::AbstractVector{<:Real},
     log_prior_fn::Function;
     sampleStates::Union{Nothing, AbstractMatrix{<:Real}}=nothing,
     unobserved_stages::Bool=false,
-    likelihood::Symbol=:MASCOT,
+    likelihood::Symbol=:SC,
     finite_sample_F::Bool=true,
     timeOfOriginBoundaryCondition::Bool=false,
     maxiters::Int=100,
@@ -1014,7 +1004,7 @@ function mascot_laplace_warmstart(
     )
 end
 
-function mascot_laplace_warmstart(
+function sc_laplace_warmstart(
     model::StochasticPhyloModel,
     tree::PhyloTree,
     u0,
@@ -1046,7 +1036,7 @@ function mascot_laplace_warmstart(
         return _model_deterministic_tfgy_ad(model, u0_f, pv, tspan; res=res)
     end
 
-    return mascot_laplace_warmstart(bdt, tfgy_fn, init_vals, log_prior_fn;
+    return sc_laplace_warmstart(bdt, tfgy_fn, init_vals, log_prior_fn;
                                     unobserved_stages=unobserved_stages, kwargs...)
 end
 
@@ -1359,11 +1349,6 @@ function run_exact_da_pmmh(
     sc_bridge_strength::Float64=0.6,
     sc_use_lineage_twist::Bool=true,
     sc_use_dem_twist::Bool=true,
-    use_mascot_bridge::Bool=false,
-    mascot_bridge_mode::Symbol=sc_bridge_mode,
-    mascot_bridge_strength::Float64=sc_bridge_strength,
-    mascot_use_lineage_twist::Bool=sc_use_lineage_twist,
-    mascot_use_dem_twist::Bool=sc_use_dem_twist,
     exact_loglik::Union{Nothing, Function}=nothing,
     proposal_sd::Union{Real, AbstractVector{<:Real}}=0.08,
     proposal_cov::Union{Nothing, AbstractMatrix{<:Real}}=nothing,
@@ -1397,11 +1382,11 @@ function run_exact_da_pmmh(
         sort_scale=sort_scale,
         parallel=parallel,
         use_crn=false,
-        use_sc_bridge=(use_sc_bridge || use_mascot_bridge),
-        sc_bridge_mode=mascot_bridge_mode,
-        sc_bridge_strength=mascot_bridge_strength,
-        sc_use_lineage_twist=mascot_use_lineage_twist,
-        sc_use_dem_twist=mascot_use_dem_twist,
+        use_sc_bridge=use_sc_bridge,
+        sc_bridge_mode=sc_bridge_mode,
+        sc_bridge_strength=sc_bridge_strength,
+        sc_use_lineage_twist=sc_use_lineage_twist,
+        sc_use_dem_twist=sc_use_dem_twist,
         rng=rng_surr,
     )
 
@@ -1430,11 +1415,11 @@ function run_exact_da_pmmh(
             sort_scale=sort_scale,
             parallel=parallel,
             use_crn=false,
-            use_mascot_bridge=use_mascot_bridge,
-            mascot_bridge_mode=mascot_bridge_mode,
-            mascot_bridge_strength=mascot_bridge_strength,
-            mascot_use_lineage_twist=mascot_use_lineage_twist,
-            mascot_use_dem_twist=mascot_use_dem_twist,
+            use_sc_bridge=use_sc_bridge,
+            sc_bridge_mode=sc_bridge_mode,
+            sc_bridge_strength=sc_bridge_strength,
+            sc_use_lineage_twist=sc_use_lineage_twist,
+            sc_use_dem_twist=sc_use_dem_twist,
             rng=rng_ex,
         )
         x -> ll_ex(x)
@@ -1481,5 +1466,3 @@ function run_exact_da_pmmh(
     )
 end
 
-"""Primary alias for [`mascot_laplace_warmstart`](@ref) (Volz 2012 structured-coalescent Laplace warm-start for MCMC)."""
-const sc_laplace_warmstart = mascot_laplace_warmstart

@@ -1,19 +1,19 @@
 """
-    scripts/bench_mascot_da.jl
+    scripts/bench_sc_da.jl
 
 Focused head-to-head single-threaded benchmark of Prototype 1:
-Outer Parameter-Level `MASCOT` Delayed-Acceptance & `MASCOT`-Laplace Mixture
+Outer Parameter-Level `SC` Delayed-Acceptance & `SC`-Laplace Mixture
 Student-t Proposal Mechanisms for Stochastic PMMH / CPM-PMMH.
 
 Benchmark A: Multi-founder 120-tip N=10,000 SEIR (same seed=3003 tree & broad priors
              as Paper 3 Table 4; Np=16, dt_max=0.25 untwisted hybrid, 4 chains x 4,000
              iters, 1,000 burn-in).
 Benchmark B: Single-founder I0=1, N=10,000 SEIR (Paper 3 Exp 3c regime where raw
-             MASCOT overestimates beta by ~20-30%), verifying zero MASCOT bias and
+             SC overestimates beta by ~20-30%), verifying zero SC bias and
              measuring exact ESS/s speedup.
 
 Run dedicated single-threaded for uncontended wall-clock timing:
-    julia --project=. --threads=1 scripts/bench_mascot_da.jl
+    julia --project=. --threads=1 scripts/bench_sc_da.jl
 """
 
 using Phylodynamics
@@ -224,7 +224,7 @@ end
 
 function main(; only_b::Bool=false)
     println("=========================================================================")
-    println("Prototype 1 Benchmark: Outer Parameter-Level MASCOT DA-PMMH & Laplace-t")
+    println("Prototype 1 Benchmark: Outer Parameter-Level SC DA-PMMH & Laplace-t")
     println("Threads: $(Threads.nthreads())")
     println("=========================================================================")
 
@@ -253,9 +253,9 @@ function main(; only_b::Bool=false)
     @printf("  Fixed pilot resampling schedule: %d/%d events\n", count(sched_a), length(sched_a))
 
     # Surrogates & Laplace fit
-    da_a_nosamp = build_mascot_da_surrogate(seir_m, t_10k, u0_10k, fix_10k, [:β, :σ, :γ];
+    da_a_nosamp = build_sc_da_surrogate(seir_m, t_10k, u0_10k, fix_10k, [:β, :σ, :γ];
                                             include_sampling=false, n_grid=129)
-    da_a_samp = build_mascot_da_surrogate(seir_m, t_10k, u0_10k, fix_10k, [:β, :σ, :γ];
+    da_a_samp = build_sc_da_surrogate(seir_m, t_10k, u0_10k, fix_10k, [:β, :σ, :γ];
                                           include_sampling=true, n_grid=129)
 
     # Microbenchmark single-eval timings (surrogate vs Np=16 PF)
@@ -267,14 +267,14 @@ function main(; only_b::Bool=false)
                                     n_cle_substeps=0, twist_strength=0.0, rng=StableRNG(1))
     ll_pf_a(x_tr)
     pf_ts = [begin t0 = time_ns(); ll_pf_a(x_tr); (time_ns() - t0)/1e6 end for _ in 1:50]
-    @printf("  Single-eval median: MASCOT surrogate = %.3f ms | PF (Np=16, hybrid dt=0.25) = %.3f ms (ratio = %.1fx)\n",
+    @printf("  Single-eval median: SC surrogate = %.3f ms | PF (Np=16, hybrid dt=0.25) = %.3f ms (ratio = %.1fx)\n",
             median(da_ts), median(pf_ts), median(pf_ts) / median(da_ts))
 
     t_lap0 = time_ns()
-    lap_a = mascot_mgp_laplace_fit(seir_m, t_10k, u0_10k, fix_10k, [:β, :σ, :γ],
+    lap_a = sc_mgp_laplace_fit(seir_m, t_10k, u0_10k, fix_10k, [:β, :σ, :γ],
                                    [0.80, 0.45, 0.25], prior_broad; include_sampling=true, n_grid=129)
     t_lap_ms = (time_ns() - t_lap0) / 1e6
-    @printf("  MASCOT+Sampling Laplace fit (%.1f ms): MAP = (β=%.3f, σ=%.3f, γ=%.3f) | conv=%s\n",
+    @printf("  SC+Sampling Laplace fit (%.1f ms): MAP = (β=%.3f, σ=%.3f, γ=%.3f) | conv=%s\n",
             t_lap_ms, lap_a.init_vals[1], lap_a.init_vals[2], lap_a.init_vals[3], string(lap_a.converged))
 
     # JIT warmup for all paths (RW, CPM, DA, Mixture-t)
@@ -288,11 +288,11 @@ function main(; only_b::Bool=false)
     arms_a = [
         ("1. Std PMMH (rho=0)",               0.0,  nothing, false, nothing,     1.0,  0.0, nothing,       nothing,           nothing),
         ("2. Fixed-sched CPM (rho=0.95)",     0.95, sched_a, true,  nothing,     1.0,  0.0, nothing,       nothing,           nothing),
-        ("3. MASCOT-only DA-PMMH (t=1.0)",    0.0,  nothing, false, da_a_nosamp, 1.0,  0.0, nothing,       nothing,           nothing),
-        ("4a. Samp-MASCOT DA-PMMH (t=1.0)",   0.0,  nothing, false, da_a_samp,   1.0,  0.0, nothing,       nothing,           nothing),
-        ("4b. Samp-MASCOT DA-PMMH (t=0.85)",  0.0,  nothing, false, da_a_samp,   0.85, 0.0, nothing,       nothing,           nothing),
-        ("5. Samp-MASCOT DA-CPM (rho=0.95)",  0.95, sched_a, true,  da_a_samp,   1.0,  0.0, nothing,       nothing,           nothing),
-        ("6. MASCOT-Laplace Mix-t DA-PMMH",   0.0,  nothing, false, da_a_samp,   1.0,  0.5, lap_a.log_map, lap_a.laplace_cov, lap_a.proposal_cov),
+        ("3. SC-only DA-PMMH (t=1.0)",    0.0,  nothing, false, da_a_nosamp, 1.0,  0.0, nothing,       nothing,           nothing),
+        ("4a. Samp-SC DA-PMMH (t=1.0)",   0.0,  nothing, false, da_a_samp,   1.0,  0.0, nothing,       nothing,           nothing),
+        ("4b. Samp-SC DA-PMMH (t=0.85)",  0.0,  nothing, false, da_a_samp,   0.85, 0.0, nothing,       nothing,           nothing),
+        ("5. Samp-SC DA-CPM (rho=0.95)",  0.95, sched_a, true,  da_a_samp,   1.0,  0.0, nothing,       nothing,           nothing),
+        ("6. SC-Laplace Mix-t DA-PMMH",   0.0,  nothing, false, da_a_samp,   1.0,  0.5, lap_a.log_map, lap_a.laplace_cov, lap_a.proposal_cov),
     ]
 
     println("\n--- Benchmark A Results (4 chains × 4,000 iters, 1,000 burn-in, Np=16, hybrid dt_max=0.25) ---")
@@ -325,14 +325,14 @@ function main(; only_b::Bool=false)
     al_a_nosamp = diagnose_surrogate_alignment(seir_m, t_10k, u0_10k, fix_10k, [:β, :σ, :γ], std_a_res.pooled, da_a_nosamp)
     al_a_samp   = diagnose_surrogate_alignment(seir_m, t_10k, u0_10k, fix_10k, [:β, :σ, :γ], std_a_res.pooled, da_a_samp)
     @printf("\n  [Bench A Alignment vs PF(Np=64) across 60 posterior draws]\n")
-    @printf("    MASCOT-only    : cor(ll_pf, ll_da) = %.3f | resid_sd = %.2f (pf_sd=%.2f, da_sd=%.2f)\n",
+    @printf("    SC-only    : cor(ll_pf, ll_da) = %.3f | resid_sd = %.2f (pf_sd=%.2f, da_sd=%.2f)\n",
             al_a_nosamp.r, al_a_nosamp.resid_sd, al_a_nosamp.pf_sd, al_a_nosamp.da_sd)
-    @printf("    Samp + MASCOT  : cor(ll_pf, ll_da) = %.3f | resid_sd = %.2f (pf_sd=%.2f, da_sd=%.2f)\n",
+    @printf("    Samp + SC  : cor(ll_pf, ll_da) = %.3f | resid_sd = %.2f (pf_sd=%.2f, da_sd=%.2f)\n",
             al_a_samp.r, al_a_samp.resid_sd, al_a_samp.pf_sd, al_a_samp.da_sd)
     end # !only_b
 
     # =========================================================================
-    # BENCHMARK B: Single-founder I0=1, N=10,000 SEIR (MASCOT +26.8% β-bias regime!)
+    # BENCHMARK B: Single-founder I0=1, N=10,000 SEIR (SC +26.8% β-bias regime!)
     # Known incubation period σ=0.40 (matching Paper 3 Exp 3c), broad priors on (β, γ)
     # =========================================================================
     u0_s1 = (S=9999.0, E=0.0, I=1.0, R=0.0)
@@ -347,10 +347,10 @@ function main(; only_b::Bool=false)
         cand = sim_seir_tree(; β=0.85, σ=0.40, γ=0.25, χ=0.015,
                              S0=9999, E0=0, I0=1, R0=0, tf=26.0, destruct_to_R=true, rng=StableRNG(sd))
         if !isnothing(cand) && cand.n_roots == 1 && 40 <= cand.n_terminal <= 140
-            f_nosamp_1d = build_mascot_da_surrogate(seir_m, cand, u0_s1,
+            f_nosamp_1d = build_sc_da_surrogate(seir_m, cand, u0_s1,
                                                     (σ=0.40, γ=0.25, ω=0.0, ψ=0.0, χ=0.015, pop=10000.0), [:β];
                                                     include_sampling=false, n_grid=129)
-            f_samp_1d = build_mascot_da_surrogate(seir_m, cand, u0_s1,
+            f_samp_1d = build_sc_da_surrogate(seir_m, cand, u0_s1,
                                                   (σ=0.40, γ=0.25, ω=0.0, ψ=0.0, χ=0.015, pop=10000.0), [:β];
                                                   include_sampling=true, n_grid=129)
             o1 = optimize(b -> -f_nosamp_1d([log(b)]), 0.35, 1.80, Brent())
@@ -361,26 +361,26 @@ function main(; only_b::Bool=false)
     end
     println("\n[Benchmark B] Candidate single-founder (I0=1, N=10,000, true β=0.85, σ=0.40, γ=0.25) SEIR trees:")
     for (sd, tr, b_m, b_s) in cands_b
-        @printf("  seed=%d: tips=%3d, branches=%3d | raw MASCOT β̂_MLE = %.3f (%+.1f%%) | Samp-MASCOT β̂_MLE = %.3f (%+.1f%%)\n",
+        @printf("  seed=%d: tips=%3d, branches=%3d | raw SC β̂_MLE = %.3f (%+.1f%%) | Samp-SC β̂_MLE = %.3f (%+.1f%%)\n",
                 sd, tr.n_terminal, tr.n_branches, b_m, 100*(b_m - 0.85)/0.85, b_s, 100*(b_s - 0.85)/0.85)
     end
-    # Select seed=5005 (exact +26.8% raw MASCOT β overestimation regime from Paper 3 Exp 3c!)
+    # Select seed=5005 (exact +26.8% raw SC β overestimation regime from Paper 3 Exp 3c!)
     sel_idx = findfirst(c -> c[1] == 5005, cands_b)
     sel_idx = isnothing(sel_idx) ? 1 : sel_idx
     sd_b, t_s1, b_mle_raw, b_mle_samp = cands_b[sel_idx]
-    @printf("  -> Selected seed=%d (tips=%d, raw MASCOT β̂_MLE=%.3f [%+.1f%%], Samp-MASCOT β̂_MLE=%.3f [%+.1f%%])\n",
+    @printf("  -> Selected seed=%d (tips=%d, raw SC β̂_MLE=%.3f [%+.1f%%], Samp-SC β̂_MLE=%.3f [%+.1f%%])\n",
             sd_b, t_s1.n_terminal, b_mle_raw, 100*(b_mle_raw - 0.85)/0.85, b_mle_samp, 100*(b_mle_samp - 0.85)/0.85)
 
-    da_b_samp = build_mascot_da_surrogate(seir_m, t_s1, u0_s1, fix_s1, [:β, :γ];
+    da_b_samp = build_sc_da_surrogate(seir_m, t_s1, u0_s1, fix_s1, [:β, :γ];
                                           include_sampling=true, n_grid=129)
-    da_b_nosamp = build_mascot_da_surrogate(seir_m, t_s1, u0_s1, fix_s1, [:β, :γ];
+    da_b_nosamp = build_sc_da_surrogate(seir_m, t_s1, u0_s1, fix_s1, [:β, :γ];
                                             include_sampling=false, n_grid=129)
-    lap_b_raw = mascot_mgp_laplace_fit(seir_m, t_s1, u0_s1, fix_s1, [:β, :γ],
+    lap_b_raw = sc_mgp_laplace_fit(seir_m, t_s1, u0_s1, fix_s1, [:β, :γ],
                                        [1.0, 0.25], prior_b2; include_sampling=false, n_grid=129)
-    lap_b_samp = mascot_mgp_laplace_fit(seir_m, t_s1, u0_s1, fix_s1, [:β, :γ],
+    lap_b_samp = sc_mgp_laplace_fit(seir_m, t_s1, u0_s1, fix_s1, [:β, :γ],
                                         [1.0, 0.25], prior_b2; include_sampling=true, n_grid=129,
                                         cov_inflate=1.5)
-    @printf("  2D Joint MAP (broad priors, σ=0.40): Raw MASCOT = (β=%.3f, γ=%.3f) | Samp-MASCOT = (β=%.3f, γ=%.3f)\n",
+    @printf("  2D Joint MAP (broad priors, σ=0.40): Raw SC = (β=%.3f, γ=%.3f) | Samp-SC = (β=%.3f, γ=%.3f)\n",
             lap_b_raw.init_vals[1], lap_b_raw.init_vals[2],
             lap_b_samp.init_vals[1], lap_b_samp.init_vals[2])
 
@@ -393,7 +393,7 @@ function main(; only_b::Bool=false)
                                     n_cle_substeps=0, twist_strength=0.0, rng=StableRNG(1))
     ll_pf_b(x_tr_b)
     pf_ts_b = [begin t0 = time_ns(); ll_pf_b(x_tr_b); (time_ns() - t0)/1e6 end for _ in 1:50]
-    @printf("  Single-eval median: MASCOT surrogate = %.3f ms | PF (Np=32, hybrid dt=0.25) = %.3f ms (ratio = %.1fx)\n",
+    @printf("  Single-eval median: SC surrogate = %.3f ms | PF (Np=32, hybrid dt=0.25) = %.3f ms (ratio = %.1fx)\n",
             median(da_ts_b), median(pf_ts_b), median(pf_ts_b) / median(da_ts_b))
 
     # Warmup JIT for Benchmark B
@@ -406,9 +406,9 @@ function main(; only_b::Bool=false)
 
     arms_b = [
         ("1. Std PMMH (rho=0, unbiased ref)",  0.0, nothing,    1.0,  0.0, nothing,            nothing,                nothing),
-        ("2. Samp-MASCOT DA-PMMH (t=1.0)",     0.0, da_b_samp,  1.0,  0.0, nothing,            nothing,                nothing),
-        ("3. Samp-MASCOT DA-PMMH (t=0.85)",    0.0, da_b_samp,  0.85, 0.0, nothing,            nothing,                nothing),
-        ("4. MASCOT-Laplace Mix-t DA (t=0.85)",0.0, da_b_samp,  0.85, 0.5, lap_b_samp.log_map, lap_b_samp.laplace_cov, lap_b_samp.proposal_cov),
+        ("2. Samp-SC DA-PMMH (t=1.0)",     0.0, da_b_samp,  1.0,  0.0, nothing,            nothing,                nothing),
+        ("3. Samp-SC DA-PMMH (t=0.85)",    0.0, da_b_samp,  0.85, 0.0, nothing,            nothing,                nothing),
+        ("4. SC-Laplace Mix-t DA (t=0.85)",0.0, da_b_samp,  0.85, 0.5, lap_b_samp.log_map, lap_b_samp.laplace_cov, lap_b_samp.proposal_cov),
     ]
 
     println("\n--- Benchmark B Results (4 chains × 4,000 iters, 1,000 burn-in, Np=32, hybrid dt_max=0.25, 2D β,γ) ---")
@@ -441,9 +441,9 @@ function main(; only_b::Bool=false)
     al_b_samp = diagnose_surrogate_alignment(seir_m, t_s1, u0_s1, fix_s1, [:β, :γ], std_b_res.pooled, da_b_samp; Np=128)
     al_b_nosamp = diagnose_surrogate_alignment(seir_m, t_s1, u0_s1, fix_s1, [:β, :γ], std_b_res.pooled, da_b_nosamp; Np=128)
     @printf("  [Bench B Alignment vs PF(Np=128) across 60 posterior draws]\n")
-    @printf("    MASCOT-only    : cor(ll_pf, ll_da) = %.3f | resid_sd = %.2f (pf_sd=%.2f, da_sd=%.2f)\n",
+    @printf("    SC-only    : cor(ll_pf, ll_da) = %.3f | resid_sd = %.2f (pf_sd=%.2f, da_sd=%.2f)\n",
             al_b_nosamp.r, al_b_nosamp.resid_sd, al_b_nosamp.pf_sd, al_b_nosamp.da_sd)
-    @printf("    Samp + MASCOT  : cor(ll_pf, ll_da) = %.3f | resid_sd = %.2f (pf_sd=%.2f, da_sd=%.2f)\n",
+    @printf("    Samp + SC  : cor(ll_pf, ll_da) = %.3f | resid_sd = %.2f (pf_sd=%.2f, da_sd=%.2f)\n",
             al_b_samp.r, al_b_samp.resid_sd, al_b_samp.pf_sd, al_b_samp.da_sd)
 
     # Converged 1D β single-founder verification (Paper 3 Exp 3c exact setup: σ=0.40, γ=0.25 fixed, Np=64)
@@ -451,13 +451,13 @@ function main(; only_b::Bool=false)
     fix_1d = (σ=0.40, γ=0.25, ω=0.0, ψ=0.0, χ=0.015, pop=10000.0)
     prior_1d = θ -> logpdf(LogNormal(log(0.70), 0.7), θ[1])
     inits_1d = [[0.65], [1.15], [0.80], [1.00]]
-    da_1d_nosamp = build_mascot_da_surrogate(seir_m, t_s1, u0_s1, fix_1d, [:β]; include_sampling=false, n_grid=129)
-    da_1d_samp   = build_mascot_da_surrogate(seir_m, t_s1, u0_s1, fix_1d, [:β]; include_sampling=true,  n_grid=129)
+    da_1d_nosamp = build_sc_da_surrogate(seir_m, t_s1, u0_s1, fix_1d, [:β]; include_sampling=false, n_grid=129)
+    da_1d_samp   = build_sc_da_surrogate(seir_m, t_s1, u0_s1, fix_1d, [:β]; include_sampling=true,  n_grid=129)
     arms_b1d = [
         ("1. Std PMMH (Np=64, unbiased ref)", nothing,    1.0),
-        ("2. Samp-MASCOT DA (t=1.0)",         da_1d_samp, 1.0),
-        ("3. Samp-MASCOT DA (t=0.85)",        da_1d_samp, 0.85),
-        ("4. Samp-MASCOT DA (t=0.15)",        da_1d_samp, 0.15),
+        ("2. Samp-SC DA (t=1.0)",         da_1d_samp, 1.0),
+        ("3. Samp-SC DA (t=0.85)",        da_1d_samp, 0.85),
+        ("4. Samp-SC DA (t=0.15)",        da_1d_samp, 0.15),
     ]
     @printf("%-34s | %5s %5s %5s | %6s | %6s | %5s | %6s | %7s | %14s\n",
             "Method", "S1Acc", "S2Acc", "Acc", "PFsave", "MedT/c", "maxR̂", "totESS", "mnESS/s", "PostMean±SD(β)")
@@ -477,7 +477,7 @@ function main(; only_b::Bool=false)
     end
     al1d_1 = diagnose_surrogate_alignment(seir_m, t_s1, u0_s1, fix_1d, [:β], ref_1d.pooled, da_1d_nosamp; Np=128)
     al1d_2 = diagnose_surrogate_alignment(seir_m, t_s1, u0_s1, fix_1d, [:β], ref_1d.pooled, da_1d_samp;   Np=128)
-    @printf("  [Bench B2 Alignment (1D β)]: MASCOT-only r=%.3f resid_sd=%.2f (pf_sd=%.2f, da_sd=%.2f) | Samp+MASCOT r=%.3f resid_sd=%.2f (da_sd=%.2f)\n",
+    @printf("  [Bench B2 Alignment (1D β)]: SC-only r=%.3f resid_sd=%.2f (pf_sd=%.2f, da_sd=%.2f) | Samp+SC r=%.3f resid_sd=%.2f (da_sd=%.2f)\n",
             al1d_1.r, al1d_1.resid_sd, al1d_1.pf_sd, al1d_1.da_sd, al1d_2.r, al1d_2.resid_sd, al1d_2.da_sd)
     println("\nDone!")
 end

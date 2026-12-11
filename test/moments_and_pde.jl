@@ -2,7 +2,7 @@
 # test/moments_and_pde.jl
 # Unit & integration tests for Milestone 1 features:
 # 1. Parametric PhaseTypeSpec{T}, ph_step_shedding, R0_euler_lotka,
-#    endemic_glct_tfgy, exact_growth_rate AD, and glct_mascot_loglik AD
+#    endemic_glct_tfgy, exact_growth_rate AD, and glct_sc_loglik AD
 # 2. godambe_sandwich robust covariance estimator
 # 3. Parametric InfectionAgeKernel, stepped exp(A*dt) phase-type PDE, and
 #    pointer-swap backward coalescent PDE
@@ -22,7 +22,7 @@ using StableRNGs
 
 @testset "Milestone 1: GLCT/Godambe, Infection-Age PDE, and Moments Promotion" begin
 
-    @testset "Parametric PhaseTypeSpec, step shedding, Euler-Lotka, endemic TFGY & glct_mascot_loglik" begin
+    @testset "Parametric PhaseTypeSpec, step shedding, Euler-Lotka, endemic TFGY & glct_sc_loglik" begin
         # R0_euler_lotka smooth limit and exact Gamma generation-time identity
         @test isapprox(R0_euler_lotka(0.1, 1e-12, 7.0), exp(0.7); rtol = 1e-9)
         @test isapprox(R0_euler_lotka(0.1, 1.0, 7.0), 1.0 + 0.7; rtol = 1e-12)
@@ -64,7 +64,7 @@ using StableRNGs
         tf_sis = endemic_glct_tfgy(sp_e3, R0_end, N_end, 0.0; tspan = (0.0, 20.0), res = 10, sis = true)
         @test isapprox(sum(tf_sis.Ys[1]), N_end * (1.0 - 1.0 / R0_end); rtol = 1e-10)
 
-        # AD through glct_mascot_loglik (including parameter-dependent PhaseTypeSpec & unobserved tip states)
+        # AD through glct_sc_loglik (including parameter-dependent PhaseTypeSpec & unobserved tip states)
         sp_true = ph_hyperexponential(7.0, 3.0)
         b0_true = beta0_for_R0(sp_true, 2.5)
         built = build_glct_sir_system(sp_true)
@@ -79,19 +79,19 @@ using StableRNGs
             return (sp, beta0_for_R0(sp, exp(θ[1])))
         end
         θ0 = [log(2.5), log(2.0)]
-        ll_val = glct_mascot_loglik(bdt, spec_fn, θ0; N_pop = 5000.0, I0 = 1.0, res = 200)
+        ll_val = glct_sc_loglik(bdt, spec_fn, θ0; N_pop = 5000.0, I0 = 1.0, res = 200)
         @test isfinite(ll_val)
-        g_ll_ad = ForwardDiff.gradient(θ -> glct_mascot_loglik(bdt, spec_fn, θ; N_pop = 5000.0, I0 = 1.0, res = 200), θ0)
+        g_ll_ad = ForwardDiff.gradient(θ -> glct_sc_loglik(bdt, spec_fn, θ; N_pop = 5000.0, I0 = 1.0, res = 200), θ0)
         eps_l = 1e-4
-        g_ll_fd = [(glct_mascot_loglik(bdt, spec_fn, θ0 .+ eps_l .* (1:2 .== j); N_pop = 5000.0, I0 = 1.0, res = 200) -
-                    glct_mascot_loglik(bdt, spec_fn, θ0 .- eps_l .* (1:2 .== j); N_pop = 5000.0, I0 = 1.0, res = 200)) / (2 * eps_l) for j in 1:2]
+        g_ll_fd = [(glct_sc_loglik(bdt, spec_fn, θ0 .+ eps_l .* (1:2 .== j); N_pop = 5000.0, I0 = 1.0, res = 200) -
+                    glct_sc_loglik(bdt, spec_fn, θ0 .- eps_l .* (1:2 .== j); N_pop = 5000.0, I0 = 1.0, res = 200)) / (2 * eps_l) for j in 1:2]
         @test all(isfinite, g_ll_ad)
         @test isapprox(g_ll_ad, g_ll_fd; rtol = 5e-3, atol = 5e-3)
 
-        # Dual promotion through u0_Y / u0_S arguments of glct_mascot_loglik
+        # Dual promotion through u0_Y / u0_S arguments of glct_sc_loglik
         sp_fixed = ph_hyperexponential(7.0, 3.0)
         b0_fixed = beta0_for_R0(sp_fixed, 2.5)
-        f_u0(v) = glct_mascot_loglik(bdt, _ -> (sp_fixed, b0_fixed), Float64[];
+        f_u0(v) = glct_sc_loglik(bdt, _ -> (sp_fixed, b0_fixed), Float64[];
                                      u0_S = v[1], u0_Y = [v[2], v[3]], N_pop = 5000.0, res = 150,
                                      rtol = 1e-10, atol = 1e-12)
         v0 = [4999.0, 0.5, 0.5]

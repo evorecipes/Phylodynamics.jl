@@ -89,14 +89,12 @@ export PhyloTree,
        solvePikL0,
        solvePikL1,
        solvePikSC,
-       solvePikMASCOT,
        solveQAL,
        solveQfwd0,
        colik,
        colik_pik,
        colik_pik_fgy,
        sc_colik,
-       mascot_colik,
        ace,
        expected_ctmc_jumps,
        expected_branch_jumps,
@@ -158,7 +156,6 @@ export PhyloTree,
        solve_glct_tfgy,
        endemic_glct_tfgy,
        glct_sc_loglik,
-       glct_mascot_loglik,
        InfectionAgeKernel,
        kernel_fixed,
        kernel_gamma,
@@ -255,10 +252,6 @@ export PhyloTree,
        build_sc_bridge_guide,
        eval_sc_relhaz,
        sc_to_fsmarkov_guide,
-       MascotBridgeGuide,
-       build_mascot_bridge_guide,
-       eval_mascot_relhaz,
-       mascot_to_fsmarkov_guide,
        build_model_fsmarkov_guide,
        update_model_fsmarkov_guide!,
        PFNoise,
@@ -281,17 +274,12 @@ export PhyloTree,
        SCSurrogateWorkspace,
        sc_mgp_surrogate_loglik,
        build_sc_da_surrogate,
-       sc_mgp_laplace_fit,
-       mascot_laplace_warmstart,
-       MascotSurrogateWorkspace,
-       mascot_mgp_surrogate_loglik,
-       build_mascot_da_surrogate,
-       mascot_mgp_laplace_fit
+       sc_mgp_laplace_fit
 
 include("types_and_trees.jl")
 include("coalescent_base.jl")
 include("phydynr_phyland.jl")
-include("mascot_ode.jl")
+include("sc_ode.jl")
 include("stochastic_mapping.jl")
 include("skyline_island.jl")
 include("reaction_network.jl")
@@ -308,9 +296,9 @@ include("tree_layout.jl")
 include("stochastic_pf/mgp_tree.jl")
 include("stochastic_pf/catalyst_stochastic_model.jl")
 include("stochastic_pf/fsmarkov_guide.jl")
-include("stochastic_pf/mascot_bridge_guide.jl")
+include("stochastic_pf/sc_bridge_guide.jl")
 include("stochastic_pf/rb_guided_pf.jl")
-include("stochastic_pf/mascot_da_proposal.jl")
+include("stochastic_pf/sc_da_proposal.jl")
 include("stochastic_pf/cpm_pmmh.jl")
 include("stochastic_pf/mif2.jl")
 include("zoonosis/Zoonosis.jl")

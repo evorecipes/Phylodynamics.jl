@@ -55,7 +55,7 @@ end
 
 Solve the two-host SIRS zoonosis forward ODE with consistent `psi` reverse-zoonosis
 depletion in `(X1, Y1)` and return a `TFGY{T}` object that supports `ForwardDiff.Dual`
-parameters directly (for exact gradients/Hessians through `colik_pik_fgy(..., likelihood=:MASCOT)`).
+parameters directly (for exact gradients/Hessians through `colik_pik_fgy(..., likelihood=:SC)`).
 """
 function solve_zoonosis_tfgy(
     base_params::ZoonosisParams = model1_params();

@@ -1,17 +1,17 @@
 """
-    mascot_bridge_guide.jl
+    sc_bridge_guide.jl
 
-Fast deterministic `MASCOT` backward lineage + Linear-Gaussian / Riccati
-diffusion-bridge guide (`MascotBridgeGuide`) for forward-in-time Rao-Blackwellized
+Fast deterministic Volz (2012) marginal structured coalescent (`SC`) backward lineage + Linear-Gaussian / Riccati
+diffusion-bridge guide (`SCBridgeGuide`) for forward-in-time Rao-Blackwellized
 guided particle filtering (`run_rb_pf`) and discrete-coloring `PhyloPOMP` filters.
 
 Given any compiled `StochasticPhyloModel`, `MGPTree`, initial state `u0`, and
-parameter vector `pvec`, `build_mascot_bridge_guide` computes ONCE before the
+parameter vector `pvec`, `build_sc_bridge_guide` computes ONCE before the
 particle loop (< 1-2 ms even on ~900-tip trees):
 1. Forward deterministic ODE reference trajectory `X_ref(t)` via zero-allocation RK4
    (with automatic takeoff-scale calibration for small-founder `sum(I0) < 20` trees
    so the linearization trajectory remains inside the feasible lineage corridor).
-2. Backward exact Müller et al. (2018) `MASCOT` marginal lineage probabilities
+2. Backward Volz (2012) / Müller et al. (2018) marginal structured coalescent (`SC`) lineage probabilities
    `present[ev_i]`, flat contiguous `target_data` (and optional `target` /
    `start_probs` event matrices), and expected active lineage counts `ell_ev` /
    `ell_grid`.
@@ -20,7 +20,7 @@ particle loop (< 1-2 ms even on ~900-tip trees):
    tree observations through the exact model Jacobian `J(t)` and CLE diffusion
    covariance `Σ(t)` to produce:
    - Exact Girsanov-corrected CLE drift shifts `η_r(X, t)` (with smooth
-     capacity-barrier protection above `ell_mascot`),
+     capacity-barrier protection above `ell_sc`),
    - Exact telescoping Twisted-SMC potentials `log Ψ_lin(Q)` and `log Ψ_dem(X)`
      (with `Ψ_0 ≡ 1` and `Ψ_{n_ev} ≡ 1`) preserving 100% unbiasedness for the
      exact same target likelihood while eliminating branching-orientation `1/p_ch`
@@ -28,21 +28,21 @@ particle loop (< 1-2 ms even on ~900-tip trees):
 """
 
 """
-    MascotBridgeGuide
+    SCBridgeGuide
 
-Container for the precomputed deterministic `MASCOT` backward lineage guide and
+Container for the precomputed deterministic Volz (2012) marginal structured coalescent (`SC`) backward lineage guide and
 Riccati / Kalman diffusion-bridge fields for `run_rb_pf`.
 """
-mutable struct MascotBridgeGuide
+mutable struct SCBridgeGuide
     m::Int
     n_sp::Int
     n_grid::Int
     n_ev::Int
     t_grid::Vector{Float64}
     X_ref::Matrix{Float64}               # n_sp x n_grid (linearization reference trajectory)
-    ell_grid::Matrix{Float64}            # m x n_grid (MASCOT expected active lineages per deme)
+    ell_grid::Matrix{Float64}            # m x n_grid (SC expected active lineages per deme)
     ell_lookahead::Matrix{Float64}       # m x n_grid (short-horizon max of ell_grid for barrier)
-    # Backward MASCOT lineage probabilities:
+    # Backward SC lineage probabilities:
     # - present[ev_i]: m x length(ev.chillins) at ev.tbeg+ (FSMarkovGuide-compatible)
     # - target_data:   m x total_active flat contiguous array at ev.tend- (zero-indirection for run_rb_pf)
     # - target_offsets: length n_ev+1 index offsets into target_data
@@ -52,7 +52,7 @@ mutable struct MascotBridgeGuide
     target_offsets::Vector{Int}
     target::Vector{Matrix{Float64}}
     start_probs::Vector{Matrix{Float64}}
-    ell_ev::Matrix{Float64}              # m x n_ev (MASCOT expected lineages at ev.tbeg+)
+    ell_ev::Matrix{Float64}              # m x n_ev (SC expected lineages at ev.tbeg+)
     # Backward HJB / Riccati bridge fields on t_grid:
     #   log h(X, t) ≈ c(t) + b(t)' δX - 0.5 δX' P(t) δX,   δX = X - X_ref(t)
     b_bridge::Matrix{Float64}            # n_sp x n_grid
@@ -61,8 +61,8 @@ mutable struct MascotBridgeGuide
     # Configuration
     bridge_mode::Symbol                  # :none, :riccati, :kalman_corridor
     bridge_strength::Float64             # scale in [0, 1] for CLE Girsanov / SSA bridge tilt
-    barrier_strength::Float64            # smooth capacity barrier weight above MASCOT ell floor
-    use_lineage_twist::Bool              # exact telescoping MASCOT lineage resampling twist
+    barrier_strength::Float64            # smooth capacity barrier weight above SC ell floor
+    use_lineage_twist::Bool              # exact telescoping SC lineage resampling twist
     use_dem_twist::Bool                  # exact telescoping demographic bridge resampling twist
     eta_cap::Float64                     # hard L2 cap on Girsanov shift vector ||η||_2
     dem_twist_cap::Float64               # smooth saturation cap on |log Ψ_dem|
@@ -167,7 +167,7 @@ end
 end
 
 # ---------------------------------------------------------------------------
-# Fast Linear Interpolation Helpers on MascotBridgeGuide
+# Fast Linear Interpolation Helpers on SCBridgeGuide
 # ---------------------------------------------------------------------------
 
 @inline function _mg_grid_idx_alpha(t_grid::Vector{Float64}, n_grid::Int, t::Float64)::Tuple{Int, Float64}
@@ -178,7 +178,7 @@ end
     return (idx, frac - (idx - 1))
 end
 
-@inline function _interp_mascot_fgy!(
+@inline function _interp_sc_fgy!(
     F::Matrix{Float64},
     G::Matrix{Float64},
     Y::Vector{Float64},
@@ -202,8 +202,8 @@ end
     return nothing
 end
 
-# Specialized ultra-fast 2-deme RK2 backward MASCOT step on 1D vector P1 (P2 = 1 - P1)
-@inline function _mascot_step_2deme_rk2!(
+# Specialized ultra-fast 2-deme RK2 backward SC step on 1D vector P1 (P2 = 1 - P1)
+@inline function _sc_step_2deme_rk2!(
     P1::Vector{Float64},
     P1_mid::Vector{Float64},
     k1::Vector{Float64},
@@ -302,8 +302,8 @@ end
     return nothing
 end
 
-# General m-deme Müller et al. (2018) Eq. 2 backward MASCOT RHS on compact active slots
-@inline function _mascot_slots_rhs!(
+# General m-deme Müller et al. (2018) Eq. 2 backward SC RHS on compact active slots
+@inline function _sc_slots_rhs!(
     dP::Matrix{Float64},
     P::Matrix{Float64},
     active_slots::Vector{Int},
@@ -369,13 +369,13 @@ end
 end
 
 # ---------------------------------------------------------------------------
-# Main Constructor: build_mascot_bridge_guide
+# Main Constructor: build_sc_bridge_guide
 # ---------------------------------------------------------------------------
 
 """
-    build_mascot_bridge_guide(model, tree, u0, params=nothing; kwargs...) -> MascotBridgeGuide
+    build_sc_bridge_guide(model, tree, u0, params=nothing; kwargs...) -> SCBridgeGuide
 
-Compute the deterministic forward epidemic ODE, backward `MASCOT` marginal
+Compute the deterministic forward epidemic ODE, backward Volz (2012) marginal structured coalescent (`SC`) marginal
 lineage probabilities on every tree event, and backward HJB/Riccati (or
 Kalman-corridor) diffusion-bridge fields in < 1-2 ms.
 
@@ -387,8 +387,8 @@ Keyword arguments:
 - `bridge_strength::Float64 = 0.6`: tempered multiplier in `[0, 1]` on CLE
   Girsanov bridge drift (set `0.0` or `bridge_mode = :none` for untwisted CLE).
 - `barrier_strength::Float64 = 0.5`: smooth capacity-barrier push above the
-  MASCOT active-lineage floor `ell_k`.
-- `use_lineage_twist::Bool = true`: enable exact telescoping MASCOT lineage
+  SC active-lineage floor `ell_k`.
+- `use_lineage_twist::Bool = true`: enable exact telescoping SC lineage
   resampling potential `log Ψ_lin(Q)` (eliminates `1/p_ch` spikes at branches).
 - `use_dem_twist::Bool = true`: enable exact telescoping bounded demographic
   bridge resampling potential `log Ψ_dem(X)` matching the Riccati drift.
@@ -398,10 +398,10 @@ Keyword arguments:
 - `include_coalescent_info::Bool = true`: include branching/coalescent score and
   Fisher precision in the backward Riccati bridge.
 - `store_event_matrices::Bool = false`: also allocate per-event `target` and
-  `start_probs` matrices (needed for `eval_mascot_relhaz` / `mascot_to_fsmarkov_guide`;
+  `start_probs` matrices (needed for `eval_sc_relhaz` / `sc_to_fsmarkov_guide`;
   `run_rb_pf` uses the fast flat `target_data` buffer regardless).
 """
-function build_mascot_bridge_guide(
+function build_sc_bridge_guide(
     model::StochasticPhyloModel,
     tree::MGPTree,
     u0,
@@ -419,7 +419,7 @@ function build_mascot_bridge_guide(
     include_coalescent_info::Bool=true,
     store_event_matrices::Bool=false,
     min_y::Float64=1e-3,
-    dt_mascot::Float64=0.2,
+    dt_sc::Float64=0.2,
 )
     pvec = if isnothing(params)
         isnothing(skyline) && throw(ArgumentError("Either `params` or `skyline` must be provided"))
@@ -449,7 +449,7 @@ function build_mascot_bridge_guide(
     # Conditioned on epidemic survival, a single-founder trajectory has an early
     # stochastic takeoff factor α_0 ≈ obs_tips / ode_tips. Calibrating ONLY the
     # linearization reference trajectory X_ref (while run_rb_pf still starts from
-    # exact u0!) keeps MASCOT and Riccati centered on the feasible epidemic trajectory.
+    # exact u0!) keeps SC and Riccati centered on the feasible epidemic trajectory.
     tot_inf0 = 0.0
     @inbounds for k in 1:m
         tot_inf0 += max(0.0, u0_f[inf_idx[k]])
@@ -499,7 +499,7 @@ function build_mascot_bridge_guide(
     end
     X_ref = dg_tmp.X_ref
 
-    # Precompute instantaneous MASCOT (F, G, Y) matrices ONCE on t_grid (n_g evals total!)
+    # Precompute instantaneous SC (F, G, Y) matrices ONCE on t_grid (n_g evals total!)
     F_grid = zeros(Float64, m, m, n_g)
     G_grid = zeros(Float64, m, m, n_g)
     Y_grid = zeros(Float64, m, n_g)
@@ -542,7 +542,7 @@ function build_mascot_bridge_guide(
     start_list = store_event_matrices ? Vector{Matrix{Float64}}(undef, n_ev) : Matrix{Float64}[]
     ell_ev = zeros(Float64, m, n_ev)
 
-    # 2. Backward MASCOT marginal lineage integration (from tf to t0)
+    # 2. Backward SC marginal lineage integration (from tf to t0)
     max_slots = max(1, tree.max_slots)
     F_mat = zeros(Float64, m, m)
     G_mat = zeros(Float64, m, m)
@@ -608,22 +608,22 @@ function build_mascot_bridge_guide(
                     P[1, active_slots[j]] = 1.0
                 end
             elseif m == 2
-                n_sub = dt > dt_mascot ? ceil(Int, dt / dt_mascot) : 1
+                n_sub = dt > dt_sc ? ceil(Int, dt / dt_sc) : 1
                 h = dt / n_sub
                 for s_i in 1:n_sub
                     t_hi = ev.tend - (s_i - 1) * h
                     t_lo = t_hi - h
-                    _mascot_step_2deme_rk2!(P1, P1_mid, k1_1d, active_slots, F_grid, G_grid, Y_grid, t_grid, n_g, t_hi, t_lo, h)
+                    _sc_step_2deme_rk2!(P1, P1_mid, k1_1d, active_slots, F_grid, G_grid, Y_grid, t_grid, n_g, t_hi, t_lo, h)
                 end
             else
-                n_sub = dt > dt_mascot ? ceil(Int, dt / dt_mascot) : 1
+                n_sub = dt > dt_sc ? ceil(Int, dt / dt_sc) : 1
                 h = dt / n_sub
                 half_h = 0.5 * h
                 for s_i in 1:n_sub
                     t_hi = ev.tend - (s_i - 1) * h
                     t_lo = t_hi - h
-                    _interp_mascot_fgy!(F_mat, G_mat, Y_vec, F_grid, G_grid, Y_grid, t_grid, n_g, t_hi, m)
-                    _mascot_slots_rhs!(k1, P, active_slots, F_mat, G_mat, Y_vec, R_mat, phi_sym, A_vec, c_buf, m)
+                    _interp_sc_fgy!(F_mat, G_mat, Y_vec, F_grid, G_grid, Y_grid, t_grid, n_g, t_hi, m)
+                    _sc_slots_rhs!(k1, P, active_slots, F_mat, G_mat, Y_vec, R_mat, phi_sym, A_vec, c_buf, m)
                     for j in 1:n_act
                         sl = active_slots[j]
                         s_col = 0.0
@@ -637,8 +637,8 @@ function build_mascot_bridge_guide(
                             P_mid[k, sl] = s_col > 0.0 ? P_mid[k, sl] * inv_s : 1.0 / m
                         end
                     end
-                    _interp_mascot_fgy!(F_mat, G_mat, Y_vec, F_grid, G_grid, Y_grid, t_grid, n_g, t_lo, m)
-                    _mascot_slots_rhs!(k2, P_mid, active_slots, F_mat, G_mat, Y_vec, R_mat, phi_sym, A_vec, c_buf, m)
+                    _interp_sc_fgy!(F_mat, G_mat, Y_vec, F_grid, G_grid, Y_grid, t_grid, n_g, t_lo, m)
+                    _sc_slots_rhs!(k2, P_mid, active_slots, F_mat, G_mat, Y_vec, R_mat, phi_sym, A_vec, c_buf, m)
                     for j in 1:n_act
                         sl = active_slots[j]
                         s_col = 0.0
@@ -809,7 +809,7 @@ function build_mascot_bridge_guide(
             if m == 1
                 P[1, par_sl] = 1.0
             elseif m == 2
-                _interp_mascot_fgy!(F_mat, G_mat, Y_vec, F_grid, G_grid, Y_grid, t_grid, n_g, ev.tbeg, 2)
+                _interp_sc_fgy!(F_mat, G_mat, Y_vec, F_grid, G_grid, Y_grid, t_grid, n_g, ev.tbeg, 2)
                 iy1 = 1.0 / Y_vec[1]; iy2 = 1.0 / Y_vec[2]
                 p1a = pres[1, 1] * iy1; p2a = pres[2, 1] * iy2
                 p1b = pres[1, 2] * iy1; p2b = pres[2, 2] * iy2
@@ -822,7 +822,7 @@ function build_mascot_bridge_guide(
                     P1[par_sl] = (model.can_branch[1] && !model.can_branch[2]) ? 1.0 : ((!model.can_branch[1] && model.can_branch[2]) ? 0.0 : 0.5)
                 end
             else
-                _interp_mascot_fgy!(F_mat, G_mat, Y_vec, F_grid, G_grid, Y_grid, t_grid, n_g, ev.tbeg, m)
+                _interp_sc_fgy!(F_mat, G_mat, Y_vec, F_grid, G_grid, Y_grid, t_grid, n_g, ev.tbeg, m)
                 s_pa = 0.0
                 for k in 1:m
                     inv_Yk = 1.0 / Y_vec[k]
@@ -1106,7 +1106,7 @@ function build_mascot_bridge_guide(
         end
     end
 
-    return MascotBridgeGuide(
+    return SCBridgeGuide(
         m, n_sp, n_g, n_ev,
         t_grid, X_ref, ell_grid, ell_lookahead,
         present_list, target_data, target_offsets, target_list, start_list, ell_ev,
@@ -1125,13 +1125,13 @@ end
     _mg_eval_score!(g_out, mg, model, X, ell_cur, t)
 
 Evaluate the adapted log-bridge score `g_out = ∇_X log h(X, t)` (plus smooth
-capacity barrier above `max(ell_cur, ell_mascot_lookahead)`) at `(X, t)`.
+capacity barrier above `max(ell_cur, ell_sc_lookahead)`) at `(X, t)`.
 Guarantees that the bridge never pushes `X_k` downward when close to the active
 lineage floor `ell_f`. Zero heap allocations.
 """
 @inline function _mg_eval_score!(
     g_out::Vector{Float64},
-    mg::MascotBridgeGuide,
+    mg::SCBridgeGuide,
     model::StochasticPhyloModel,
     X::AbstractVector{Float64},
     ell_cur::Vector{Float64},
@@ -1212,7 +1212,7 @@ Guaranteed to return `0.0` at `is_last == true` (so `Ψ_0 ≡ 1` and `Ψ_{n_ev} 
 preserving 100% exact unbiasedness of the SMC likelihood estimator).
 """
 @inline function _mg_eval_log_psi(
-    mg::MascotBridgeGuide,
+    mg::SCBridgeGuide,
     model::StochasticPhyloModel,
     ev_i::Int,
     t_end::Float64,
@@ -1224,7 +1224,7 @@ preserving 100% exact unbiasedness of the SMC likelihood estimator).
     is_last && return 0.0
     lp = 0.0
 
-    # 1. Exact MASCOT lineage lookahead potential using flat contiguous target_data
+    # 1. Exact SC lineage lookahead potential using flat contiguous target_data
     if mg.use_lineage_twist && mg.m > 1
         n_act = length(active_slots)
         if n_act > 0 && size(mg.target_data, 2) > 0
@@ -1306,15 +1306,15 @@ end
 # ---------------------------------------------------------------------------
 
 """
-    eval_mascot_relhaz(mg::MascotBridgeGuide, ev_i, t, tbeg, tend, col_idx, from_deme, to_deme) -> Float64
+    eval_sc_relhaz(mg::SCBridgeGuide, ev_i, t, tbeg, tend, col_idx, from_deme, to_deme) -> Float64
 
-Evaluate the exact time-varying `MASCOT` relative backward lineage hazard
+Evaluate the exact time-varying Volz (2012) marginal structured coalescent (`SC`) relative backward lineage hazard
 `p_{to_deme}(t) / p_{from_deme}(t)` for active lineage `col_idx` on interval
 `[tbeg, tend]` by linearly interpolating between `mg.start_probs[ev_i]` and
 `mg.target[ev_i]` (requires `store_event_matrices=true` when building `mg`).
 """
-@inline function eval_mascot_relhaz(
-    mg::MascotBridgeGuide,
+@inline function eval_sc_relhaz(
+    mg::SCBridgeGuide,
     ev_i::Int,
     t::Float64,
     tbeg::Float64,
@@ -1336,14 +1336,14 @@ Evaluate the exact time-varying `MASCOT` relative backward lineage hazard
 end
 
 """
-    mascot_to_fsmarkov_guide(mg::MascotBridgeGuide, model::StochasticPhyloModel, params) -> FSMarkovGuide
+    sc_to_fsmarkov_guide(mg::SCBridgeGuide, model::StochasticPhyloModel, params) -> FSMarkovGuide
 
-Wrap `mg`'s time-varying `MASCOT` `present` and `target` matrices into a
+Wrap `mg`'s time-varying Volz (2012) marginal structured coalescent (`SC`) `present` and `target` matrices into a
 standard `FSMarkovGuide` (with time-averaged reversible generator `Q` estimated
 from `mg.X_ref`) for drop-in compatibility with existing `FSMarkovGuide` callers.
 """
-function mascot_to_fsmarkov_guide(
-    mg::MascotBridgeGuide,
+function sc_to_fsmarkov_guide(
+    mg::SCBridgeGuide,
     model::StochasticPhyloModel,
     params,
 )
@@ -1391,14 +1391,3 @@ function mascot_to_fsmarkov_guide(
     return FSMarkovGuide(m, π, Q, [copy(M) for M in mg.present], targ_list)
 end
 
-"""Primary alias for [`MascotBridgeGuide`](@ref) (Volz 2012 structured-coalescent bridge guide)."""
-const SCBridgeGuide = MascotBridgeGuide
-
-"""Primary alias for [`build_mascot_bridge_guide`](@ref) (build Volz 2012 structured-coalescent bridge guide)."""
-const build_sc_bridge_guide = build_mascot_bridge_guide
-
-"""Primary alias for [`eval_mascot_relhaz`](@ref) (evaluate Volz 2012 structured-coalescent relative hazard)."""
-const eval_sc_relhaz = eval_mascot_relhaz
-
-"""Primary alias for [`mascot_to_fsmarkov_guide`](@ref) (convert SC bridge guide to FS-Markov lineage guide)."""
-const sc_to_fsmarkov_guide = mascot_to_fsmarkov_guide

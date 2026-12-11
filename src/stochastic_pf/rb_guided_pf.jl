@@ -2129,8 +2129,7 @@ function run_rb_pf(
     workspace::Union{Nothing, RBParticleFilterWorkspace}=nothing,
     doob_guide::Union{Nothing, DoobGuide}=nothing,
     lineage_guide::Union{Nothing, FSMarkovGuide}=nothing,
-    sc_guide::Union{Nothing, MascotBridgeGuide}=nothing,
-    mascot_guide::Union{Nothing, MascotBridgeGuide}=nothing,
+    sc_guide::Union{Nothing, SCBridgeGuide}=nothing,
     rng::AbstractRNG=Random.default_rng(),
 )
     t_start = time_ns()
@@ -2189,9 +2188,8 @@ function run_rb_pf(
     else
         nothing
     end
-    mg_eff = !isnothing(sc_guide) ? sc_guide : mascot_guide
-    lg = if !isnothing(mg_eff)
-        mg_eff
+    lg = if !isnothing(sc_guide)
+        sc_guide
     elseif model.n_demes > 1
         pvec_lg = isnothing(skyline) ? pvec : skyline.epoch_params[1]
         if isnothing(lineage_guide)
@@ -2212,13 +2210,13 @@ function run_rb_pf(
         nothing
     end
 
-    if !isnothing(mg_eff)
-        mg_eff.n_ev == length(tree_eff.events) ||
-            throw(DimensionMismatch("SCBridgeGuide n_ev=$(mg_eff.n_ev) != length(tree.events)=$(length(tree_eff.events))"))
+    if !isnothing(sc_guide)
+        sc_guide.n_ev == length(tree_eff.events) ||
+            throw(DimensionMismatch("SCBridgeGuide n_ev=$(sc_guide.n_ev) != length(tree.events)=$(length(tree_eff.events))"))
     end
 
     return _run_rb_pf_core(
-        model, tree_eff, u0_f, pvec, ws, dg, lg, mg_eff, noise, rng,
+        model, tree_eff, u0_f, pvec, ws, dg, lg, sc_guide, noise, rng,
         Np, mode, hybrid_threshold, twist_strength, dt_max,
         n_cle_substeps, resample_threshold, resample_events,
         sort_resample, sort_mode, sort_scale, parallel, record_ess,
@@ -3813,7 +3811,7 @@ function _run_rb_pf_core(
 
     rt = (time_ns() - t_start) / 1e6
     surv = 1.0 - total_deaths / (Np * max(1, n_ev))
-    mname = "Catalyst_RBPF_$(mode)" * (!isnothing(mg) ? "_mascot_$(mg.bridge_mode)" : (twist_strength > 0.0 ? "_twisted" : "_untwisted"))
+    mname = "Catalyst_RBPF_$(mode)" * (!isnothing(mg) ? "_sc_$(mg.bridge_mode)" : (twist_strength > 0.0 ? "_twisted" : "_untwisted"))
     min_e = Inf
     sum_e = 0.0
     @inbounds for i in 1:n_ess_recorded

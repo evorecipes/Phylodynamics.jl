@@ -3,15 +3,16 @@
 # ==============================================================================
 
 """
-    zoonosis_mascot_loglik(bdt::DatedTree, eps::Real, phi::Real, psi::Real;
-                           base_params=model1_params(), t0=0.0, res=300,
-                           finite_sample_F=true, rtol=1e-4, atol=1e-6)
+    zoonosis_sc_loglik(bdt::DatedTree, eps::Real, phi::Real, psi::Real;
+                       base_params=model1_params(), t0=0.0, res=300,
+                       finite_sample_F=true, rtol=1e-4, atol=1e-6)
 
-Evaluate the linearly interpolated `:MASCOT` structured coalescent log-likelihood of `bdt`
-under two-host zoonosis parameters `(eps, phi, psi)`. Fully compatible with `ForwardDiff.Dual`
-for exact automatic gradients, Hessians, and `godambe_sandwich` covariance matrices.
+Evaluate the linearly interpolated `:SC` Volz (2012) marginal structured coalescent
+log-likelihood of `bdt` under two-host zoonosis parameters `(eps, phi, psi)`. Fully
+compatible with `ForwardDiff.Dual` for exact automatic gradients, Hessians, and
+`godambe_sandwich` covariance matrices.
 """
-function zoonosis_mascot_loglik(
+function zoonosis_sc_loglik(
     bdt::DatedTree,
     eps::Real,
     phi::Real,
@@ -34,7 +35,7 @@ function zoonosis_mascot_loglik(
     )
     return colik_pik_fgy(
         bdt, tfgy;
-        likelihood = :MASCOT,
+        likelihood = :SC,
         finite_sample_F = finite_sample_F,
         timeOfOriginBoundaryCondition = timeOfOriginBoundaryCondition,
         maxHeight = maxHeight,
@@ -46,17 +47,17 @@ function zoonosis_mascot_loglik(
 end
 
 """
-    structured_coalescent_loglik(tree::PhyloTree, zp::ZoonosisParams; res::Int=400, likelihood::Symbol=:MASCOT, finite_sample_F::Bool=true, step_size_res::Real=5) -> Float64
+    structured_coalescent_loglik(tree::PhyloTree, zp::ZoonosisParams; res::Int=400, likelihood::Symbol=:PL2, finite_sample_F::Bool=(likelihood === :SC), step_size_res::Real=5) -> Float64
 
 Evaluate the structured coalescent log-likelihood of `tree` under epidemiological parameters
-`zp::ZoonosisParams` using `:MASCOT` (default), `:PL2`, `:PL1`, or `:QL`.
+`zp::ZoonosisParams` using `:SC`, `:PL2`, `:PL1`, or `:QL`.
 """
 function structured_coalescent_loglik(
     tree::PhyloTree,
     zp::ZoonosisParams;
     res::Int = 400,
     likelihood::Symbol = :PL2,
-    finite_sample_F::Bool = (likelihood === :MASCOT),
+    finite_sample_F::Bool = (likelihood === :SC),
     step_size_res::Real = 5
 )::Float64
     bdt = DatedTree(tree; demes=["Y1", "Y2"], minEdgeLength=1e-5)
@@ -76,7 +77,7 @@ function structured_coalescent_loglik(
 end
 
 """
-    fit_structured_coalescent(tree::PhyloTree; base_params::ZoonosisParams=model1_params(), res::Int=300, likelihood::Symbol=:MASCOT, finite_sample_F::Bool=true, max_iters::Int=120)
+    fit_structured_coalescent(tree::PhyloTree; base_params::ZoonosisParams=model1_params(), res::Int=300, likelihood::Symbol=:SC, finite_sample_F::Bool=true, max_iters::Int=120)
 
 Fit the three nested structured coalescent models on `tree`:
 - `M1` (Null spillover-only: `phi = 0, psi = 0`, estimating `epsilon_hat_M1`)
@@ -87,8 +88,8 @@ function fit_structured_coalescent(
     tree::PhyloTree;
     base_params::ZoonosisParams = model1_params(),
     res::Int = 300,
-    likelihood::Symbol = :MASCOT,
-    finite_sample_F::Bool = (likelihood === :MASCOT),
+    likelihood::Symbol = :SC,
+    finite_sample_F::Bool = (likelihood === :SC),
     max_iters::Int = 120
 )
     bdt = DatedTree(tree; demes=["Y1", "Y2"], minEdgeLength=1e-5)

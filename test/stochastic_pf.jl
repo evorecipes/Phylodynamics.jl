@@ -643,8 +643,8 @@ end
         iat_ar = integrated_autocorrelation_time(x_ar)
         @test isapprox(iat_ar, (1.0 + 0.6) / (1.0 - 0.6); rtol=0.25)
 
-        # (c) MASCOT Laplace warm-start on SIR PhyloTree -> finite SPD proposal_cov + da_loglik
-        ws_lap = mascot_laplace_warmstart(
+        # (c) SC Laplace warm-start on SIR PhyloTree -> finite SPD proposal_cov + da_loglik
+        ws_lap = sc_laplace_warmstart(
             sir_m, pt, (S=499.0, I=1.0, R=0.0), (ω=0.0, ψ=0.0, χ=0.05, pop=500.0),
             [:β, :γ], [1.4, 0.45],
             θ -> logpdf(LogNormal(log(1.5), 0.5), θ[1]) + logpdf(LogNormal(log(0.4), 0.5), θ[2]);
@@ -1338,7 +1338,7 @@ end
         @test res_sir_da.n_surrogate_evals > 80
         @test res_sir_da.stage2_accept_rate > 0.0
 
-        # 3. End-to-end SEIR + MascotBridgeGuide on both stages + parallel=true smoke test
+        # 3. End-to-end SEIR + SCBridgeGuide on both stages + parallel=true smoke test
         seir_m = make_seir_model(; destruct_to_R=true)
         u0_seir = (S=270.0, E=15.0, I=15.0, R=0.0)
         p_seir = (β=1.0, σ=0.5, γ=0.3, ω=0.0, ψ=0.0, χ=0.05, pop=300.0)
@@ -1347,7 +1347,7 @@ end
         res_seir_da = run_exact_da_pmmh(
             seir_m, t_sir, u0_seir, p_seir, [:β, :σ], [1.0, 0.5], pr_seir;
             n_iter=25, burnin=5, K=2, Np_surrogate=24, Np_exact=24,
-            warmup_surrogate=0, proposal_sd=0.10, use_mascot_bridge=true,
+            warmup_surrogate=0, proposal_sd=0.10, use_sc_bridge=true,
             parallel=true, dt_max=0.25, rng=StableRNG(9430),
         )
         @test all(isfinite, res_seir_da.ll_exact_trace)
@@ -1408,7 +1408,7 @@ end
             cooling_type=:hyperbolic, cooling_fraction_50=0.5,
             perturbation_scale=:event,
             mode=:hybrid, dt_max=0.25,
-            use_mascot_bridge=true, parallel=true,
+            use_sc_bridge=true, parallel=true,
             n_eval=3, rng=StableRNG(9502),
         )
         @test res_sky.param_names == [:σ, :β_ep1, :β_ep2, :I0]
@@ -1435,7 +1435,7 @@ end
             skyline=sky_s,
             skyline_infer_params=[:β => 1, :β => 2],
             Nmif=8, Np=32, rw_sd=0.15, auto_scale_rw_sd=true,
-            mode=:hybrid, dt_max=0.25, use_mascot_bridge=true,
+            mode=:hybrid, dt_max=0.25, use_sc_bridge=true,
             n_eval=2, rng=StableRNG(9504),
         )
         @test res_sky_as.param_names == [:σ, :β_ep1, :β_ep2]
@@ -1443,19 +1443,12 @@ end
         @test isfinite(res_sky_as.eval_loglik)
     end
 
-    @testset "10. SC Structured Coalescent Primary API & Aliases" begin
-        @test SCBridgeGuide === MascotBridgeGuide
-        @test build_sc_bridge_guide === build_mascot_bridge_guide
-        @test eval_sc_relhaz === eval_mascot_relhaz
-        @test sc_to_fsmarkov_guide === mascot_to_fsmarkov_guide
-        @test SCSurrogateWorkspace === MascotSurrogateWorkspace
-        @test sc_mgp_surrogate_loglik === mascot_mgp_surrogate_loglik
-        @test build_sc_da_surrogate === build_mascot_da_surrogate
-        @test sc_mgp_laplace_fit === mascot_mgp_laplace_fit
-        @test sc_laplace_warmstart === mascot_laplace_warmstart
-        @test solvePikSC === solvePikMASCOT
-        @test sc_colik === mascot_colik
-        @test glct_sc_loglik === glct_mascot_loglik
+    @testset "10. SC Structured Coalescent Primary API" begin
+        for sym in (:SCBridgeGuide, :build_sc_bridge_guide, :eval_sc_relhaz, :sc_to_fsmarkov_guide,
+                    :SCSurrogateWorkspace, :sc_mgp_surrogate_loglik, :build_sc_da_surrogate,
+                    :sc_mgp_laplace_fit, :sc_laplace_warmstart, :solvePikSC, :sc_colik, :glct_sc_loglik)
+            @test isdefined(Phylodynamics, sym)
+        end
 
         seir_m = make_seir_model(; destruct_to_R=true)
         t_sc = parse_mgp_newick(
@@ -1468,10 +1461,9 @@ end
         g_sc = build_sc_bridge_guide(seir_m, t_sc, u0_sc, p_sc)
         @test g_sc isa SCBridgeGuide
         r_sc = run_rb_pf(seir_m, t_sc, u0_sc, p_sc; Np=32, mode=:hybrid, sc_guide=g_sc, rng=StableRNG(9601))
-        r_legacy = run_rb_pf(seir_m, t_sc, u0_sc, p_sc; Np=32, mode=:hybrid, mascot_guide=g_sc, rng=StableRNG(9601))
-        @test r_sc.loglik == r_legacy.loglik
+        @test isfinite(r_sc.loglik)
         ll_sc = StochasticPhyloLogLik(seir_m, t_sc, u0_sc, p_sc, [:β]; Np=24, mode=:hybrid, use_sc_bridge=true, rng=StableRNG(9602))
-        @test ll_sc.use_mascot_bridge && isfinite(ll_sc([log(1.0)]))
+        @test ll_sc.use_sc_bridge && isfinite(ll_sc([log(1.0)]))
         res_mif_sc = run_mif2(seir_m, t_sc, u0_sc, p_sc, [:β], [1.0]; Nmif=3, Np=24, rw_sd=0.1, auto_scale_rw_sd=true, mode=:hybrid, use_sc_bridge=true, n_eval=2, rng=StableRNG(9603))
         @test isfinite(res_mif_sc.eval_loglik)
     end

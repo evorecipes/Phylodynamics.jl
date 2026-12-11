@@ -152,7 +152,7 @@ marginal-lineage exact-jump / hybrid CLE particle filter.
 - `skyline_infer_params`, `u0_params`, `susceptible_species`, `skyline`, `rho_pulses`, `case_data`: full parity with `run_cpm_pmmh`; skyline epoch parameters are perturbed only during their active epoch
 - `lower`, `upper`: optional natural-scale box bounds (enforced in log space)
 - `mode::Symbol = :hybrid`, `hybrid_threshold = 25.0`, `dt_max = 0.25`, `n_cle_substeps = 0`
-- `use_sc_bridge::Bool = false` (alias `use_mascot_bridge`): rebuilds a Volz (2012) structured-coalescent bridge guide at the current swarm mean at each iteration `m` (unbiased telescoping twist + HJB Riccati diffusion bridge)
+- `use_sc_bridge::Bool = false`: rebuilds a Volz (2012) structured-coalescent bridge guide at the current swarm mean at each iteration `m` (unbiased telescoping twist + HJB Riccati diffusion bridge)
 - `resample_threshold::Float64 = 1.0`: ESS/Np resampling threshold (`1.0` = resample at every informative tree event, standard for `mif2`)
 - `parallel::Bool = false`: multi-threaded particle chunks with thread-count-independent RNGs
 - `n_eval::Int = 5`, `Np_eval::Int = Np`: unperturbed `run_rb_pf` replicates at the final MLE to estimate `eval_loglik` and jackknife `eval_loglik_se`
@@ -190,11 +190,6 @@ function run_mif2(
     sc_bridge_strength::Float64=0.6,
     sc_use_lineage_twist::Bool=true,
     sc_use_dem_twist::Bool=true,
-    use_mascot_bridge::Bool=false,
-    mascot_bridge_mode::Symbol=sc_bridge_mode,
-    mascot_bridge_strength::Float64=sc_bridge_strength,
-    mascot_use_lineage_twist::Bool=sc_use_lineage_twist,
-    mascot_use_dem_twist::Bool=sc_use_dem_twist,
     resample_threshold::Float64=1.0,
     parallel::Bool=false,
     n_eval::Int=5,
@@ -479,7 +474,7 @@ function run_mif2(
         end
     end
 
-    use_bridge = use_sc_bridge || use_mascot_bridge
+    use_bridge = use_sc_bridge
     # Ensure FS-Markov guide exists when m > 1 and !use_bridge
     if m_demes > 1 && !use_bridge && length(ws.lineage_guide.target) != n_ev
         ws.lineage_guide = build_fsmarkov_guide(
@@ -590,14 +585,14 @@ function run_mif2(
         # Build iteration-level guide at the current swarm mean (unbiased telescoping twist)
         mg = if use_bridge
             try
-                build_mascot_bridge_guide(
+                build_sc_bridge_guide(
                     model, tree_eff, u0_mean,
                     isnothing(sky_mean) ? pvec_mean : nothing;
                     skyline=sky_mean,
-                    bridge_mode=mascot_bridge_mode,
-                    bridge_strength=mascot_bridge_strength,
-                    use_lineage_twist=mascot_use_lineage_twist,
-                    use_dem_twist=mascot_use_dem_twist,
+                    bridge_mode=sc_bridge_mode,
+                    bridge_strength=sc_bridge_strength,
+                    use_lineage_twist=sc_use_lineage_twist,
+                    use_dem_twist=sc_use_dem_twist,
                 )
             catch
                 nothing
@@ -830,14 +825,14 @@ function run_mif2(
         sky_final = _build_mean_state(cur_mean_log)
         mg_final = if use_bridge
             try
-                build_mascot_bridge_guide(
+                build_sc_bridge_guide(
                     model, tree_eff, u0_mean,
                     isnothing(sky_final) ? pvec_mean : nothing;
                     skyline=sky_final,
-                    bridge_mode=mascot_bridge_mode,
-                    bridge_strength=mascot_bridge_strength,
-                    use_lineage_twist=mascot_use_lineage_twist,
-                    use_dem_twist=mascot_use_dem_twist,
+                    bridge_mode=sc_bridge_mode,
+                    bridge_strength=sc_bridge_strength,
+                    use_lineage_twist=sc_use_lineage_twist,
+                    use_dem_twist=sc_use_dem_twist,
                 )
             catch
                 nothing
@@ -864,7 +859,7 @@ function run_mif2(
                 case_data=case_data,
                 _tree_prepared=true,
                 workspace=ws_eval,
-                mascot_guide=mg_final,
+                sc_guide=mg_final,
                 rng=rng,
             )
             push!(eval_lls, r_ev.loglik)

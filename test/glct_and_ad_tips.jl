@@ -3,7 +3,7 @@
 # Unit & integration tests for:
 # 1. GLCT phase-type builders, moments, Euler-Lotka matching & Catalyst parity
 # 2. ForwardDiff-compatible `sampleStates` override in `colik_pik_fgy`
-# 3. Non-diagonal F finite-sample (1 - A_k/Y_k) depletion in `:MASCOT`
+# 3. Non-diagonal F finite-sample (1 - A_k/Y_k) depletion in `:SC`
 # ==============================================================================
 
 module GLCTAndADTipsTests
@@ -15,7 +15,7 @@ using LinearAlgebra
 using StableRNGs
 using OrdinaryDiffEqTsit5
 
-@testset "GLCT builders, AD sampleStates, and non-diagonal MASCOT" begin
+@testset "GLCT builders, AD sampleStates, and non-diagonal SC" begin
     @testset "Phase-type moments and Euler-Lotka matching" begin
         for m in (1, 2, 5, 10)
             sp = ph_erlang(m, 7.0)
@@ -84,7 +84,7 @@ using OrdinaryDiffEqTsit5
             D = T[1.0, 1.0]
             tf = TFGY{T}([T_s, 0.0], [F, F], [G, G], [Y, Y], [D, D], ["Y1", "Y2"])
             ssts = hcat(fill(w1, bdt.n), fill(w2, bdt.n))
-            return colik_pik_fgy(bdt, tf; likelihood = :MASCOT,
+            return colik_pik_fgy(bdt, tf; likelihood = :SC,
                                  sampleStates = ssts, finite_sample_F = fsF,
                                  timeOfOriginBoundaryCondition = false,
                                  rtol = 1e-9, atol = 1e-11)
@@ -112,7 +112,7 @@ using OrdinaryDiffEqTsit5
             w2 = one(T) - w1
             tf = solve_glct_tfgy(sp, R0 / 7.0, N_pop, N_pop - I0, [0.5 * I0, 0.5 * I0], 0.0, (0.0, T_s); res = 200)
             ssts = hcat(fill(w1, bdt.n), fill(w2, bdt.n))
-            return colik_pik_fgy(bdt, tf; likelihood = :MASCOT, sampleStates = ssts,
+            return colik_pik_fgy(bdt, tf; likelihood = :SC, sampleStates = ssts,
                                  finite_sample_F = true, timeOfOriginBoundaryCondition = false,
                                  rtol = 1e-10, atol = 1e-12)
         end
@@ -133,16 +133,16 @@ using OrdinaryDiffEqTsit5
         dm_isl = gen_island_model(["Y1", "Y2"])
         theta_isl = Dict("Ne1" => 10.0, "Ne2" => 20.0, "mu12" => 0.2, "mu21" => 0.3)
         tf_isl = dm_isl(theta_isl, nothing, 0.0, T_s; res = 200)
-        ll_off = colik_pik_fgy(bdt, tf_isl; likelihood = :MASCOT, finite_sample_F = false,
+        ll_off = colik_pik_fgy(bdt, tf_isl; likelihood = :SC, finite_sample_F = false,
                                timeOfOriginBoundaryCondition = false)
-        ll_on = colik_pik_fgy(bdt, tf_isl; likelihood = :MASCOT, finite_sample_F = true,
+        ll_on = colik_pik_fgy(bdt, tf_isl; likelihood = :SC, finite_sample_F = true,
                               timeOfOriginBoundaryCondition = false)
         @test ll_off == ll_on
 
         # Precomputed eventTimes/extantAtEvent_list/nodesAtHeight forwarding on Float64 and Dual paths
         et = sort!(unique(bdt.heights))
         ext_list, nah = eventTimes2extant(et, bdt.heights, bdt.parentheight)
-        ll_pre_f = colik_pik_fgy(bdt, tf_isl; likelihood = :MASCOT, finite_sample_F = true,
+        ll_pre_f = colik_pik_fgy(bdt, tf_isl; likelihood = :SC, finite_sample_F = true,
                                  timeOfOriginBoundaryCondition = false,
                                  eventTimes = et, extantAtEvent_list = ext_list, nodesAtHeight = nah)
         @test ll_pre_f == ll_on
@@ -151,7 +151,7 @@ using OrdinaryDiffEqTsit5
             R0 = exp(x[1]); w1 = one(T) / (one(T) + exp(-x[2])); w2 = one(T) - w1
             tf = solve_glct_tfgy(sp, R0 / 7.0, N_pop, N_pop - I0, [0.5 * I0, 0.5 * I0], 0.0, (0.0, T_s); res = 200)
             ssts = hcat(fill(w1, bdt.n), fill(w2, bdt.n))
-            colik_pik_fgy(bdt, tf; likelihood = :MASCOT, sampleStates = ssts,
+            colik_pik_fgy(bdt, tf; likelihood = :SC, sampleStates = ssts,
                           finite_sample_F = true, timeOfOriginBoundaryCondition = false,
                           rtol = 1e-10, atol = 1e-12,
                           eventTimes = et, extantAtEvent_list = ext_list, nodesAtHeight = nah)
@@ -159,7 +159,7 @@ using OrdinaryDiffEqTsit5
         @test isapprox(g_pre, g_glct_ad; rtol = 1e-12, atol = 1e-12)
     end
 
-    @testset "MASCOT single-cell linear interpolation & grid-boundary continuity" begin
+    @testset "SC single-cell linear interpolation & grid-boundary continuity" begin
         # Coarse 5-point linearly varying TFGY on t in [0, 4] (grid nodes at h = 0, 1, 2, 3, 4).
         # A 2-tip tree coalescing at height h_c in (0.95, 1.05) stays strictly inside cell [0, 1]
         # for h_c < 1 and crosses the grid boundary at h_c = 1.
@@ -196,19 +196,19 @@ using OrdinaryDiffEqTsit5
 
         # Single-cell interval [0, 0.7] must match fine grid to ODE tolerance (linear interpolation active!)
         bdt_in = two_tip_bdt(0.7)
-        ll_c = colik_pik_fgy(bdt_in, tf_coarse; likelihood = :MASCOT, rtol = 1e-10, atol = 1e-12,
+        ll_c = colik_pik_fgy(bdt_in, tf_coarse; likelihood = :SC, rtol = 1e-10, atol = 1e-12,
                              timeOfOriginBoundaryCondition = false)
-        ll_f = colik_pik_fgy(bdt_in, tf_fine; likelihood = :MASCOT, rtol = 1e-10, atol = 1e-12,
+        ll_f = colik_pik_fgy(bdt_in, tf_fine; likelihood = :SC, rtol = 1e-10, atol = 1e-12,
                              timeOfOriginBoundaryCondition = false)
         @test isapprox(ll_c, ll_f; rtol = 1e-8, atol = 1e-8)
 
         # Continuity across grid boundary h_c = 1.0
         eps_b = 1e-4
-        ll_minus = colik_pik_fgy(two_tip_bdt(1.0 - eps_b), tf_coarse; likelihood = :MASCOT,
+        ll_minus = colik_pik_fgy(two_tip_bdt(1.0 - eps_b), tf_coarse; likelihood = :SC,
                                  rtol = 1e-10, atol = 1e-12, timeOfOriginBoundaryCondition = false)
-        ll_at    = colik_pik_fgy(two_tip_bdt(1.0), tf_coarse; likelihood = :MASCOT,
+        ll_at    = colik_pik_fgy(two_tip_bdt(1.0), tf_coarse; likelihood = :SC,
                                  rtol = 1e-10, atol = 1e-12, timeOfOriginBoundaryCondition = false)
-        ll_plus  = colik_pik_fgy(two_tip_bdt(1.0 + eps_b), tf_coarse; likelihood = :MASCOT,
+        ll_plus  = colik_pik_fgy(two_tip_bdt(1.0 + eps_b), tf_coarse; likelihood = :SC,
                                  rtol = 1e-10, atol = 1e-12, timeOfOriginBoundaryCondition = false)
         slope_left  = (ll_at - ll_minus) / eps_b
         slope_right = (ll_plus - ll_at) / eps_b

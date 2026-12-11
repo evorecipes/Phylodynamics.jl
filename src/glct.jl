@@ -678,34 +678,26 @@ function _glct_tip_sample_states(tfgy::TFGY{T}, sample_times::AbstractVector{<:R
 end
 
 """
-    glct_mascot_loglik(tree_or_bdt, spec::PhaseTypeSpec, beta0::Real;
-                       N_pop, I0=1.0, u0_S=nothing, u0_Y=nothing, u0_R=0.0,
-                       t0=0.0, t_end=nothing, seed=:stable,
-                       sampleStates=nothing, likelihood=:MASCOT,
-                       finite_sample_F=true, res=400, solver=Tsit5(),
-                       mu_nat=0.0, Lambda_dem=0.0, sis=false,
-                       seasonal_amp=0.0, seasonal_omega=2π/365.0,
-                       timeOfOriginBoundaryCondition=true,
-                       rtol=1e-9, atol=1e-11,
-                       eventTimes=nothing, extantAtEvent_list=nothing, nodesAtHeight=nothing)
+    glct_sc_loglik(tree_or_bdt, spec::PhaseTypeSpec, beta0::Real;
+                   N_pop, I0=1.0, u0_S=nothing, u0_Y=nothing, u0_R=0.0,
+                   t0=0.0, t_end=nothing, seed=:stable,
+                   sampleStates=nothing, likelihood=:SC,
+                   finite_sample_F=true, res=400, solver=Tsit5(),
+                   mu_nat=0.0, Lambda_dem=0.0, sis=false,
+                   seasonal_amp=0.0, seasonal_omega=2π/365.0,
+                   timeOfOriginBoundaryCondition=true,
+                   rtol=1e-9, atol=1e-11,
+                   eventTimes=nothing, extantAtEvent_list=nothing, nodesAtHeight=nothing)
+    glct_sc_loglik(tree_or_bdt, spec_fn, θ; kwargs...)
 
-One-call `ForwardDiff`-compatible structured coalescent log-likelihood for any GLCT
-[`PhaseTypeSpec`](@ref). Automatically constructs `u0_Y` from the stable stage distribution
-(or entry vector `spec.alpha` when `seed == :entry`), solves the forward GLCT epidemic via
-[`solve_glct_tfgy`](@ref), builds unobserved-stage tip `sampleStates` proportional to
-`Y(t_tip) / sum(Y(t_tip))` (unless supplied explicitly), and evaluates
-[`colik_pik_fgy`](@ref) with `likelihood = :MASCOT` and `finite_sample_F = true`.
-
-Also supports a closure convenience overload:
-    glct_sc_loglik(bdt::DatedTree, spec::PhaseTypeSpec, beta0; N_pop, I0=1.0, ...) -> Real
-    glct_sc_loglik(tree::PhyloTree, spec::PhaseTypeSpec, beta0; ...) -> Real
-    glct_sc_loglik(tree_or_bdt, spec_fn, θ; ...) -> Real
-
-End-to-end `ForwardDiff`-compatible Volz (2012) marginal structured coalescent (`:SC`)
-log-likelihood for any GLCT [`PhaseTypeSpec`](@ref). Also exported under the
-backwards-compatible alias `glct_mascot_loglik`.
+One-call `ForwardDiff`-compatible Volz (2012) marginal structured coalescent (`:SC`)
+log-likelihood for any GLCT [`PhaseTypeSpec`](@ref). Automatically constructs `u0_Y` from
+the stable stage distribution (or entry vector `spec.alpha` when `seed == :entry`), solves
+the forward GLCT epidemic via [`solve_glct_tfgy`](@ref), builds unobserved-stage tip
+`sampleStates` proportional to `Y(t_tip) / sum(Y(t_tip))` (unless supplied explicitly),
+and evaluates [`colik_pik_fgy`](@ref) with `likelihood = :SC` and `finite_sample_F = true`.
 """
-function glct_mascot_loglik(bdt::DatedTree, spec::PhaseTypeSpec{TS}, beta0::Real;
+function glct_sc_loglik(bdt::DatedTree, spec::PhaseTypeSpec{TS}, beta0::Real;
                             N_pop::Real,
                             I0::Real = 1.0,
                             u0_S::Union{Nothing,Real} = nothing,
@@ -771,25 +763,22 @@ function glct_mascot_loglik(bdt::DatedTree, spec::PhaseTypeSpec{TS}, beta0::Real
                          nodesAtHeight = nodesAtHeight)
 end
 
-function glct_mascot_loglik(tree::PhyloTree, spec::PhaseTypeSpec, beta0::Real; kwargs...)
+function glct_sc_loglik(tree::PhyloTree, spec::PhaseTypeSpec, beta0::Real; kwargs...)
     m = nstages(spec)
     bdt = DatedTree(tree; demes = ["Y$k" for k in 1:m])
-    return glct_mascot_loglik(bdt, spec, beta0; kwargs...)
+    return glct_sc_loglik(bdt, spec, beta0; kwargs...)
 end
 
-function glct_mascot_loglik(tree_or_bdt::Union{DatedTree,PhyloTree}, spec_fn::Function,
-                            θ::AbstractVector{<:Real}; kwargs...)
+function glct_sc_loglik(tree_or_bdt::Union{DatedTree,PhyloTree}, spec_fn::Function,
+                        θ::AbstractVector{<:Real}; kwargs...)
     res_fn = spec_fn(θ)
     if length(res_fn) == 2
         spec, beta0 = res_fn
-        return glct_mascot_loglik(tree_or_bdt, spec, beta0; kwargs...)
+        return glct_sc_loglik(tree_or_bdt, spec, beta0; kwargs...)
     elseif length(res_fn) == 3
         spec, beta0, I0_val = res_fn
-        return glct_mascot_loglik(tree_or_bdt, spec, beta0; kwargs..., I0 = I0_val)
+        return glct_sc_loglik(tree_or_bdt, spec, beta0; kwargs..., I0 = I0_val)
     else
         throw(ArgumentError("spec_fn(θ) must return (spec, beta0) or (spec, beta0, I0)"))
     end
 end
-
-"""Primary alias for [`glct_mascot_loglik`](@ref) (Volz 2012 marginal structured coalescent log-likelihood for GLCT models)."""
-const glct_sc_loglik = glct_mascot_loglik

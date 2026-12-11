@@ -1,8 +1,8 @@
 #!/usr/bin/env julia
 """
-    bench_mascot_bridge.jl
+    bench_sc_bridge.jl
 
-Focused head-to-head benchmark of `MascotBridgeGuide` (time-varying MASCOT
+Focused head-to-head benchmark of `SCBridgeGuide` (time-varying SC
 backward lineage guide + exact HJB/Riccati CLE diffusion bridge & Twisted-SMC
 potentials) against untwisted `Hybrid_dt025`, `Hybrid_sub4`, old Riccati-twisted
 `Hybrid_dt025`, and `PhyloPOMP` `HardSEIR`.
@@ -11,7 +11,7 @@ Parts:
   A. Exact exp6 N = 10,000 SEIR tip-count scaling (n = 104, 228, 450, 906;
      fixed γ + χ = 0.258; identical StableRNG seeds to run_tip_scaling.jl).
   B. Bonus: PhyloPOMP HardSEIR (n = 104, 228) with static `seir_param_guide` vs.
-     time-varying `MascotBridgeGuide` (`present` + `eval_mascot_relhaz`).
+     time-varying `SCBridgeGuide` (`present` + `eval_sc_relhaz`).
   C. Stress tests: off-truth parameters (β = 0.70, 1.05 on n = 450) and
      single-founder (I0 = 1, N = 10,000) SEIR tree.
 """
@@ -139,7 +139,7 @@ function simulate_seir_tree(; β::Float64, σ::Float64, γ::Float64, χ::Float64
 end
 
 # ---------------------------------------------------------------------------
-# Faithful PhyloPOMP HardSEIR runner accepting either FSMarkovGuide or MascotBridgeGuide
+# Faithful PhyloPOMP HardSEIR runner accepting either FSMarkovGuide or SCBridgeGuide
 # ---------------------------------------------------------------------------
 function _seir_param_guide(tree::MGPTree; β::Real, σ::Real, γ::Real)
     σf, γf, βf = max(0.05, Float64(σ)), max(0.05, Float64(γ)), max(0.05, Float64(β))
@@ -169,9 +169,9 @@ end
     return (den > 0.0 && num >= 0.0) ? (num / den) : (num > 0.0 ? 1e6 : 0.0)
 end
 
-@inline function _hard_relhaz(guide::MascotBridgeGuide, ev_idx::Int, t::Float64, tbeg::Float64, tend::Float64,
+@inline function _hard_relhaz(guide::SCBridgeGuide, ev_idx::Int, t::Float64, tbeg::Float64, tend::Float64,
                               col_idx::Int, from_deme::Int, to_deme::Int)::Float64
-    return eval_mascot_relhaz(guide, ev_idx, t, tbeg, tend, col_idx, from_deme, to_deme)
+    return eval_sc_relhaz(guide, ev_idx, t, tbeg, tend, col_idx, from_deme, to_deme)
 end
 
 function run_hard_seir_pf(
@@ -418,19 +418,19 @@ function main()
         saved_trees[tgt] = (tree, par, γ_v, χ_v)
         max_l = maximum(length(ev.alllins) for ev in tree.events)
 
-        # Warmup & time build_mascot_bridge_guide
-        build_mascot_bridge_guide(seir_m, tree, u0_seir, par)
+        # Warmup & time build_sc_bridge_guide
+        build_sc_bridge_guide(seir_m, tree, u0_seir, par)
         tb_ms = median([begin
             t0 = time_ns()
-            build_mascot_bridge_guide(seir_m, tree, u0_seir, par)
+            build_sc_bridge_guide(seir_m, tree, u0_seir, par)
             (time_ns() - t0) / 1e6
         end for _ in 1:5])
 
-        @printf("\n--- SEIR n=%d tips (events=%d, roots=%d, max_ℓ=%d, p=%.1f%%) | build_mascot_bridge_guide=%.2f ms ---\n",
+        @printf("\n--- SEIR n=%d tips (events=%d, roots=%d, max_ℓ=%d, p=%.1f%%) | build_sc_bridge_guide=%.2f ms ---\n",
                 tree.n_terminal, length(tree.events), tree.n_roots, max_l, 100 * χ_v / γ_tot, tb_ms)
 
-        mg_lin = build_mascot_bridge_guide(seir_m, tree, u0_seir, par; bridge_mode=:none, use_lineage_twist=true)
-        mg_full = build_mascot_bridge_guide(seir_m, tree, u0_seir, par; bridge_mode=:riccati, bridge_strength=0.6,
+        mg_lin = build_sc_bridge_guide(seir_m, tree, u0_seir, par; bridge_mode=:none, use_lineage_twist=true)
+        mg_full = build_sc_bridge_guide(seir_m, tree, u0_seir, par; bridge_mode=:riccati, bridge_strength=0.6,
                                             barrier_strength=0.5, use_lineage_twist=true, use_dem_twist=true)
         n_ser = tgt >= 1000 ? 2 : 3
 
@@ -449,41 +449,41 @@ function main()
                                twist_strength=1.0, n_cle_substeps=0, dt_max=0.25, rng=r);
                 Np=Np, n_reps=16, n_ser=n_ser, seed_base=3000 + 100 * tgt)
 
-        run_arm("Mascot_LinOnly_dt025",
+        run_arm("SC_LinOnly_dt025",
                 r -> run_rb_pf(seir_m, tree, u0_seir, par; Np=Np, mode=:hybrid, hybrid_threshold=25.0,
-                               twist_strength=0.0, n_cle_substeps=0, dt_max=0.25, mascot_guide=mg_lin, rng=r);
+                               twist_strength=0.0, n_cle_substeps=0, dt_max=0.25, sc_guide=mg_lin, rng=r);
                 Np=Np, n_reps=16, n_ser=n_ser, seed_base=4000 + 100 * tgt)
 
-        run_arm("Mascot_Bridge_dt025",
+        run_arm("SC_Bridge_dt025",
                 r -> run_rb_pf(seir_m, tree, u0_seir, par; Np=Np, mode=:hybrid, hybrid_threshold=25.0,
-                               twist_strength=0.0, n_cle_substeps=0, dt_max=0.25, mascot_guide=mg_full, rng=r);
+                               twist_strength=0.0, n_cle_substeps=0, dt_max=0.25, sc_guide=mg_full, rng=r);
                 Np=Np, n_reps=16, n_ser=n_ser, seed_base=5000 + 100 * tgt)
 
-        run_arm("Mascot_Bridge_dt010",
+        run_arm("SC_Bridge_dt010",
                 r -> run_rb_pf(seir_m, tree, u0_seir, par; Np=Np, mode=:hybrid, hybrid_threshold=25.0,
-                               twist_strength=0.0, n_cle_substeps=0, dt_max=0.10, mascot_guide=mg_full, rng=r);
+                               twist_strength=0.0, n_cle_substeps=0, dt_max=0.10, sc_guide=mg_full, rng=r);
                 Np=Np, n_reps=16, n_ser=n_ser, seed_base=6000 + 100 * tgt)
 
-        run_arm("Mascot_Bridge_sub4",
+        run_arm("SC_Bridge_sub4",
                 r -> run_rb_pf(seir_m, tree, u0_seir, par; Np=Np, mode=:hybrid, hybrid_threshold=25.0,
-                               twist_strength=0.0, n_cle_substeps=4, mascot_guide=mg_full, rng=r);
+                               twist_strength=0.0, n_cle_substeps=4, sc_guide=mg_full, rng=r);
                 Np=Np, n_reps=16, n_ser=n_ser, seed_base=7000 + 100 * tgt)
     end
 
     println("\n==============================================================================================================")
-    println("PART B (Bonus): PhyloPOMP HardSEIR with Static seir_param_guide vs Time-Varying MascotBridgeGuide (n=104, 228)")
+    println("PART B (Bonus): PhyloPOMP HardSEIR with Static seir_param_guide vs Time-Varying SCBridgeGuide (n=104, 228)")
     println("==============================================================================================================")
     for tgt in (100, 250)
         tree, par, γ_v, χ_v = saved_trees[tgt]
         g_stat = _seir_param_guide(tree; β=β_seir, σ=σ_seir, γ=γ_v)
-        g_masc = build_mascot_bridge_guide(seir_m, tree, u0_seir, par; bridge_mode=:none,
+        g_masc = build_sc_bridge_guide(seir_m, tree, u0_seir, par; bridge_mode=:none,
                                            use_lineage_twist=false, store_event_matrices=true)
         @printf("\n--- HardSEIR n=%d tips (Np=128, 12 reps) ---\n", tree.n_terminal)
         run_arm("HardSEIR_StaticGuide",
                 r -> run_hard_seir_pf(tree; β=β_seir, σ=σ_seir, γ=γ_v, χ=χ_v, pop=N_pop,
                                       S0=S0_seir, E0=E0_seir, I0=I0_seir, R0=0, guide=g_stat, Np=Np, rng=r);
                 Np=Np, n_reps=12, n_ser=2, seed_base=8100 + tgt)
-        run_arm("HardSEIR_MascotGuide",
+        run_arm("HardSEIR_SCGuide",
                 r -> run_hard_seir_pf(tree; β=β_seir, σ=σ_seir, γ=γ_v, χ=χ_v, pop=N_pop,
                                       S0=S0_seir, E0=E0_seir, I0=I0_seir, R0=0, guide=g_masc, Np=Np, rng=r);
                 Np=Np, n_reps=12, n_ser=2, seed_base=8200 + tgt)
@@ -495,20 +495,20 @@ function main()
     tree450, _, γ450, χ450 = saved_trees[500]
     for β_test in (0.70, 1.05)
         par_off = (β=β_test, σ=σ_seir, γ=γ450, ω=0.0, ψ=0.0, χ=χ450, pop=Float64(N_pop))
-        mg_lin = build_mascot_bridge_guide(seir_m, tree450, u0_seir, par_off; bridge_mode=:none, use_lineage_twist=true)
-        mg_full = build_mascot_bridge_guide(seir_m, tree450, u0_seir, par_off; bridge_mode=:riccati, bridge_strength=0.6)
+        mg_lin = build_sc_bridge_guide(seir_m, tree450, u0_seir, par_off; bridge_mode=:none, use_lineage_twist=true)
+        mg_full = build_sc_bridge_guide(seir_m, tree450, u0_seir, par_off; bridge_mode=:riccati, bridge_strength=0.6)
         @printf("\n--- Off-Truth β=%.2f (true β=0.85) on n=%d SEIR ---\n", β_test, tree450.n_terminal)
         run_arm("Hybrid_dt025",
                 r -> run_rb_pf(seir_m, tree450, u0_seir, par_off; Np=Np, mode=:hybrid, hybrid_threshold=25.0,
                                twist_strength=0.0, dt_max=0.25, rng=r);
                 Np=Np, n_reps=16, n_ser=2, seed_base=9100 + round(Int, 100 * β_test))
-        run_arm("Mascot_LinOnly_dt025",
+        run_arm("SC_LinOnly_dt025",
                 r -> run_rb_pf(seir_m, tree450, u0_seir, par_off; Np=Np, mode=:hybrid, hybrid_threshold=25.0,
-                               twist_strength=0.0, dt_max=0.25, mascot_guide=mg_lin, rng=r);
+                               twist_strength=0.0, dt_max=0.25, sc_guide=mg_lin, rng=r);
                 Np=Np, n_reps=16, n_ser=2, seed_base=9200 + round(Int, 100 * β_test))
-        run_arm("Mascot_Bridge_dt025",
+        run_arm("SC_Bridge_dt025",
                 r -> run_rb_pf(seir_m, tree450, u0_seir, par_off; Np=Np, mode=:hybrid, hybrid_threshold=25.0,
-                               twist_strength=0.0, dt_max=0.25, mascot_guide=mg_full, rng=r);
+                               twist_strength=0.0, dt_max=0.25, sc_guide=mg_full, rng=r);
                 Np=Np, n_reps=16, n_ser=2, seed_base=9300 + round(Int, 100 * β_test))
     end
 
@@ -525,21 +525,21 @@ function main()
         end
     end
     par_sf = (β=β_seir, σ=σ_seir, γ=γ_sf, ω=0.0, ψ=0.0, χ=χ_sf, pop=Float64(N_pop))
-    mg_sf_lin = build_mascot_bridge_guide(seir_m, tree_sf, u0_sf, par_sf; bridge_mode=:none, use_lineage_twist=true)
-    mg_sf_full = build_mascot_bridge_guide(seir_m, tree_sf, u0_sf, par_sf; bridge_mode=:riccati, bridge_strength=0.6)
+    mg_sf_lin = build_sc_bridge_guide(seir_m, tree_sf, u0_sf, par_sf; bridge_mode=:none, use_lineage_twist=true)
+    mg_sf_full = build_sc_bridge_guide(seir_m, tree_sf, u0_sf, par_sf; bridge_mode=:riccati, bridge_strength=0.6)
     @printf("\n--- Single-Founder (I0=1) N=10,000 SEIR (n=%d tips, events=%d, tf=28.0) ---\n",
             tree_sf.n_terminal, length(tree_sf.events))
     run_arm("Hybrid_dt025",
             r -> run_rb_pf(seir_m, tree_sf, u0_sf, par_sf; Np=Np, mode=:hybrid, hybrid_threshold=25.0,
                            twist_strength=0.0, dt_max=0.25, rng=r);
             Np=Np, n_reps=16, n_ser=3, seed_base=9600)
-    run_arm("Mascot_LinOnly_dt025",
+    run_arm("SC_LinOnly_dt025",
             r -> run_rb_pf(seir_m, tree_sf, u0_sf, par_sf; Np=Np, mode=:hybrid, hybrid_threshold=25.0,
-                           twist_strength=0.0, dt_max=0.25, mascot_guide=mg_sf_lin, rng=r);
+                           twist_strength=0.0, dt_max=0.25, sc_guide=mg_sf_lin, rng=r);
             Np=Np, n_reps=16, n_ser=3, seed_base=9700)
-    run_arm("Mascot_Bridge_dt025",
+    run_arm("SC_Bridge_dt025",
             r -> run_rb_pf(seir_m, tree_sf, u0_sf, par_sf; Np=Np, mode=:hybrid, hybrid_threshold=25.0,
-                           twist_strength=0.0, dt_max=0.25, mascot_guide=mg_sf_full, rng=r);
+                           twist_strength=0.0, dt_max=0.25, sc_guide=mg_sf_full, rng=r);
             Np=Np, n_reps=16, n_ser=3, seed_base=9800)
     # High-Np reference for single-founder LME check
     run_arm("Hybrid_dt025_Np512_Ref",

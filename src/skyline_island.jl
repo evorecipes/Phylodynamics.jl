@@ -1,7 +1,7 @@
 # ==============================================================================
 # skyline_island.jl
 # Piecewise-Constant Skyline Structured Island Model with GMRF Smoothing Prior,
-# Forward/Backward Migration Parameterisation, Exact :MASCOT / :PL2 Likelihoods,
+# Forward/Backward Migration Parameterisation, Exact :SC / :PL2 Likelihoods,
 # ForwardDiff L-BFGS Optimisation, and Van Loan CTMC Branch Jump Mapping.
 # ==============================================================================
 
@@ -20,7 +20,7 @@ is the oldest epoch `[t0, t0 + dt]`.
 epoch `e in 1:n_epochs` (falling back to `"Ne\$(k)"` if epoch-specific keys are omitted).
 
 Migration rate parameterisation is controlled by `rate_mode`:
-- `:forward` (default, matching BEAST 2 MASCOT-Skyline): `theta["f\$(a)\$(b)"]` is the
+- `:forward` (default, standard skyline structured coalescent): `theta["f\$(a)\$(b)"]` is the
   constant forward-in-time per-lineage migration rate ``f_{a \\to b}``, setting
   ``G[a, b](t) = Y[a](t) \\cdot f_{a \\to b}`` so the backward-in-time lineage rate is
   ``G[a, b](t) / Y[b](t) = f_{a \\to b} \\cdot N_{e,a}(t) / N_{e,b}(t)``.
@@ -284,9 +284,9 @@ function skyline_island_ml(
         return d
     end
 
-    # Constant-Ne fast path via mascot_colik when likelihood === :MASCOT
+    # Constant-Ne fast path via sc_colik when likelihood === :SC
     function eval_const_ll(log_ne::AbstractVector{T}, log_rates::AbstractVector{T}, ssr::Real) where {T<:Real}
-        if likelihood === :MASCOT
+        if likelihood === :SC
             lo_n, hi_n = T(lb_ne), T(ub_ne)
             lo_r, hi_r = T(lb_rate), T(ub_rate)
             Ne_vec = [exp(clamp(log_ne[k], lo_n, hi_n)) for k in 1:m]
@@ -300,7 +300,7 @@ function skyline_island_ml(
                     m_back[a, b] = rval
                 end
             end
-            return mascot_colik(
+            return sc_colik(
                 bdt, Ne_vec, m_back;
                 eventTimes=precomp.eventTimes,
                 extantAtEvent_list=precomp.extantAtEvent_list,

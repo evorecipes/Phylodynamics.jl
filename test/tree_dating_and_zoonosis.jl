@@ -123,7 +123,7 @@ using Statistics
         end
     end
 
-    @testset "3. Fixed Zoonosis demography (true psi depletion) & ForwardDiff MASCOT" begin
+    @testset "3. Fixed Zoonosis demography (true psi depletion) & ForwardDiff SC" begin
         zp3 = model3_params()
         @test isapprox(R22_of(model1_params()), 0.0; atol=1e-12)
         @test 0.55 < R22_of(model15_params()) < 0.65
@@ -140,12 +140,12 @@ using Statistics
         tfgy2 = solve_zoonosis_tfgy(model2_params(); t0=0.0, t1=zp3.t_peak, res=200)
         @test abs(tfgy3.Ys[1][1] - tfgy2.Ys[1][1]) > 1.0
 
-        # ForwardDiff gradient & Hessian through zoonosis_mascot_loglik
+        # ForwardDiff gradient & Hessian through zoonosis_sc_loglik
         rng = StableRNG(2026)
         tr2 = simulate_forward_backward_tree(model2_params(); n1=15, n2=15, rng=rng).binary_tree
         bdt2 = DatedTree(tr2; demes=["Y1", "Y2"], minEdgeLength=1e-5)
         bdt2.maxSampleTime = model2_params().t_peak
-        f_ll(x) = zoonosis_mascot_loglik(bdt2, exp(x[1]), exp(x[2]), 0.0;
+        f_ll(x) = zoonosis_sc_loglik(bdt2, exp(x[1]), exp(x[2]), 0.0;
             base_params=model2_params(), res=150, finite_sample_F=true)
         x0 = [log(0.01), log(4.0)]
         g_ad = ForwardDiff.gradient(f_ll, x0)
@@ -182,12 +182,12 @@ using Statistics
         @test ntips(pt_b) == 30
         bdt_b = DatedTree(pt_b; demes=["Y1", "Y2", "Y3"], minEdgeLength=1e-5)
         bdt_b.maxSampleTime = bp.t_peak
-        ll_b = colik_pik_fgy(bdt_b, tfgy_b; likelihood=:MASCOT, finite_sample_F=true, timeOfOriginBoundaryCondition=false)
+        ll_b = colik_pik_fgy(bdt_b, tfgy_b; likelihood=:SC, finite_sample_F=true, timeOfOriginBoundaryCondition=false)
         @test isfinite(ll_b)
         # ForwardDiff gradient w.r.t. log(eps12), log(eps23)
         g_b = ForwardDiff.gradient(v -> begin
             tf = solve_bridge_host_tfgy(bp; theta=Dict("eps12" => exp(v[1]), "eps23" => exp(v[2])), res=120)
-            colik_pik_fgy(bdt_b, tf; likelihood=:MASCOT, finite_sample_F=true, timeOfOriginBoundaryCondition=false)
+            colik_pik_fgy(bdt_b, tf; likelihood=:SC, finite_sample_F=true, timeOfOriginBoundaryCondition=false)
         end, [log(bp.eps12), log(bp.eps23)])
         @test all(isfinite, g_b)
     end

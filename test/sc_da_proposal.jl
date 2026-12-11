@@ -110,7 +110,7 @@ function _sim_seir_mgp(; β=0.85, σ=0.40, γ=0.25, χ=0.008,
     return parse_mgp_newick(join(parts, ""); t0=0.0, time=tf)
 end
 
-@testset "MASCOT DA Proposal & Surrogate" begin
+@testset "SC DA Proposal & Surrogate" begin
 
     @testset "1. Multivariate Student-t logpdf & sampling exactness" begin
         μ = [0.2, -0.5, 1.1]
@@ -140,7 +140,7 @@ end
         @test maximum(abs.(cov(xs) .- cov_ref)) < 0.03
     end
 
-    @testset "2. Surrogate MASCOT parity vs colik_pik_fgy (SIR m=1, SEIR m=2, 3-stage m=3)" begin
+    @testset "2. Surrogate SC parity vs colik_pik_fgy (SIR m=1, SEIR m=2, 3-stage m=3)" begin
         # 2a. SIR (m=1)
         sir_m = make_sir_model()
         nwk_sir = "((t1:1.5,t2:2.0):1.0,(t3:2.2,t4:2.8):0.8):1.2;"
@@ -148,12 +148,12 @@ end
         t_sir = mgp_tree(pt_sir; t0=0.0)
         u0_sir = (S=495.0, I=5.0, R=0.0)
         p_sir = (β=1.2, γ=0.35, ω=0.0, ψ=0.0, χ=0.05, pop=500.0)
-        ll_surr_sir = mascot_mgp_surrogate_loglik(sir_m, t_sir, u0_sir, p_sir;
+        ll_surr_sir = sc_mgp_surrogate_loglik(sir_m, t_sir, u0_sir, p_sir;
                                                   include_sampling=false, n_grid=257)
         bdt_sir = DatedTree(pt_sir; demes=["I"])
         tfgy_sir = Phylodynamics._model_deterministic_tfgy_ad(
             sir_m, pack_state(sir_m, u0_sir), pack_params(sir_m, p_sir), (0.0, t_sir.tf); res=300)
-        ll_ref_sir = colik_pik_fgy(bdt_sir, tfgy_sir; likelihood=:MASCOT, finite_sample_F=true, rtol=1e-7, atol=1e-9)
+        ll_ref_sir = colik_pik_fgy(bdt_sir, tfgy_sir; likelihood=:SC, finite_sample_F=true, rtol=1e-7, atol=1e-9)
         @test isfinite(ll_surr_sir)
         @test isapprox(ll_surr_sir, ll_ref_sir; atol=0.03)
 
@@ -164,7 +164,7 @@ end
         nwk_seir = "(((t1:2.0,t2:3.0):2.5,(t3:3.5,t4:4.0):1.5):3.0,((t5:2.5,t6:3.5):2.0,t7:5.0):2.5):2.0;"
         pt_seir = read_newick(nwk_seir)
         t_seir = mgp_tree(pt_seir; t0=0.0)
-        ll_surr_seir = mascot_mgp_surrogate_loglik(seir_m, t_seir, u0_seir, p_seir;
+        ll_surr_seir = sc_mgp_surrogate_loglik(seir_m, t_seir, u0_seir, p_seir;
                                                    include_sampling=false, n_grid=257, finite_sample_F=true)
         bdt_seir = DatedTree(pt_seir; demes=["E", "I"])
         # All tips sampled in I (stage 2)
@@ -172,7 +172,7 @@ end
         ssts[:, 2] .= 1.0
         tfgy_seir = Phylodynamics._model_deterministic_tfgy_ad(
             seir_m, pack_state(seir_m, u0_seir), pack_params(seir_m, p_seir), (0.0, t_seir.tf); res=300)
-        ll_ref_seir = colik_pik_fgy(bdt_seir, tfgy_seir; likelihood=:MASCOT,
+        ll_ref_seir = colik_pik_fgy(bdt_seir, tfgy_seir; likelihood=:SC,
                                     sampleStates=ssts, finite_sample_F=true, rtol=1e-7, atol=1e-9)
         @test isfinite(ll_surr_seir)
         @test isapprox(ll_surr_seir, ll_ref_seir; atol=0.08)
@@ -189,14 +189,14 @@ end
                                     pop_param=:pop, name="SE2IR")
         u0_3 = (S=9900.0, E1=20.0, E2=20.0, I=60.0, R=0.0)
         p_3 = (β=0.85, σ=0.40, γ=0.25, χ=0.008, pop=10000.0)
-        ll_surr_3 = mascot_mgp_surrogate_loglik(m3, t_seir, u0_3, p_3;
+        ll_surr_3 = sc_mgp_surrogate_loglik(m3, t_seir, u0_3, p_3;
                                                 include_sampling=false, n_grid=257, finite_sample_F=true)
         bdt_3 = DatedTree(pt_seir; demes=["E1", "E2", "I"])
         ssts3 = zeros(Float64, length(bdt_3.sampleTimes), 3)
         ssts3[:, 3] .= 1.0
         tfgy_3 = Phylodynamics._model_deterministic_tfgy_ad(
             m3, pack_state(m3, u0_3), pack_params(m3, p_3), (0.0, t_seir.tf); res=300)
-        ll_ref_3 = colik_pik_fgy(bdt_3, tfgy_3; likelihood=:MASCOT,
+        ll_ref_3 = colik_pik_fgy(bdt_3, tfgy_3; likelihood=:SC,
                                  sampleStates=ssts3, finite_sample_F=true, rtol=1e-7, atol=1e-9)
         @test isfinite(ll_surr_3)
         @test isapprox(ll_surr_3, ll_ref_3; atol=0.10)
@@ -205,8 +205,8 @@ end
         lbdp_m = make_lbdp_model()
         t_in = parse_mgp_newick("(((t1[&&PhyloPOMP type=sample]:0.8)[&&PhyloPOMP type=sample]:0.7,t2[&&PhyloPOMP type=sample]:1.4):0.5);"; t0=0.0, time=2.5)
         @test t_in.n_inline == 1
-        ll_in_s = mascot_mgp_surrogate_loglik(lbdp_m, t_in, [5.0], (λ=1.5, μ=0.8, ψ=0.5, χ=0.2); include_sampling=true)
-        ll_in_ns = mascot_mgp_surrogate_loglik(lbdp_m, t_in, [5.0], (λ=1.5, μ=0.8, ψ=0.5, χ=0.2); include_sampling=false)
+        ll_in_s = sc_mgp_surrogate_loglik(lbdp_m, t_in, [5.0], (λ=1.5, μ=0.8, ψ=0.5, χ=0.2); include_sampling=true)
+        ll_in_ns = sc_mgp_surrogate_loglik(lbdp_m, t_in, [5.0], (λ=1.5, μ=0.8, ψ=0.5, χ=0.2); include_sampling=false)
         @test isfinite(ll_in_s) && isfinite(ll_in_ns)
     end
 
@@ -217,7 +217,7 @@ end
         @test t_10k.n_terminal > 80 && t_10k.n_roots > 1
         u0_10k = (S=9900.0, E=40.0, I=60.0, R=0.0)
         fix_10k = (ω=0.0, ψ=0.0, χ=0.008, pop=10000.0)
-        da_fn = build_mascot_da_surrogate(seir_m, t_10k, u0_10k, fix_10k, [:β, :σ, :γ];
+        da_fn = build_sc_da_surrogate(seir_m, t_10k, u0_10k, fix_10k, [:β, :σ, :γ];
                                           include_sampling=true, n_grid=129)
         x_true = log.([0.85, 0.40, 0.25])
         # Warmup
@@ -232,7 +232,7 @@ end
             @assert isfinite(v)
         end
         med_ms = median(times_ms)
-        @info "mascot_mgp_surrogate_loglik 120-tip multi-founder SEIR median runtime" med_ms
+        @info "sc_mgp_surrogate_loglik 120-tip multi-founder SEIR median runtime" med_ms
         @test med_ms < 2.0
 
         # Thread-safety check
@@ -257,7 +257,7 @@ end
         prior_broad = θ -> logpdf(LogNormal(log(0.70), 0.7), θ[1]) +
                            logpdf(LogNormal(log(0.55), 0.7), θ[2]) +
                            logpdf(LogNormal(log(0.20), 0.7), θ[3])
-        lap = mascot_mgp_laplace_fit(seir_m, t_10k, u0_10k, fix_10k, [:β, :σ, :γ],
+        lap = sc_mgp_laplace_fit(seir_m, t_10k, u0_10k, fix_10k, [:β, :σ, :γ],
                                      [0.80, 0.45, 0.25], prior_broad; include_sampling=true)
         @test all(isfinite, lap.init_vals) && all(>(0.0), lap.init_vals)
         @test isposdef(Symmetric(lap.laplace_cov)) && isposdef(Symmetric(lap.proposal_cov))
@@ -278,7 +278,7 @@ end
         @test !isnothing(t_s1)
         u0_s1 = (S=9999.0, E=0.0, I=1.0, R=0.0)
         fix_s1 = (ω=0.0, ψ=0.0, χ=0.015, pop=10000.0)
-        da_s1 = build_mascot_da_surrogate(seir_m, t_s1, u0_s1, fix_s1, [:β, :σ, :γ];
+        da_s1 = build_sc_da_surrogate(seir_m, t_s1, u0_s1, fix_s1, [:β, :σ, :γ];
                                           include_sampling=true, n_grid=129)
         β_grid_s1 = [0.55, 0.75, 0.95, 1.15, 1.40]
         ll_s1 = [da_s1(log.([b, 0.40, 0.25])) for b in β_grid_s1]
@@ -310,7 +310,7 @@ end
         # asymmetric Student-t proposal (mean shifted by +0.25 in log-space!) to stress-test exact
         # Christen & Fox Stage-1/Stage-2 detailed balance and Hastings-ratio cancellation!
         da_shifted = x -> lbdp_exact(t_tr; λ=exp(x[1]), μ=1.15, ψ=0.5, χ=0.2, n0=5)[1]
-        da_mascot = build_mascot_da_surrogate(lbdp_m, t_tr, [5.0], (μ=0.8, ψ=0.5, χ=0.2), [:λ];
+        da_sc = build_sc_da_surrogate(lbdp_m, t_tr, [5.0], (μ=0.8, ψ=0.5, χ=0.2), [:λ];
                                               include_sampling=true, n_grid=65)
         ind_mean_shifted = [ex_log_mean + 0.25]
         ind_cov_shifted = fill(1.6 * ex_log_var, 1, 1)
@@ -320,7 +320,7 @@ end
             ("DA_RW_t10_rho0",     0.0,  da_shifted, 1.0, 0.0, nothing,          nothing),
             ("DA_RW_t08_rho0",     0.0,  da_shifted, 0.8, 0.0, nothing,          nothing),
             ("DA_RW_t10_rho95",    0.95, da_shifted, 1.0, 0.0, nothing,          nothing),
-            ("DA_MASCOT_RW_rho0",  0.0,  da_mascot,  0.8, 0.0, nothing,          nothing),
+            ("DA_SC_RW_rho0",  0.0,  da_sc,  0.8, 0.0, nothing,          nothing),
             ("Indep_NoDA_t_shift", 0.0,  nothing,    1.0, 1.0, ind_mean_shifted, ind_cov_shifted),
             ("DA_MixT_t10_rho0",   0.0,  da_shifted, 1.0, 0.5, ind_mean_shifted, ind_cov_shifted),
             ("DA_IndepT_t08_rho0", 0.0,  da_shifted, 0.8, 1.0, ind_mean_shifted, ind_cov_shifted),
@@ -372,7 +372,7 @@ end
         prior_s = θ -> logpdf(LogNormal(log(0.70), 0.7), θ[1]) +
                        logpdf(LogNormal(log(0.55), 0.7), θ[2]) +
                        logpdf(LogNormal(log(0.20), 0.7), θ[3])
-        da_s = build_mascot_da_surrogate(seir_m, t_seir, u0_s, fix_s, [:β, :σ, :γ]; include_sampling=true)
+        da_s = build_sc_da_surrogate(seir_m, t_seir, u0_s, fix_s, [:β, :σ, :γ]; include_sampling=true)
 
         res_std = run_cpm_pmmh(
             seir_m, t_seir, u0_s, fix_s, [:β, :σ, :γ], [0.85, 0.40, 0.25], prior_s;

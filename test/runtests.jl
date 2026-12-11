@@ -312,36 +312,36 @@ include("coalescent_symbolics.jl")
             @test isapprox(ens_par.root_probs[d], ens_ser.root_probs[d]; atol=1e-10)
         end
 
-        # Exact adaptive :MASCOT ODE (Müller et al. 2018 Eq. 2), xF-independence, and ForwardDiff gradient
-        ll_mascot_tfgy = colik(bdt2, th_contrast, dm_isl; t0=-10.0, res=10, likelihood=:MASCOT)
-        ll_mascot_direct = mascot_colik(bdt2, [0.5, 50.0], [0.0 0.1; 0.05 0.0])
-        @test isfinite(ll_mascot_tfgy) && isfinite(ll_mascot_direct)
-        @test abs(ll_mascot_tfgy - ll_mascot_direct) < 1e-6
+        # Exact adaptive :SC ODE (Müller et al. 2018 Eq. 2), xF-independence, and ForwardDiff gradient
+        ll_sc_tfgy = colik(bdt2, th_contrast, dm_isl; t0=-10.0, res=10, likelihood=:SC)
+        ll_sc_direct = sc_colik(bdt2, [0.5, 50.0], [0.0 0.1; 0.05 0.0])
+        @test isfinite(ll_sc_tfgy) && isfinite(ll_sc_direct)
+        @test abs(ll_sc_tfgy - ll_sc_direct) < 1e-6
         dm_isl_xf1 = gen_island_model(["Y1", "Y2"]; xF=1.0)
         dm_isl_xf7 = gen_island_model(["Y1", "Y2"]; xF=1e7)
-        @test abs(colik(bdt2, th_contrast, dm_isl_xf1; t0=-10.0, res=10, likelihood=:MASCOT) - ll_mascot_direct) < 1e-6
-        @test abs(colik(bdt2, th_contrast, dm_isl_xf7; t0=-10.0, res=10, likelihood=:MASCOT) - ll_mascot_direct) < 1e-6
+        @test abs(colik(bdt2, th_contrast, dm_isl_xf1; t0=-10.0, res=10, likelihood=:SC) - ll_sc_direct) < 1e-6
+        @test abs(colik(bdt2, th_contrast, dm_isl_xf7; t0=-10.0, res=10, likelihood=:SC) - ll_sc_direct) < 1e-6
 
-        # Verify ForwardDiff.gradient through mascot_colik matches central finite differences
-        function _mascot_obj_ad(lp)
+        # Verify ForwardDiff.gradient through sc_colik matches central finite differences
+        function _sc_obj_ad(lp)
             Ne_v = [exp(lp[1]), exp(lp[2])]
             mb = [zero(lp[1]) exp(lp[3]); exp(lp[4]) zero(lp[1])]
-            return mascot_colik(bdt2, Ne_v, mb; rtol=1e-7, atol=1e-9)
+            return sc_colik(bdt2, Ne_v, mb; rtol=1e-7, atol=1e-9)
         end
         lp_test = [log(0.8), log(25.0), log(0.12), log(0.06)]
-        g_ad_m = ForwardDiff.gradient(_mascot_obj_ad, lp_test)
+        g_ad_m = ForwardDiff.gradient(_sc_obj_ad, lp_test)
         g_fd_m = zeros(4)
         for i in 1:4
             xp = copy(lp_test); xp[i] += 1e-5
             xm = copy(lp_test); xm[i] -= 1e-5
-            g_fd_m[i] = (_mascot_obj_ad(xp) - _mascot_obj_ad(xm)) / 2e-5
+            g_fd_m[i] = (_sc_obj_ad(xp) - _sc_obj_ad(xm)) / 2e-5
         end
         @test all(isfinite, g_ad_m)
         @test maximum(abs.(g_ad_m .- g_fd_m)) < 1e-4
 
         # Coalescent-conditioned ace + Van Loan CTMC branch jumps vs uniformisation stochastic mapping
         tfgy_m = dm_isl(th_contrast, nothing, -10.0, bdt2.maxSampleTime; res=20)
-        bdt_ace_m = ace(bdt2, tfgy_m; likelihood=:MASCOT, conditioned=true)
+        bdt_ace_m = ace(bdt2, tfgy_m; likelihood=:SC, conditioned=true)
         @test length(bdt_ace_m.edge_joints) == size(bdt2.tree.edge, 1)
         @test all(isapprox.(sum(bdt_ace_m.acestates; dims=1), 1.0; atol=1e-6))
         J_vl = expected_branch_jumps(bdt_ace_m, tfgy_m; direction=:backward)
@@ -349,12 +349,12 @@ include("coalescent_symbolics.jl")
         @test all(isfinite, J_vl) && all(>=(0.0), J_vl)
         @test isapprox(sum(smap.mean), sum(J_vl); rtol=0.10)
 
-        # Piecewise-constant Skyline GMRF island model (with exact :MASCOT ODE + ForwardDiff)
+        # Piecewise-constant Skyline GMRF island model (with exact :SC ODE + ForwardDiff)
         dm_sky_const = gen_skyline_island_model(["Y1", "Y2"], 3; rate_mode=:backward)
-        ll_sky_eq = colik(bdt2, th_contrast, dm_sky_const; t0=-10.0, res=30, likelihood=:MASCOT)
-        @test abs(ll_sky_eq - ll_mascot_direct) < 1e-5
+        ll_sky_eq = colik(bdt2, th_contrast, dm_sky_const; t0=-10.0, res=30, likelihood=:SC)
+        @test abs(ll_sky_eq - ll_sc_direct) < 1e-5
         fit_sky = skyline_island_ml(
-            t2; n_epochs=3, likelihood=:MASCOT, rate_mode=:forward,
+            t2; n_epochs=3, likelihood=:SC, rate_mode=:forward,
             prior=(log_ne_mean=1.0, log_ne_sd=2.0, gmrf_sd=0.5, log_rate_mean=-2.3, log_rate_sd=1.25),
             maxiters=60, use_autodiff=true, jump_method=:vanloan
         )
@@ -364,16 +364,16 @@ include("coalescent_symbolics.jl")
         @test isapprox(sum(fit_sky.root_probs), 1.0; atol=1e-6)
         @test all(isfinite, fit_sky.expected_jumps)
 
-        # Combined :MASCOT + ForwardDiff + Van Loan + Rubin-pooled ensemble
-        ens_mascot = ensemble_island_coalescent(
+        # Combined :SC + ForwardDiff + Van Loan + Rubin-pooled ensemble
+        ens_sc = ensemble_island_coalescent(
             trees_ens; parallel=true, compute_laplace=true,
-            rate_mode=:forward, prior=prior_map, likelihood=:MASCOT,
+            rate_mode=:forward, prior=prior_map, likelihood=:SC,
             optimizer=:lbfgs, maxiters=80, jump_method=:vanloan
         )
-        @test ens_mascot isa IslandEnsembleFit
-        @test all(isfinite, ens_mascot.summary.estimate)
-        @test all(r -> r.ci_lower < r.estimate < r.ci_upper, eachrow(ens_mascot.summary))
-        @test isapprox(sum(values(ens_mascot.root_probs)), 1.0; atol=1e-9)
+        @test ens_sc isa IslandEnsembleFit
+        @test all(isfinite, ens_sc.summary.estimate)
+        @test all(r -> r.ci_lower < r.estimate < r.ci_upper, eachrow(ens_sc.summary))
+        @test isapprox(sum(values(ens_sc.root_probs)), 1.0; atol=1e-9)
     end
 
     @testset "6. Reference Data Verification" begin
@@ -433,8 +433,8 @@ include("coalescent_symbolics.jl")
     include("glct_and_ad_tips.jl")
     include("moments_and_pde.jl")
     include("stochastic_pf.jl")
-    include("mascot_bridge_guide.jl")
-    include("mascot_da_proposal.jl")
+    include("sc_bridge_guide.jl")
+    include("sc_da_proposal.jl")
     include("tree_dating_and_zoonosis.jl")
 
 end

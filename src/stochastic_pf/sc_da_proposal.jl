@@ -1,9 +1,9 @@
 """
-    mascot_da_proposal.jl
+    sc_da_proposal.jl
 
-Fast, model-agnostic deterministic `MASCOT` structured coalescent + sequential
-sampling-rate surrogate (`mascot_mgp_surrogate_loglik`) and closure builders
-(`build_mascot_da_surrogate`, `mascot_mgp_laplace_fit`) for outer parameter-level
+Fast, model-agnostic deterministic Volz (2012) marginal structured coalescent (`SC`) structured coalescent + sequential
+sampling-rate surrogate (`sc_mgp_surrogate_loglik`) and closure builders
+(`build_sc_da_surrogate`, `sc_mgp_laplace_fit`) for outer parameter-level
 Delayed-Acceptance PMMH / CPM-PMMH (`run_cpm_pmmh`).
 
 Key features:
@@ -11,7 +11,7 @@ Key features:
   from any compiled `StochasticPhyloModel` (`Catalyst.ReactionSystem`), supporting
   arbitrary `m >= 1` infected stages, same-stage and cross-stage transmission,
   migration/progression, destructive sampling outflow, and `SkylineSchedule`.
-- Backward `MASCOT` (Müller et al. 2018 Eq. 2) marginal lineage-state integration
+- Backward Volz (2012) marginal structured coalescent (`SC`) (Müller et al. 2018 Eq. 2) marginal lineage-state integration
   along any `MGPTree` (both single-root trees and multi-root forests, with
   terminal and inline sampled ancestors) using unconditionally positive,
   simplex-preserving 2nd-order Strang splitting with closed-form 2×2 matrix
@@ -21,11 +21,11 @@ Key features:
 """
 
 """
-    MascotSurrogateWorkspace
+    SCSurrogateWorkspace
 
-Pre-allocated zero-allocation workspace for [`mascot_mgp_surrogate_loglik`](@ref).
+Pre-allocated zero-allocation workspace for [`sc_mgp_surrogate_loglik`](@ref).
 """
-mutable struct MascotSurrogateWorkspace
+mutable struct SCSurrogateWorkspace
     m::Int
     n_sp::Int
     n_grid::Int
@@ -43,7 +43,7 @@ mutable struct MascotSurrogateWorkspace
     k4_x::Vector{Float64}
     u_tmp::Vector{Float64}
     u_mid::Vector{Float64}
-    # Backward MASCOT lineage state & scratch
+    # Backward SC lineage state & scratch
     P::Matrix{Float64}           # m x max_slots
     F_t::Matrix{Float64}         # m x m
     G_t::Matrix{Float64}         # m x m
@@ -63,12 +63,12 @@ mutable struct MascotSurrogateWorkspace
     w_buf::Vector{Float64}       # m
 end
 
-function MascotSurrogateWorkspace(model::StochasticPhyloModel, max_slots::Int; n_grid::Int=129)
+function SCSurrogateWorkspace(model::StochasticPhyloModel, max_slots::Int; n_grid::Int=129)
     m = model.n_demes
     n_sp = model.n_species
     ms = max(1, max_slots)
     ng = max(3, n_grid)
-    return MascotSurrogateWorkspace(
+    return SCSurrogateWorkspace(
         m, n_sp, ng, ms,
         zeros(Float64, ng),
         zeros(Float64, n_sp, ng),
@@ -87,8 +87,8 @@ function MascotSurrogateWorkspace(model::StochasticPhyloModel, max_slots::Int; n
     )
 end
 
-function MascotSurrogateWorkspace(model::StochasticPhyloModel, tree::MGPTree; n_grid::Int=129)
-    return MascotSurrogateWorkspace(model, tree.max_slots; n_grid=n_grid)
+function SCSurrogateWorkspace(model::StochasticPhyloModel, tree::MGPTree; n_grid::Int=129)
+    return SCSurrogateWorkspace(model, tree.max_slots; n_grid=n_grid)
 end
 
 @inline function _total_sampling_rate(
@@ -114,8 +114,8 @@ end
 end
 
 # Zero-allocation forward RK4 demographic ODE + 4th-order sampling integral + (F, G, Y) grid
-function _solve_mascot_demography!(
-    ws::MascotSurrogateWorkspace,
+function _solve_sc_demography!(
+    ws::SCSurrogateWorkspace,
     model::StochasticPhyloModel,
     u0::AbstractVector{Float64},
     pvec::Vector{Float64},
@@ -272,7 +272,7 @@ end
 
 # Zero-allocation linear interpolation of (F, G, Y) at time t from ws grid
 @inline function _interp_fgy!(
-    ws::MascotSurrogateWorkspace,
+    ws::SCSurrogateWorkspace,
     t::Float64,
     min_y::Float64,
 )
@@ -317,7 +317,7 @@ end
 end
 
 # Zero-allocation raw Y_k(t) interpolation (without min_y clamping, for sampling rate)
-@inline function _interp_Y_raw!(ws::MascotSurrogateWorkspace, t::Float64)
+@inline function _interp_Y_raw!(ws::SCSurrogateWorkspace, t::Float64)
     ng = ws.n_grid
     m = ws.m
     t0 = ws.t_grid[1]
@@ -440,8 +440,8 @@ end
     return nothing
 end
 
-@inline function _build_mascot_R!(
-    ws::MascotSurrogateWorkspace,
+@inline function _build_sc_R!(
+    ws::SCSurrogateWorkspace,
     finite_sample_F::Bool,
     use_A::Bool,
 )
@@ -514,9 +514,9 @@ end
     return nothing
 end
 
-# Integrate MASCOT backward over [t_lo, t_hi] (dt = t_hi - t_lo > 0) for active_slots
-function _propagate_mascot_interval!(
-    ws::MascotSurrogateWorkspace,
+# Integrate SC backward over [t_lo, t_hi] (dt = t_hi - t_lo > 0) for active_slots
+function _propagate_sc_interval!(
+    ws::SCSurrogateWorkspace,
     active_slots::Vector{Int},
     t_lo::Float64,
     t_hi::Float64,
@@ -555,7 +555,7 @@ function _propagate_mascot_interval!(
         return L_int
     end
 
-    # Multi-deme (m >= 2): Strang-split MASCOT ODE with midpoint coalescent check
+    # Multi-deme (m >= 2): Strang-split SC ODE with midpoint coalescent check
     t_mid0 = 0.5 * (t_lo + t_hi)
     _interp_fgy!(ws, t_mid0, min_y)
     # Estimate max coalescent rate scale to choose adaptive substeps
@@ -610,7 +610,7 @@ function _propagate_mascot_interval!(
                 A[k] += P[k, sl]
             end
         end
-        _build_mascot_R!(ws, use_fin, true)
+        _build_sc_R!(ws, use_fin, true)
         _exp_col_generator!(ws.M_half, ws.R, half_dh, m, ws.M_tmp1, ws.M_tmp2)
 
         # 1. Half migration/transmission step
@@ -668,7 +668,7 @@ function _propagate_mascot_interval!(
                 for sl in active_slots, k in 1:m
                     A[k] += P[k, sl]
                 end
-                _build_mascot_R!(ws, true, true)
+                _build_sc_R!(ws, true, true)
                 _exp_col_generator!(ws.M_half, ws.R, half_dh, m, ws.M_tmp1, ws.M_tmp2)
             end
         end
@@ -680,8 +680,8 @@ function _propagate_mascot_interval!(
 end
 
 # Coalescent merge of two child slots (c1, c2) into parent slot (par) at time t
-@inline function _mascot_coalesce_pair!(
-    ws::MascotSurrogateWorkspace,
+@inline function _sc_coalesce_pair!(
+    ws::SCSurrogateWorkspace,
     c1::Int,
     c2::Int,
     par::Int,
@@ -735,12 +735,12 @@ end
 end
 
 """
-    mascot_mgp_surrogate_loglik(model::StochasticPhyloModel, tree::MGPTree, u0, pvec;
+    sc_mgp_surrogate_loglik(model::StochasticPhyloModel, tree::MGPTree, u0, pvec;
                                 include_sampling=true, n_grid=129,
                                 finite_sample_F=true, min_y=1e-6,
                                 skyline=nothing, workspace=nothing) -> Float64
 
-Fast, model-agnostic deterministic `MASCOT` structured coalescent + optional
+Fast, model-agnostic deterministic Volz (2012) marginal structured coalescent (`SC`) structured coalescent + optional
 sequential sampling-rate surrogate log-likelihood evaluated directly on any
 `StochasticPhyloModel` and `MGPTree` (single-root trees or multi-root forests,
 with terminal and inline sampled ancestors, and arbitrary `m >= 1` infected stages).
@@ -756,7 +756,7 @@ while initializing each terminal tip's backward stage distribution to the
 normalized conditional weights `p_b(t_i) ∝ (ψ_k + χ_k) X_k(t_i)` (so tip stage
 weights are never double-counted).
 """
-function mascot_mgp_surrogate_loglik(
+function sc_mgp_surrogate_loglik(
     model::StochasticPhyloModel,
     tree::MGPTree,
     u0,
@@ -766,7 +766,7 @@ function mascot_mgp_surrogate_loglik(
     finite_sample_F::Bool=true,
     min_y::Float64=1e-6,
     skyline::Union{Nothing, SkylineSchedule}=nothing,
-    workspace::Union{Nothing, MascotSurrogateWorkspace}=nothing,
+    workspace::Union{Nothing, SCSurrogateWorkspace}=nothing,
 )::Float64
     u0_f = u0 isa Vector{Float64} ? u0 : (u0 isa AbstractVector ? Float64.(u0) : pack_state(model, u0))
     pv_f = pvec isa Vector{Float64} ? pvec : (pvec isa AbstractVector ? Float64.(pvec) : pack_params(model, pvec))
@@ -774,12 +774,12 @@ function mascot_mgp_surrogate_loglik(
     ws = if isnothing(workspace) || workspace.m != model.n_demes ||
             workspace.n_sp != model.n_species || workspace.n_grid != n_grid ||
             workspace.max_slots < tree.max_slots
-        MascotSurrogateWorkspace(model, tree.max_slots; n_grid=n_grid)
+        SCSurrogateWorkspace(model, tree.max_slots; n_grid=n_grid)
     else
         workspace
     end
 
-    ok, Λ_samp = _solve_mascot_demography!(ws, model, u0_f, pv_f, tree.t0, tree.tf; skyline=skyline)
+    ok, Λ_samp = _solve_sc_demography!(ws, model, u0_f, pv_f, tree.t0, tree.tf; skyline=skyline)
     ok || return -Inf
 
     m = model.n_demes
@@ -796,7 +796,7 @@ function mascot_mgp_surrogate_loglik(
         ev = tree.events[idx]
         dt = ev.tend - ev.tbeg
         if dt > 0.0 && !isempty(ev.active_slots)
-            L_int = _propagate_mascot_interval!(ws, ev.active_slots, ev.tbeg, ev.tend, finite_sample_F, min_y)
+            L_int = _propagate_sc_interval!(ws, ev.active_slots, ev.tbeg, ev.tend, finite_sample_F, min_y)
             isfinite(L_int) || return -Inf
             ll_coal -= L_int
         end
@@ -887,13 +887,13 @@ function mascot_mgp_surrogate_loglik(
         elseif ev_type == MGP_BRANCH
             c1 = ev.child_slots[1]
             c2 = ev.child_slots[2]
-            inc = _mascot_coalesce_pair!(ws, c1, c2, ev.par_slot, ev.tbeg, ev.deme_hint, min_y)
+            inc = _sc_coalesce_pair!(ws, c1, c2, ev.par_slot, ev.tbeg, ev.deme_hint, min_y)
             isfinite(inc) || return -Inf
             ll_coal += inc
         elseif ev_type == MGP_ROOT
             if length(ev.child_slots) == 2
                 # Bifurcating root without stem
-                inc = _mascot_coalesce_pair!(ws, ev.child_slots[1], ev.child_slots[2], 0, ev.tbeg, ev.deme_hint, min_y)
+                inc = _sc_coalesce_pair!(ws, ev.child_slots[1], ev.child_slots[2], 0, ev.tbeg, ev.deme_hint, min_y)
                 isfinite(inc) || return -Inf
                 ll_coal += inc
             elseif ev.deme_hint > 0 && ev.deme_hint <= m && !isempty(ev.child_slots)
@@ -908,7 +908,7 @@ function mascot_mgp_surrogate_loglik(
     return isfinite(tot) ? tot : -Inf
 end
 
-function mascot_mgp_surrogate_loglik(
+function sc_mgp_surrogate_loglik(
     model::StochasticPhyloModel,
     tree::PhyloTree,
     u0,
@@ -917,11 +917,11 @@ function mascot_mgp_surrogate_loglik(
     tf::Union{Nothing, Real}=nothing,
     kwargs...,
 )::Float64
-    return mascot_mgp_surrogate_loglik(model, mgp_tree(tree; t0=t0, tf=tf), u0, pvec; kwargs...)
+    return sc_mgp_surrogate_loglik(model, mgp_tree(tree; t0=t0, tf=tf), u0, pvec; kwargs...)
 end
 
 """
-    build_mascot_da_surrogate(model::StochasticPhyloModel, tree, u0, fixed_params,
+    build_sc_da_surrogate(model::StochasticPhyloModel, tree, u0, fixed_params,
                               infer_params; include_sampling=true, n_grid=129,
                               finite_sample_F=true, min_y=1e-6,
                               skyline=nothing, skyline_infer_params=...,
@@ -929,10 +929,10 @@ end
                               infer_t0=false, t0_ref=nothing) -> Function
 
 Build a fast, thread-safe, pre-allocated closure `θlog -> Float64` evaluating
-[`mascot_mgp_surrogate_loglik`](@ref) in unconstrained log-parameter space, ready
+[`sc_mgp_surrogate_loglik`](@ref) in unconstrained log-parameter space, ready
 to plug directly into `run_cpm_pmmh(...; da_loglik=...)`.
 """
-function build_mascot_da_surrogate(
+function build_sc_da_surrogate(
     model::StochasticPhyloModel,
     tree::MGPTree,
     u0,
@@ -996,7 +996,7 @@ function build_mascot_da_surrogate(
 
     # Per-thread pre-allocated buffers for zero-allocation AND thread-safe multi-chain evaluation
     n_slots = max(1, Threads.maxthreadid())
-    ws_pool = [MascotSurrogateWorkspace(model, tree.max_slots; n_grid=n_grid) for _ in 1:n_slots]
+    ws_pool = [SCSurrogateWorkspace(model, tree.max_slots; n_grid=n_grid) for _ in 1:n_slots]
     pv_pool = [copy(base_pv) for _ in 1:n_slots]
     u0_pool = [copy(u0_f) for _ in 1:n_slots]
     sk_pool = isnothing(skyline) ? nothing :
@@ -1010,7 +1010,7 @@ function build_mascot_da_surrogate(
         if tid > length(ws_pool)
             lock(pool_lock) do
                 while length(ws_pool) < tid
-                    push!(ws_pool, MascotSurrogateWorkspace(model, tree.max_slots; n_grid=n_grid))
+                    push!(ws_pool, SCSurrogateWorkspace(model, tree.max_slots; n_grid=n_grid))
                     push!(pv_pool, copy(base_pv))
                     push!(u0_pool, copy(u0_f))
                     if !isnothing(sk_pool)
@@ -1078,7 +1078,7 @@ function build_mascot_da_surrogate(
             tree
         end
 
-        return mascot_mgp_surrogate_loglik(
+        return sc_mgp_surrogate_loglik(
             model, tree_use, u0_buf, pv_buf;
             include_sampling=include_sampling,
             n_grid=n_grid,
@@ -1092,7 +1092,7 @@ function build_mascot_da_surrogate(
     return _surrogate_ll
 end
 
-function build_mascot_da_surrogate(
+function build_sc_da_surrogate(
     model::StochasticPhyloModel,
     tree::PhyloTree,
     u0,
@@ -1102,28 +1102,28 @@ function build_mascot_da_surrogate(
     tf::Union{Nothing, Real}=nothing,
     kwargs...,
 )
-    return build_mascot_da_surrogate(model, mgp_tree(tree; t0=t0, tf=tf), u0, fixed_params, infer_params; kwargs...)
+    return build_sc_da_surrogate(model, mgp_tree(tree; t0=t0, tf=tf), u0, fixed_params, infer_params; kwargs...)
 end
 
 """
-    mascot_mgp_laplace_fit(model::StochasticPhyloModel, tree::MGPTree, u0,
+    sc_mgp_laplace_fit(model::StochasticPhyloModel, tree::MGPTree, u0,
                            fixed_params, infer_params, init_vals, log_prior_fn;
                            include_sampling=true, n_grid=129, finite_sample_F=true,
                            min_y=1e-6, scale_factor=2.38, min_eig=1e-4,
                            cov_inflate=1.0, maxiters=200, fd_eps=1e-4,
                            kwargs...) -> NamedTuple
 
-Fast Laplace approximation to the deterministic `MASCOT` (+ sampling-rate)
+Fast Laplace approximation to the deterministic Volz (2012) marginal structured coalescent (`SC`) (+ sampling-rate)
 surrogate posterior in unconstrained log-parameter space on ANY `MGPTree`
 (single-root or multi-root forest).
 
 Returns `(init_vals, log_map, laplace_cov, proposal_cov, neg_hessian,
 logpost_map, converged, da_loglik)` ready to pass into `run_cpm_pmmh` for
-`MASCOT`-Laplace RW preconditioning (`proposal_cov`), independent/mixture
+Volz (2012) marginal structured coalescent (`SC`)-Laplace RW preconditioning (`proposal_cov`), independent/mixture
 Student-t proposals (`indep_prop_mean=fit.log_map`,
 `indep_prop_cov=fit.laplace_cov`), and Delayed Acceptance (`da_loglik=fit.da_loglik`).
 """
-function mascot_mgp_laplace_fit(
+function sc_mgp_laplace_fit(
     model::StochasticPhyloModel,
     tree::MGPTree,
     u0,
@@ -1142,7 +1142,7 @@ function mascot_mgp_laplace_fit(
     fd_eps::Float64=1e-4,
     kwargs...,
 )
-    da_ll = build_mascot_da_surrogate(
+    da_ll = build_sc_da_surrogate(
         model, tree, u0, fixed_params, infer_params;
         include_sampling=include_sampling, n_grid=n_grid,
         finite_sample_F=finite_sample_F, min_y=min_y, kwargs...,
@@ -1236,7 +1236,7 @@ function mascot_mgp_laplace_fit(
     )
 end
 
-function mascot_mgp_laplace_fit(
+function sc_mgp_laplace_fit(
     model::StochasticPhyloModel,
     tree::PhyloTree,
     u0,
@@ -1248,20 +1248,9 @@ function mascot_mgp_laplace_fit(
     tf::Union{Nothing, Real}=nothing,
     kwargs...,
 )
-    return mascot_mgp_laplace_fit(
+    return sc_mgp_laplace_fit(
         model, mgp_tree(tree; t0=t0, tf=tf), u0, fixed_params, infer_params, init_vals, log_prior_fn;
         kwargs...,
     )
 end
 
-"""Primary alias for [`MascotSurrogateWorkspace`](@ref) (Volz 2012 structured-coalescent surrogate workspace)."""
-const SCSurrogateWorkspace = MascotSurrogateWorkspace
-
-"""Primary alias for [`mascot_mgp_surrogate_loglik`](@ref) (Volz 2012 deterministic structured-coalescent + sampling surrogate log-likelihood)."""
-const sc_mgp_surrogate_loglik = mascot_mgp_surrogate_loglik
-
-"""Primary alias for [`build_mascot_da_surrogate`](@ref) (build Volz 2012 structured-coalescent delayed-acceptance surrogate)."""
-const build_sc_da_surrogate = build_mascot_da_surrogate
-
-"""Primary alias for [`mascot_mgp_laplace_fit`](@ref) (Laplace approximation around Volz 2012 structured-coalescent surrogate MAP)."""
-const sc_mgp_laplace_fit = mascot_mgp_laplace_fit

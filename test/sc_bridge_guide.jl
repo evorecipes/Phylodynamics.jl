@@ -1,4 +1,6 @@
-@testset "MascotBridgeGuide (MASCOT Lineage + HJB Riccati Diffusion Bridge)" begin
+using Random: AbstractRNG
+
+@testset "SCBridgeGuide (SC Lineage + HJB Riccati Diffusion Bridge)" begin
 
     mutable struct _MBTestNode
         id::Int
@@ -152,10 +154,10 @@
     @testset "1. Fast Construction, Normalization & Boundary Invariants" begin
         tr100, par100 = trees_seir[100]
         # Warmup then time
-        mg = build_mascot_bridge_guide(seir_m, tr100, u0_seir, par100; store_event_matrices=true)
+        mg = build_sc_bridge_guide(seir_m, tr100, u0_seir, par100; store_event_matrices=true)
         t_ms = median([begin
             t0 = time_ns()
-            build_mascot_bridge_guide(seir_m, tr100, u0_seir, par100)
+            build_sc_bridge_guide(seir_m, tr100, u0_seir, par100)
             (time_ns() - t0) / 1e6
         end for _ in 1:7])
         @test t_ms < 5.0
@@ -200,15 +202,15 @@
             end
         end
 
-        # Interop helpers: mascot_to_fsmarkov_guide and eval_mascot_relhaz
-        fsg = mascot_to_fsmarkov_guide(mg, seir_m, par100)
+        # Interop helpers: sc_to_fsmarkov_guide and eval_sc_relhaz
+        fsg = sc_to_fsmarkov_guide(mg, seir_m, par100)
         @test fsg isa FSMarkovGuide
         @test length(fsg.present) == mg.n_ev
         @test length(fsg.target) == mg.n_ev
         ev_nonempty = findfirst(e -> !isempty(e.active_slots) && e.tend > e.tbeg, tr100.events)
         @test !isnothing(ev_nonempty)
         ev = tr100.events[ev_nonempty]
-        rh = eval_mascot_relhaz(mg, ev_nonempty, 0.5 * (ev.tbeg + ev.tend), ev.tbeg, ev.tend, 1, 1, 2)
+        rh = eval_sc_relhaz(mg, ev_nonempty, 0.5 * (ev.tbeg + ev.tend), ev.tbeg, ev.tend, 1, 1, 2)
         @test isfinite(rh) && rh > 0.0
     end
 
@@ -217,12 +219,12 @@
         Np = 128
         for tgt in (25, 100)
             tr, par = trees_seir[tgt]
-            mg_lin = build_mascot_bridge_guide(seir_m, tr, u0_seir, par;
+            mg_lin = build_sc_bridge_guide(seir_m, tr, u0_seir, par;
                                                bridge_mode=:none, use_lineage_twist=true)
-            mg_ric_nodem = build_mascot_bridge_guide(seir_m, tr, u0_seir, par;
+            mg_ric_nodem = build_sc_bridge_guide(seir_m, tr, u0_seir, par;
                                                      bridge_mode=:riccati, bridge_strength=0.6,
                                                      use_lineage_twist=true, use_dem_twist=false)
-            mg_ric_full = build_mascot_bridge_guide(seir_m, tr, u0_seir, par;
+            mg_ric_full = build_sc_bridge_guide(seir_m, tr, u0_seir, par;
                                                     bridge_mode=:riccati, bridge_strength=0.6,
                                                     use_lineage_twist=true, use_dem_twist=true)
 
@@ -232,17 +234,17 @@
                         for k in 1:n_reps]
             lls_lin = [run_rb_pf(seir_m, tr, u0_seir, par; Np=Np, mode=:hybrid,
                                  hybrid_threshold=25.0, twist_strength=0.0, dt_max=0.25,
-                                 resample_threshold=1.0, mascot_guide=mg_lin,
+                                 resample_threshold=1.0, sc_guide=mg_lin,
                                  rng=StableRNG(20_000 + tgt * 100 + k)).loglik
                        for k in 1:n_reps]
             lls_nodem = [run_rb_pf(seir_m, tr, u0_seir, par; Np=Np, mode=:hybrid,
                                    hybrid_threshold=25.0, twist_strength=0.0, dt_max=0.25,
-                                   resample_threshold=1.0, mascot_guide=mg_ric_nodem,
+                                   resample_threshold=1.0, sc_guide=mg_ric_nodem,
                                    rng=StableRNG(30_000 + tgt * 100 + k)).loglik
                          for k in 1:n_reps]
             lls_full = [run_rb_pf(seir_m, tr, u0_seir, par; Np=Np, mode=:hybrid,
                                   hybrid_threshold=25.0, twist_strength=0.0, dt_max=0.25,
-                                  resample_threshold=1.0, mascot_guide=mg_ric_full,
+                                  resample_threshold=1.0, sc_guide=mg_ric_full,
                                   rng=StableRNG(40_000 + tgt * 100 + k)).loglik
                         for k in 1:n_reps]
 
@@ -270,19 +272,19 @@
         χ_sir = 0.005; γ_sir = 0.258 - χ_sir
         tr_sir = _mb_sim_sir(; β=0.55, γ=γ_sir, χ=χ_sir, S0=9900, I0=100, R0=0, tf=18.0, rng=StableRNG(70_301))
         par_sir = (β=0.55, γ=γ_sir, ω=0.0, ψ=0.0, χ=χ_sir, pop=10000.0)
-        mg_sir = build_mascot_bridge_guide(sir_m, tr_sir, u0_sir, par_sir;
+        mg_sir = build_sc_bridge_guide(sir_m, tr_sir, u0_sir, par_sir;
                                            bridge_mode=:riccati, bridge_strength=0.6,
                                            use_lineage_twist=false, use_dem_twist=true)
         lls_b = [run_rb_pf(sir_m, tr_sir, u0_sir, par_sir; Np=128, mode=:hybrid,
                            dt_max=0.25, resample_threshold=1.0, rng=StableRNG(51_000 + k)).loglik for k in 1:24]
         lls_g = [run_rb_pf(sir_m, tr_sir, u0_sir, par_sir; Np=128, mode=:hybrid,
-                           dt_max=0.25, resample_threshold=1.0, mascot_guide=mg_sir,
+                           dt_max=0.25, resample_threshold=1.0, sc_guide=mg_sir,
                            rng=StableRNG(52_000 + k)).loglik for k in 1:24]
         @test all(isfinite, lls_b) && all(isfinite, lls_g)
         se_comb = sqrt((std(lls_b)^2 + std(lls_g)^2) / 24)
         @test abs(_mb_lme(lls_g) - _mb_lme(lls_b)) <= max(0.25, 4.0 * se_comb)
 
-        # 3-deme Catalyst model (exercises general m > 2 MASCOT RK2 path)
+        # 3-deme Catalyst model (exercises general m > 2 SC RK2 path)
         rn3 = @reaction_network SEIR3 begin
             β / pop, S + I --> E1 + I
             σ1, E1 --> E2
@@ -294,7 +296,7 @@
         tr25, _ = trees_seir[25]
         u0_3 = (S=9900.0, E1=20.0, E2=20.0, I=60.0, R=0.0)
         par_3 = (β=0.85, σ1=0.80, σ2=0.80, γ=0.2563, χ=0.0017, pop=10000.0)
-        mg3 = build_mascot_bridge_guide(m3, tr25, u0_3, par_3; store_event_matrices=true)
+        mg3 = build_sc_bridge_guide(m3, tr25, u0_3, par_3; store_event_matrices=true)
         @test mg3.m == 3
         for ev_i in 1:mg3.n_ev
             for c in axes(mg3.present[ev_i], 2)
@@ -302,37 +304,37 @@
             end
         end
         r3 = run_rb_pf(m3, tr25, u0_3, par_3; Np=64, mode=:hybrid, dt_max=0.25,
-                       mascot_guide=mg3, rng=StableRNG(9123))
+                       sc_guide=mg3, rng=StableRNG(9123))
         @test isfinite(r3.loglik) && r3.survival_rate > 0.9
     end
 
-    @testset "4. Thread-Count Determinism (parallel=true) with MascotBridgeGuide" begin
+    @testset "4. Thread-Count Determinism (parallel=true) with SCBridgeGuide" begin
         tr100, par100 = trees_seir[100]
-        mg = build_mascot_bridge_guide(seir_m, tr100, u0_seir, par100)
+        mg = build_sc_bridge_guide(seir_m, tr100, u0_seir, par100)
         r_par1 = run_rb_pf(seir_m, tr100, u0_seir, par100; Np=64, mode=:hybrid,
-                           dt_max=0.25, parallel=true, mascot_guide=mg, rng=StableRNG(777))
+                           dt_max=0.25, parallel=true, sc_guide=mg, rng=StableRNG(777))
         r_par2 = run_rb_pf(seir_m, tr100, u0_seir, par100; Np=64, mode=:hybrid,
-                           dt_max=0.25, parallel=true, mascot_guide=mg, rng=StableRNG(777))
+                           dt_max=0.25, parallel=true, sc_guide=mg, rng=StableRNG(777))
         @test isfinite(r_par1.loglik)
         @test r_par1.loglik == r_par2.loglik
     end
 
-    @testset "5. Combined MascotBridgeGuide + MASCOT DA-PMMH Integration" begin
+    @testset "5. Combined SCBridgeGuide + SC DA-PMMH Integration" begin
         tr100, par100 = trees_seir[100]
         fix_p = (ω=0.0, ψ=0.0, χ=par100.χ, pop=10000.0)
         ll_mb = StochasticPhyloLogLik(seir_m, tr100, u0_seir, fix_p, [:β, :σ, :γ];
                                       Np=32, mode=:hybrid, dt_max=0.25, n_cle_substeps=0,
-                                      use_mascot_bridge=true, rng=StableRNG(101))
+                                      use_sc_bridge=true, rng=StableRNG(101))
         val_mb = ll_mb(log.([par100.β, par100.σ, par100.γ]))
         @test isfinite(val_mb)
-        da_fn = build_mascot_da_surrogate(seir_m, tr100, u0_seir, fix_p, [:β, :σ, :γ];
+        da_fn = build_sc_da_surrogate(seir_m, tr100, u0_seir, fix_p, [:β, :σ, :γ];
                                           include_sampling=true)
         lp_fn(θ) = sum(logpdf.(LogNormal(0.0, 1.0), θ))
         res_combo = run_cpm_pmmh(seir_m, tr100, u0_seir, fix_p, [:β, :σ, :γ],
                                  [par100.β, par100.σ, par100.γ], lp_fn;
                                  n_iter=60, burnin=20, Np=16, ρ=0.0,
                                  mode=:hybrid, dt_max=0.25, n_cle_substeps=0,
-                                 use_mascot_bridge=true,
+                                 use_sc_bridge=true,
                                  da_loglik=da_fn, da_temper=0.85,
                                  proposal_sd=0.08, rng=StableRNG(202))
         @test all(isfinite, res_combo.logpost_trace)
