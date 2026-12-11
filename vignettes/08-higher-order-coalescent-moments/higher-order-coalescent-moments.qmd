@@ -1,0 +1,211 @@
+---
+title: "8. Higher-order coalescent moment closures, exact master equations, and synthetic likelihood"
+subtitle: "Phylodynamics.jl vignettes"
+author: "Simon D. W. Frost"
+date: today
+---
+
+## Overview
+
+In Vignette 3 we saw that first-order mean-field coalescent ODEs (`solve_coalescent_odes`) track average lineage and jump trajectories reasonably well, but they omit variance and covariance entirely and systematically overpredict late-time Sackin tree imbalance by roughly 15–20% because they approximate $\mathbb{E}[A(A-1)]$ by $\mathbb{E}[A]^2$.
+
+`Phylodynamics.jl` implements a complete hierarchy of **exact master equations** and **higher-order coalescent moment closures** for both single-deme and structured multi-deme epidemics:
+
+- **Exact finite-state master equations** (for ground-truth benchmarking): `exact_kingman_analytical`, `exact_sackin_mean_var`, `solve_exact_nlft_master`, `solve_exact_al_master`, `solve_exact_sackin_master`, and `solve_exact_2deme_alc_master`.
+- **Single-deme moment closures** (`solve_single_deme_moments`, `solve_single_deme_sackin_moments`, `estimate_tmrca_from_moments`): `MF1()`, `MF1Corr()`, `LNA()`, `NMC2()`, `Gamma2()`, `LN2()`, `NB2()`, and `NMC3()`, with optional `exact_root_switch` near the MRCA and heterochronous sampling pulses.
+- **Structured multi-deme closures** (`solve_structured_moments`): Supports arbitrary $m$-deme `TFGY` trajectories, selectable observable groups (`:lineages`, `:cherries`, `:branch_lengths`, `:external`, `:ext_branch_lengths`, `:jumps`, `:coalescences`, `:sackin`), `NB2()` and `NB2Simplex()`, heterochronous sampling, `marginal`, `newman_assortativity_moments`, `normalized_cherry_moments`, `normalized_sackin_moments`, multi-time covariance propagation (`multi_time_moments`, `multi_time_mahalanobis`), and `ForwardDiff`-differentiable **Gaussian synthetic likelihood** (`gaussian_synthetic_loglik`).
+
+## Single-deme moment closures vs. the exact Kingman master equation
+
+Let us compare `MF1()`, `LNA()`, `NMC2()`, `NB2()`, and `NMC3()` against the exact continuous-time master equation (`solve_exact_al_master` and `solve_exact_sackin_master`) on a $n = 25$-tip coalescent process with time-varying pairwise coalescent rate $\lambda(s) = 0.08 + 0.15 e^{-0.4 s}$:
+
+```{julia}
+using Phylodynamics
+using CairoMakie
+using DataFrames
+using ForwardDiff
+using LinearAlgebra
+using Printf
+using StableRNGs
+using Statistics
+
+n_tips = 25
+lambda_fn = s -> 0.08 + 0.15 * exp(-0.4 * s)
+sgrid = collect(range(0.0, 20.0; length = 161))
+
+# Exact finite-state master equations for (A, L) and Sackin index K
+ex_al = solve_exact_al_master(n_tips, lambda_fn, sgrid)
+ex_sk = solve_exact_sackin_master(n_tips, lambda_fn, sgrid)
+
+closures = [
+    ("MF1", MF1()),
+    ("LNA", LNA()),
+    ("NMC2", NMC2()),
+    ("NB2", NB2()),
+    ("NMC3", NMC3())
+]
+
+res_al = Dict(name => solve_single_deme_moments(n_tips, lambda_fn, sgrid; closure = c)
+              for (name, c) in closures)
+res_nb2_sw = solve_single_deme_moments(n_tips, lambda_fn, sgrid;
+    closure = NB2(), exact_root_switch = 4)
+
+# Compare Sackin index accuracy across LNA, NMC2, and NB2
+res_sk = Dict(name => solve_single_deme_sackin_moments(n_tips, lambda_fn, sgrid; closure = c)
+              for (name, c) in [("LNA", LNA()), ("NMC2", NMC2()), ("NB2", NB2())])
+
+rows = NamedTuple[]
+for (name, _) in closures
+    r = res_al[name]
+    tm = estimate_tmrca_from_moments(sgrid, r.A_mean, r.A_var)
+    push!(rows, (
+        Closure = name,
+        MaxErr_A_mean = round(maximum(abs.(r.A_mean .- ex_al.A_mean)); digits = 4),
+        MaxErr_A_sd = round(maximum(abs.(r.A_std .- ex_al.A_std)); digits = 4),
+        Terminal_B_mean = round(r.B_mean[end]; digits = 2),
+        Est_TMRCA = round(tm.tmrca_mean; digits = 2),
+        NegVar = get(r, :has_negative_variance, false)
+    ))
+end
+push!(rows, (
+    Closure = "NB2 + exact_root_switch=4",
+    MaxErr_A_mean = round(maximum(abs.(res_nb2_sw.A_mean .- ex_al.A_mean)); digits = 4),
+    MaxErr_A_sd = round(maximum(abs.(res_nb2_sw.A_std .- ex_al.A_std)); digits = 4),
+    Terminal_B_mean = round(res_nb2_sw.B_mean[end]; digits = 2),
+    Est_TMRCA = round(estimate_tmrca_from_moments(sgrid, res_nb2_sw.A_mean, res_nb2_sw.A_var).tmrca_mean; digits = 2),
+    NegVar = get(res_nb2_sw, :has_negative_variance, false)
+))
+DataFrame(rows)
+```
+
+Plotting the trajectories shows how `NB2()` and `NMC3()` closely match the exact lineage mean, lineage standard deviation, and cumulative Sackin imbalance:
+
+```{julia}
+fig = Figure(size = (1080, 360), fontsize = 12)
+
+ax1 = Axis(fig[1, 1]; title = "(A) Ancestral Lineages E[A(s)]",
+           xlabel = "Backward time s", ylabel = "Expected lineages")
+ax2 = Axis(fig[1, 2]; title = "(B) Lineage Std. Dev. SD[A(s)]",
+           xlabel = "Backward time s", ylabel = "Standard deviation")
+ax3 = Axis(fig[1, 3]; title = "(C) Cumulative Sackin Index E[K(s)] ± SD",
+           xlabel = "Backward time s", ylabel = "Sackin index K(s)")
+
+lines!(ax1, sgrid, ex_al.A_mean; color = :black, linewidth = 3.0, label = "Exact master")
+lines!(ax2, sgrid, ex_al.A_std;  color = :black, linewidth = 3.0, label = "Exact master")
+lines!(ax3, sgrid, ex_sk.K_mean; color = :black, linewidth = 3.0, label = "Exact master")
+band!(ax3, sgrid, ex_sk.K_mean .- ex_sk.K_std, ex_sk.K_mean .+ ex_sk.K_std; color = (:black, 0.12))
+
+styles = [("MF1", :gray55, :dot), ("LNA", :darkorange, :dashdot),
+          ("NMC2", :royalblue, :dash), ("NB2", :crimson, :solid)]
+for (name, col, ls) in styles
+    lines!(ax1, sgrid, res_al[name].A_mean; color = col, linestyle = ls, linewidth = 2.0, label = name)
+    name != "MF1" && lines!(ax2, sgrid, res_al[name].A_std; color = col, linestyle = ls, linewidth = 2.0, label = name)
+    if haskey(res_sk, name)
+        lines!(ax3, sgrid, res_sk[name].K_mean; color = col, linestyle = ls, linewidth = 2.0, label = name)
+    end
+end
+lines!(ax2, sgrid, res_nb2_sw.A_std; color = :seagreen, linestyle = :dash, linewidth = 2.2, label = "NB2 + root switch")
+
+axislegend(ax1; position = :rt, framevisible = false, labelsize = 9)
+axislegend(ax2; position = :rt, framevisible = false, labelsize = 9)
+axislegend(ax3; position = :rb, framevisible = false, labelsize = 9)
+fig
+```
+
+## Structured multi-deme moments and heterochronous sampling
+
+Now we apply `solve_structured_moments` to a two-deme epidemic `TFGY` trajectory (with `NB2()` closure and `save_jacobians = true`) using heterochronous sampling across two sampling waves, and extract marginals, cherry assortativity moments, and normalized Sackin moments:
+
+```{julia}
+# Build a two-deme epidemic TFGY with asymmetric migration and growing prevalence
+function make_two_deme_tfgy(beta_scale::Real; T_end::Float64 = 12.0, n_pts::Int = 121)
+    T = promote_type(Float64, typeof(beta_scale))
+    t_fwd = collect(range(0.0, T_end; length = n_pts))
+    times = reverse(t_fwd)
+    Fs = Vector{Matrix{T}}(undef, n_pts)
+    Gs = Vector{Matrix{T}}(undef, n_pts)
+    Ys = Vector{Vector{T}}(undef, n_pts)
+    Ds = [zeros(T, 2) for _ in 1:n_pts]
+    for (i, t) in enumerate(times)
+        y1 = T(25.0) * exp(T(0.18) * t) / (one(T) + T(0.015) * exp(T(0.18) * t))
+        y2 = T(10.0) * exp(T(0.22) * t) / (one(T) + T(0.025) * exp(T(0.22) * t))
+        Ys[i] = [y1, y2]
+        Fs[i] = [T(beta_scale) * T(0.35) * y1   T(0.06) * y1;
+                 T(0.02) * y2                    T(beta_scale) * T(0.40) * y2]
+        Gs[i] = [zero(T) T(0.03) * y1; T(0.01) * y2 zero(T)]
+    end
+    return TFGY(times, Fs, Gs, Ys, Ds, ["Deme1", "Deme2"])
+end
+
+tf_2d = make_two_deme_tfgy(1.0)
+res_2d = solve_structured_moments(
+    tf_2d, [25.0, 20.0];
+    states = (:lineages, :cherries, :branch_lengths, :jumps, :sackin),
+    closure = NB2(),
+    sample_times = [3.0],
+    sample_counts = [[10.0, 10.0]],
+    save_jacobians = true,
+    npoints = 121
+)
+
+m_term = marginal(res_2d, (:A_tot, :B_tot, :C_tot, :J_tot, :K))
+assort = newman_assortativity_moments(res_2d)
+ch_norm = normalized_cherry_moments(res_2d, 65)
+sk_norm = normalized_sackin_moments(res_2d, 65)
+
+DataFrame(
+    Observable = vcat(m_term.names, ["Newman_r", "Cherries_norm", "Sackin_norm"]),
+    Mean = round.(vcat(m_term.mean, [assort.r_mean[end], ch_norm.C_norm_mean[end], sk_norm.K_norm_mean[end]]); digits = 3),
+    SD = round.(vcat(m_term.sd, [assort.r_std[end], ch_norm.C_norm_std[end], sk_norm.K_norm_std[end]]); digits = 3)
+)
+```
+
+## Multi-time covariance and differentiable Gaussian synthetic likelihood
+
+Because `res_2d` was solved with `save_jacobians = true`, `multi_time_moments` computes the joint mean vector and cross-time covariance matrix across multiple backward horizons $s_1 < s_2 < s_3$, and `gaussian_synthetic_loglik` evaluates a `ForwardDiff`-differentiable synthetic log-likelihood for parameter inference without requiring a full tree likelihood:
+
+```{julia}
+s_obs = [2.0, 6.0, 10.0]
+mt = multi_time_moments(res_2d, (:lineages, :B_tot), s_obs)
+println("Multi-time observable dimension: ", length(mt.mean),
+        "  (min eigenvalue of joint Σ = ", round(minimum(eigvals(Symmetric(mt.cov))); sigdigits = 3), ")")
+
+# Use the true-parameter mean vector as a noiseless synthetic observation to inspect the likelihood surface
+obs_vec = copy(mt.mean)
+dist = multi_time_mahalanobis(obs_vec, res_2d, (:lineages, :B_tot), s_obs)
+println("Mahalanobis statistic at truth: ", round(dist.stat; digits = 6),
+        " (df = ", dist.df, ", p = ", round(dist.pvalue; digits = 3), ")")
+
+function synth_ll(scale)
+    tf_s = make_two_deme_tfgy(scale)
+    r_s = solve_structured_moments(
+        tf_s, [25.0, 20.0];
+        states = (:lineages, :branch_lengths),
+        closure = NB2(),
+        sample_times = [3.0],
+        sample_counts = [[10.0, 10.0]],
+        save_jacobians = true,
+        npoints = 81
+    )
+    return gaussian_synthetic_loglik(obs_vec, r_s, (:lineages, :B_tot); s = s_obs)
+end
+
+g_ad = ForwardDiff.derivative(synth_ll, 0.85)
+@printf("ForwardDiff d(synthetic log-lik)/d(scale) at 0.85 = %.4f\n", g_ad)
+
+scale_grid = collect(range(0.6, 1.5; length = 15))
+ll_vals = [synth_ll(sc) for sc in scale_grid]
+
+fig_sl = Figure(size = (680, 340), fontsize = 12)
+ax_sl = Axis(fig_sl[1, 1];
+    title = "Multi-Time Gaussian Synthetic Log-Likelihood Profile (NB2 Closure)",
+    xlabel = "Transmission scaling parameter",
+    ylabel = "Δ Synthetic log-likelihood"
+)
+lines!(ax_sl, scale_grid, ll_vals .- maximum(ll_vals); color = :royalblue, linewidth = 2.6)
+scatter!(ax_sl, scale_grid, ll_vals .- maximum(ll_vals); color = :royalblue, markersize = 7)
+vlines!(ax_sl, [1.0]; color = :black, linestyle = :dash, label = "True scale = 1.0")
+hlines!(ax_sl, [-1.92]; color = :gray50, linestyle = :dot, label = "95% threshold (-1.92)")
+axislegend(ax_sl; position = :lb, framevisible = false)
+fig_sl
+```

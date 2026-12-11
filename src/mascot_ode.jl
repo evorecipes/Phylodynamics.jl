@@ -572,13 +572,14 @@ function _dopri5_mascot_diag!(
 end
 
 """
-    solvePikMASCOT(tfgy::TFGY{T}, h0::Float64, h1::Float64, pik0::AbstractMatrix;
-                   rtol::Float64=1e-4, atol::Float64=1e-6, min_y::Float64=1e-6,
-                   record_kernels::Bool=false)
+    solvePikSC(tfgy::TFGY{T}, h0::Float64, h1::Float64, pik0::AbstractMatrix;
+               rtol::Float64=1e-4, atol::Float64=1e-6, min_y::Float64=1e-6,
+               record_kernels::Bool=false, finite_sample_F::Bool=false)
 
 Integrate lineage state probabilities `Pik` and cumulative coalescent hazard `L` over `[h0, h1]`
-using the exact Müller et al. (2018) Eq. 2 MASCOT structured coalescent ODE with an adaptive
-Dormand–Prince RK45 (5(4) FSAL) step-size controller and positivity/renormalisation projection.
+under the Volz (2012) marginal structured coalescent ODE (see also Müller et al. 2017, 2018) with
+an adaptive Dormand–Prince RK45 (5(4) FSAL) step-size controller and positivity/renormalisation
+projection. Also exported under the backwards-compatible alias `solvePikMASCOT`.
 
 Fully compatible with `ForwardDiff.Dual` (`T <: Real`) and exact `xF`-independence on equilibrium
 and skyline island models. When `record_kernels = true` (`T === Float64`), also returns per-lineage
@@ -872,14 +873,15 @@ function solvePikMASCOT(
 end
 
 """
-    mascot_colik(bdt::DatedTree, Ne::AbstractVector{<:Real}, m_back::AbstractMatrix{<:Real};
-                 rtol::Float64=1e-4, atol::Float64=1e-6, maxHeight::Float64=Inf,
-                 returnTree::Bool=false)
+    sc_colik(bdt::DatedTree, Ne::AbstractVector{<:Real}, m_back::AbstractMatrix{<:Real};
+             rtol::Float64=1e-4, atol::Float64=1e-6, maxHeight::Float64=Inf,
+             returnTree::Bool=false)
 
-Direct fast-path evaluation of the exact Müller et al. (2018) Eq. 2 MASCOT structured coalescent
-log-likelihood for a constant equilibrium island model with effective population sizes `Ne[k]`
-and backward-in-time migration rates `m_back[l, k]` (rate of a lineage moving backwards in time
+Direct fast-path evaluation of the Volz (2012) marginal structured coalescent log-likelihood
+for a constant equilibrium island model with effective population sizes `Ne[k]` and
+backward-in-time migration rates `m_back[l, k]` (rate of a lineage moving backwards in time
 from deme `l` to deme `k`, matching `theta["mu\$(l)\$(k)"]` in [`gen_island_model`](@ref)).
+Also exported under the backwards-compatible alias `mascot_colik`.
 
 Bypasses `TFGY` construction and the `xF` scaling parameter altogether, preallocating Dormand–Prince
 RK45 work buffers once across the entire tree, and supports `ForwardDiff.Dual` inputs seamlessly.
@@ -1077,3 +1079,9 @@ function mascot_colik(
     end
     return loglik
 end
+
+"""Backwards-compatible alias for [`solvePikMASCOT`](@ref) (Volz 2012 marginal structured coalescent ODE)."""
+const solvePikSC = solvePikMASCOT
+
+"""Backwards-compatible alias for [`mascot_colik`](@ref) (Volz 2012 equilibrium structured coalescent log-likelihood)."""
+const sc_colik = mascot_colik

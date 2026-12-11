@@ -1,4 +1,4 @@
-using Distributions: LogNormal, logpdf
+using Distributions: LogNormal, Poisson, logpdf
 using Statistics: mean, std, cor
 using LinearAlgebra: exp
 
@@ -1353,6 +1353,127 @@ end
         @test all(isfinite, res_seir_da.ll_exact_trace)
         @test res_seir_da.n_exact_evals <= 26
         @test res_seir_da.accept_rate > 0.0
+    end
+
+    @testset "8i. Iterated Filtering 2 (mif2)" begin
+        # 1. Cooling schedule exact pomp::mif2 identities
+        @test Phylodynamics._mif2_cooling_factor(1, 1, 20, :geometric, 0.5) ≈ 1.0 atol=1e-12
+        @test Phylodynamics._mif2_cooling_factor(51, 1, 20, :geometric, 0.5) ≈ 0.5 atol=1e-10
+        @test Phylodynamics._mif2_cooling_factor(1, 1, 20, :hyperbolic, 0.5) ≈ 1.0 atol=1e-12
+        @test Phylodynamics._mif2_cooling_factor(50, 20, 20, :hyperbolic, 0.5) ≈ 0.5 atol=1e-10
+
+        # 2. Exact LBDP MLE ascent from a displaced starting point
+        lbdp_m = make_lbdp_model()
+        t_lbdp = parse_mgp_newick(
+            "((([&&PhyloPOMP type=sample]:0.6,[&&PhyloPOMP type=sample]:0.8)[&&PhyloPOMP type=node]:0.5," *
+            "([&&PhyloPOMP type=sample]:0.7,[&&PhyloPOMP type=sample]:0.9)[&&PhyloPOMP type=node]:0.4)[&&PhyloPOMP type=node]:0.4," *
+            "([&&PhyloPOMP type=sample]:1.0,[&&PhyloPOMP type=sample]:1.1)[&&PhyloPOMP type=node]:0.6)[&&PhyloPOMP type=node]:0.2;";
+            t0=0.0, time=2.5,
+        )
+        u0_l = (I=1.0,)
+        p_l = (λ=1.5, μ=0.4, ψ=0.0, χ=0.35)
+        ll_init = first(lbdp_exact(t_lbdp; λ=0.5, μ=0.4, ψ=0.0, χ=0.35, n0=1))
+        res_l = run_mif2(
+            lbdp_m, t_lbdp, u0_l, p_l, [:λ], [0.5];
+            Nmif=25, Np=128, rw_sd=0.08, cooling_type=:geometric, cooling_fraction_50=0.4,
+            mode=:exact_jump, n_eval=4, rng=StableRNG(9501),
+        )
+        @test res_l isa MIF2Result
+        @test res_l.param_names == [:λ]
+        @test size(res_l.traces) == (26, 1)
+        @test isfinite(res_l.eval_loglik)
+        @test isfinite(res_l.eval_loglik_se)
+        ll_final = first(lbdp_exact(t_lbdp; λ=res_l.params[1], μ=0.4, ψ=0.0, χ=0.35, n0=1))
+        @test ll_final > ll_init + 1.0
+        @test abs(res_l.eval_loglik - ll_final) < 1.0
+
+        # 3. SEIR + SC-Bridge + parallel=true + Skyline + IVP (u0_params)
+        seir_m = make_seir_model(; destruct_to_R=true)
+        t_seir = parse_mgp_newick(
+            "(([&&PhyloPOMP type=sample]:0.8,[&&PhyloPOMP type=sample]:1.0)[&&PhyloPOMP type=node]:0.5," *
+            "[&&PhyloPOMP type=sample]:1.2)[&&PhyloPOMP type=node]:0.3;";
+            t0=0.0, time=2.0,
+        )
+        u0_s = (S=270.0, E=15.0, I=15.0, R=0.0)
+        p_s1 = (β=1.0, σ=0.5, γ=0.3, ω=0.0, ψ=0.0, χ=0.05, pop=300.0)
+        p_s2 = (β=0.6, σ=0.5, γ=0.3, ω=0.0, ψ=0.0, χ=0.05, pop=300.0)
+        sky_s = SkylineSchedule(seir_m, [1.0], [p_s1, p_s2])
+        res_sky = run_mif2(
+            seir_m, t_seir, u0_s, p_s1, [:σ], [0.5, 0.9, 0.7, 15.0];
+            skyline=sky_s,
+            skyline_infer_params=[:β => 1, :β => 2],
+            u0_params=[:I],
+            susceptible_species=:S,
+            Nmif=12, Np=48, rw_sd=0.04, rw_sd_ivp=0.10,
+            cooling_type=:hyperbolic, cooling_fraction_50=0.5,
+            perturbation_scale=:event,
+            mode=:hybrid, dt_max=0.25,
+            use_mascot_bridge=true, parallel=true,
+            n_eval=3, rng=StableRNG(9502),
+        )
+        @test res_sky.param_names == [:σ, :β_ep1, :β_ep2, :I0]
+        @test all(>(0.0), res_sky.params)
+        @test isfinite(res_sky.eval_loglik)
+        @test size(res_sky.final_swarm) == (4, 48)
+
+        # 4. Multi-start mif2 + auto_scale_rw_sd (1/√N_events per-pass normalization)
+        ms = run_mif2_multistart(
+            lbdp_m, t_lbdp, u0_l, p_l, [:λ], [[0.5], [2.5]];
+            Nmif=15, Np=96, rw_sd=0.25, auto_scale_rw_sd=true, mode=:exact_jump, n_eval=3,
+            parallel_starts=true, rng=StableRNG(9503),
+        )
+        @test ms isa MIF2MultiStartResult
+        @test length(ms.results) == 2
+        @test 1 <= ms.best_idx <= 2
+        @test isfinite(ms.best.eval_loglik)
+        ll_ms = first(lbdp_exact(t_lbdp; λ=ms.best.params[1], μ=0.4, ψ=0.0, χ=0.35, n0=1))
+        @test ll_ms > ll_init + 1.0
+
+        # 5. auto_scale_rw_sd with skyline active-epoch normalization
+        res_sky_as = run_mif2(
+            seir_m, t_seir, u0_s, p_s1, [:σ], [0.5, 0.9, 0.7];
+            skyline=sky_s,
+            skyline_infer_params=[:β => 1, :β => 2],
+            Nmif=8, Np=32, rw_sd=0.15, auto_scale_rw_sd=true,
+            mode=:hybrid, dt_max=0.25, use_mascot_bridge=true,
+            n_eval=2, rng=StableRNG(9504),
+        )
+        @test res_sky_as.param_names == [:σ, :β_ep1, :β_ep2]
+        @test all(>(0.0), res_sky_as.params)
+        @test isfinite(res_sky_as.eval_loglik)
+    end
+
+    @testset "10. SC Structured Coalescent Primary API & Aliases" begin
+        @test SCBridgeGuide === MascotBridgeGuide
+        @test build_sc_bridge_guide === build_mascot_bridge_guide
+        @test eval_sc_relhaz === eval_mascot_relhaz
+        @test sc_to_fsmarkov_guide === mascot_to_fsmarkov_guide
+        @test SCSurrogateWorkspace === MascotSurrogateWorkspace
+        @test sc_mgp_surrogate_loglik === mascot_mgp_surrogate_loglik
+        @test build_sc_da_surrogate === build_mascot_da_surrogate
+        @test sc_mgp_laplace_fit === mascot_mgp_laplace_fit
+        @test sc_laplace_warmstart === mascot_laplace_warmstart
+        @test solvePikSC === solvePikMASCOT
+        @test sc_colik === mascot_colik
+        @test glct_sc_loglik === glct_mascot_loglik
+
+        seir_m = make_seir_model(; destruct_to_R=true)
+        t_sc = parse_mgp_newick(
+            "(([&&PhyloPOMP type=sample]:0.8,[&&PhyloPOMP type=sample]:1.0)[&&PhyloPOMP type=node]:0.5," *
+            "[&&PhyloPOMP type=sample]:1.2)[&&PhyloPOMP type=node]:0.3;";
+            t0=0.0, time=2.0,
+        )
+        u0_sc = (S=270.0, E=15.0, I=15.0, R=0.0)
+        p_sc = (β=1.0, σ=0.5, γ=0.3, ω=0.0, ψ=0.0, χ=0.05, pop=300.0)
+        g_sc = build_sc_bridge_guide(seir_m, t_sc, u0_sc, p_sc)
+        @test g_sc isa SCBridgeGuide
+        r_sc = run_rb_pf(seir_m, t_sc, u0_sc, p_sc; Np=32, mode=:hybrid, sc_guide=g_sc, rng=StableRNG(9601))
+        r_legacy = run_rb_pf(seir_m, t_sc, u0_sc, p_sc; Np=32, mode=:hybrid, mascot_guide=g_sc, rng=StableRNG(9601))
+        @test r_sc.loglik == r_legacy.loglik
+        ll_sc = StochasticPhyloLogLik(seir_m, t_sc, u0_sc, p_sc, [:β]; Np=24, mode=:hybrid, use_sc_bridge=true, rng=StableRNG(9602))
+        @test ll_sc.use_mascot_bridge && isfinite(ll_sc([log(1.0)]))
+        res_mif_sc = run_mif2(seir_m, t_sc, u0_sc, p_sc, [:β], [1.0]; Nmif=3, Np=24, rw_sd=0.1, auto_scale_rw_sd=true, mode=:hybrid, use_sc_bridge=true, n_eval=2, rng=StableRNG(9603))
+        @test isfinite(res_mif_sc.eval_loglik)
     end
 
 end

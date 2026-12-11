@@ -697,9 +697,13 @@ One-call `ForwardDiff`-compatible structured coalescent log-likelihood for any G
 [`colik_pik_fgy`](@ref) with `likelihood = :MASCOT` and `finite_sample_F = true`.
 
 Also supports a closure convenience overload:
-    glct_mascot_loglik(tree_or_bdt, spec_fn, θ; kwargs...)
-where `spec_fn(θ)` returns `(spec, beta0)` (or `(spec, beta0, I0)`), ready for
-`ForwardDiff.gradient(θ -> glct_mascot_loglik(bdt, spec_fn, θ; N_pop=...), θ)`.
+    glct_sc_loglik(bdt::DatedTree, spec::PhaseTypeSpec, beta0; N_pop, I0=1.0, ...) -> Real
+    glct_sc_loglik(tree::PhyloTree, spec::PhaseTypeSpec, beta0; ...) -> Real
+    glct_sc_loglik(tree_or_bdt, spec_fn, θ; ...) -> Real
+
+End-to-end `ForwardDiff`-compatible Volz (2012) marginal structured coalescent (`:SC`)
+log-likelihood for any GLCT [`PhaseTypeSpec`](@ref). Also exported under the
+backwards-compatible alias `glct_mascot_loglik`.
 """
 function glct_mascot_loglik(bdt::DatedTree, spec::PhaseTypeSpec{TS}, beta0::Real;
                             N_pop::Real,
@@ -711,7 +715,7 @@ function glct_mascot_loglik(bdt::DatedTree, spec::PhaseTypeSpec{TS}, beta0::Real
                             t_end::Union{Nothing,Real} = nothing,
                             seed::Symbol = :stable,
                             sampleStates::Union{Nothing,AbstractMatrix{<:Real}} = nothing,
-                            likelihood::Symbol = :MASCOT,
+                            likelihood::Symbol = :SC,
                             finite_sample_F::Bool = true,
                             res::Int = 400,
                             solver = Tsit5(),
@@ -786,3 +790,6 @@ function glct_mascot_loglik(tree_or_bdt::Union{DatedTree,PhyloTree}, spec_fn::Fu
         throw(ArgumentError("spec_fn(θ) must return (spec, beta0) or (spec, beta0, I0)"))
     end
 end
+
+"""Primary alias for [`glct_mascot_loglik`](@ref) (Volz 2012 marginal structured coalescent log-likelihood for GLCT models)."""
+const glct_sc_loglik = glct_mascot_loglik

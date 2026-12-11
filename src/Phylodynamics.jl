@@ -3,11 +3,13 @@
 
 Julia package for epidemiological phylodynamics, providing:
 1. Structured coalescent simulation and demographic ODE integration (`ModelFGY`, `SampleConfiguration`, `SimTree`, `solveodes`, `tonewick`, `distancematrix`).
-2. Structured coalescent likelihoods and ancestral character estimation (`DatedTree`, `TFGY`, `build_demographic_process`, `colik` / `colik_pik_fgy` with `PL2`, `PL1`, and `QL` approximations, `solvePikL1`, `solvePikL0`, `solveQAL`, and forward-backward `ace`).
-3. Equilibrium island-model structured coalescent inference (`gen_island_model`, `tips2states`, `island_coalescent_ml`, `confint_island_coalescent`, `boot_island_coalescent`).
-4. `ModelingToolkit.jl` / `Catalyst.jl` reaction-network tree generation (`TreeProblem`, `CoalescentStepper`, `ForwardSSAStepper`, `ForwardBackwardSSAStepper`), forward ODE (`OrdinaryDiffEq.jl`), and exact stochastic SSA (`JumpProcesses.jl`) simulation.
-5. Selectable multi-deme analytical coalescent moments, Fitch and directed/weighted Sankoff parsimony, and binary Mk2 character inference. The two-host study and its reproduction utilities are available through an explicit `using Phylodynamics.Zoonosis`.
-6. Forward-in-time stochastic epidemic phylodynamic inference (`MGPTree`, `parse_mgp_newick`, `mgp_tree`, `lbdp_exact`, `compile_catalyst_model`, `run_rb_pf`, `StochasticPhyloLogLik`, `run_cpm_pmmh`) combining Rao-Blackwellized marginal lineage-state filtering, Hybrid Exact-Gillespie / Twisted CLE propagation with zero-allocation RK4 backward Riccati Doob-h guides, and Correlated Pseudo-Marginal Metropolis-Hastings (CPM-PMMH).
+2. Structured coalescent likelihoods and ancestral character estimation (`DatedTree`, `TFGY`, `build_demographic_process`, `colik` / `colik_pik_fgy` with Volz 2012 marginal `:SC`, `:PL2`, `:PL1`, and `:QL` approximations, `solvePikSC`, `solvePikL1`, `solvePikL0`, `solveQAL`, and forward-backward `ace`).
+3. Equilibrium and skyline island-model structured coalescent inference (`gen_island_model`, `gen_skyline_island_model`, `tips2states`, `island_coalescent_ml`, `skyline_island_ml`, `phylandml`, `confint_island_coalescent`, `boot_island_coalescent`, `expected_ctmc_jumps`, `stochastic_map_jumps`).
+4. `ModelingToolkit.jl` / `Catalyst.jl` reaction-network tree generation (`TreeProblem`, `CoalescentStepper`, `ForwardSSAStepper`, `ReMASTERStepper`), forward ODE (`OrdinaryDiffEq.jl`), and exact stochastic SSA (`JumpProcesses.jl`) simulation.
+5. Non-exponential infectious period models via the Generalized Linear Chain Trick (`PhaseTypeSpec`, `solve_glct_tfgy`, `endemic_glct_tfgy`, `glct_sc_loglik`) and continuum infection-age PDEs (`InfectionAgeKernel`, `solve_infection_age_pde`).
+6. Exact Kingman/Sackin master equations and single-/multi-deme higher-order coalescent moment closures (`MF1`, `LNA`, `NMC2`, `NB2`, `NB2Simplex`, `NMC3`, `solve_single_deme_moments`, `solve_structured_moments`, `multi_time_moments`, `gaussian_synthetic_loglik`), selectable parsimony ODEs (`solve_coalescent_odes`), and binary Mk2 inference. The two-host study is available via `using Phylodynamics.Zoonosis`.
+7. Molecular clock dating (`parse_tip_dates`, `rtt_root`, `lsd_date`, `treedater_date`).
+8. Forward-in-time stochastic epidemic phylodynamics (`MGPTree`, `parse_mgp_newick`, `mgp_tree`, `lbdp_exact`, `compile_catalyst_model`, `run_rb_pf`, `SCBridgeGuide`, `build_sc_bridge_guide`, `SkylineSchedule`, `RhoSamplePulse`, `CaseCountData`, `StochasticPhyloLogLik`, `run_cpm_pmmh`, `run_exact_da_pmmh`, `run_mif2`, `run_mif2_multistart`) combining continuous marginal lineage-state probabilities, hybrid exact-jump / Chemical Langevin diffusion, Volz (2012) structured-coalescent bridge guiding, particle MCMC, exact-on-target delayed-acceptance MCMC, and iterated filtering (IF2).
 """
 module Phylodynamics
 
@@ -86,12 +88,14 @@ export PhyloTree,
        rco_finite_size_correction2!,
        solvePikL0,
        solvePikL1,
+       solvePikSC,
        solvePikMASCOT,
        solveQAL,
        solveQfwd0,
        colik,
        colik_pik,
        colik_pik_fgy,
+       sc_colik,
        mascot_colik,
        ace,
        expected_ctmc_jumps,
@@ -153,6 +157,7 @@ export PhyloTree,
        build_glct_sir_system,
        solve_glct_tfgy,
        endemic_glct_tfgy,
+       glct_sc_loglik,
        glct_mascot_loglik,
        InfectionAgeKernel,
        kernel_fixed,
@@ -246,6 +251,10 @@ export PhyloTree,
        DoobGuide,
        build_doob_guide,
        build_doob_guide!,
+       SCBridgeGuide,
+       build_sc_bridge_guide,
+       eval_sc_relhaz,
+       sc_to_fsmarkov_guide,
        MascotBridgeGuide,
        build_mascot_bridge_guide,
        eval_mascot_relhaz,
@@ -264,6 +273,15 @@ export PhyloTree,
        run_cpm_pmmh,
        ExactDAPMMHResult,
        run_exact_da_pmmh,
+       MIF2Result,
+       MIF2MultiStartResult,
+       run_mif2,
+       run_mif2_multistart,
+       sc_laplace_warmstart,
+       SCSurrogateWorkspace,
+       sc_mgp_surrogate_loglik,
+       build_sc_da_surrogate,
+       sc_mgp_laplace_fit,
        mascot_laplace_warmstart,
        MascotSurrogateWorkspace,
        mascot_mgp_surrogate_loglik,
@@ -294,6 +312,7 @@ include("stochastic_pf/mascot_bridge_guide.jl")
 include("stochastic_pf/rb_guided_pf.jl")
 include("stochastic_pf/mascot_da_proposal.jl")
 include("stochastic_pf/cpm_pmmh.jl")
+include("stochastic_pf/mif2.jl")
 include("zoonosis/Zoonosis.jl")
 
 end # module Phylodynamics

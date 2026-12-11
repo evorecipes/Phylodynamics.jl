@@ -1,0 +1,215 @@
+---
+title: "7. Non-exponential infectious periods: GLCT phase-type models and infection-age PDEs"
+subtitle: "Phylodynamics.jl vignettes"
+author: "Simon D. W. Frost"
+date: today
+---
+
+## Overview
+
+Standard compartmental SIR models assume that infectious periods are exponentially distributed ($\mathrm{CV}^2 = 1$) with constant infectivity over the course of infection. Real pathogens routinely depart from this assumption: latent periods, tightly peaked viral shedding, or overdispersed chronic/superspreader carriage all alter the distribution of infectious durations and generation intervals.
+
+`Phylodynamics.jl` supports non-exponential infectious periods through two complementary formulations:
+
+1. **Generalized Linear Chain Trick (GLCT) phase-type models** (`PhaseTypeSpec`): Represents an arbitrary phase-type infectious duration and stage-varying infectivity profile via an entry vector $\boldsymbol{\alpha}$, sub-generator matrix $\mathbf{A}$, exit rate vector $\mathbf{b} = -\mathbf{A}\mathbf{1}$, and relative infectivity vector $\boldsymbol{\beta}_{\text{rel}}$. Built-in constructors include `ph_exponential`, `ph_erlang`, `ph_hyperexponential`, `ph_erlang_mixture`, `ph_seir`, `ph_peaked_shedding`, and `ph_step_shedding`, paired with `ForwardDiff`-differentiable `solve_glct_tfgy`, `endemic_glct_tfgy`, and `glct_sc_loglik`.
+2. **Continuum infection-age PDEs** (`InfectionAgeKernel`, `solve_infection_age_pde`): Solves the Kermack–McKendrick age-of-infection PDE and coupled backward coalescent tree-shape PDE on an exact-characteristic ($\mathrm{CFL} = 1$) grid for arbitrary survival and infectivity kernels (`kernel_gamma`, `kernel_weibull`, `kernel_lognormal`, `kernel_fixed`, or `kernel_from_phasetype`).
+
+## Defining matched phase-type infectious-period models
+
+We compare four phase-type models matched to the **same mean infectious duration** ($D = 10$ days) and the **same initial epidemic growth rate** ($r = 0.12\text{ day}^{-1}$):
+
+- Exponential SIR (`ph_exponential`, $\mathrm{CV}^2 = 1$),
+- Sub-exponential Erlang-5 (`ph_erlang`, $\mathrm{CV}^2 = 0.2$),
+- Overdispersed Hyperexponential (`ph_hyperexponential`, $\mathrm{CV}^2 = 3.0$), and
+- Stage-varying peaked viral shedding (`ph_peaked_shedding`, 6 stages with early peak infectivity).
+
+```{julia}
+using Phylodynamics
+using CairoMakie
+using DataFrames
+using ForwardDiff
+using Optim
+using Printf
+using SciMLBase
+using StableRNGs
+using Statistics
+
+D_mean = 10.0
+r_target = 0.12
+
+specs = [
+    ph_exponential(D_mean; name = "Exponential (CV²=1.0)"),
+    ph_erlang(5, D_mean; name = "Erlang-5 (CV²=0.2)"),
+    ph_hyperexponential(D_mean, 3.0; name = "HyperExp (CV²=3.0)"),
+    ph_peaked_shedding(6, D_mean; peak_frac = 0.25, concentration = 4.0,
+                       name = "Peaked shedding (m=6)")
+]
+
+summary_rows = NamedTuple[]
+for sp in specs
+    mom = ph_moments(sp)
+    b0 = beta0_for_growth_rate(sp, r_target)
+    r_chk = exact_growth_rate(sp, b0)
+    R0_val = b0 / beta0_for_R0(sp, 1.0)
+    push!(summary_rows, (
+        Model = sp.name,
+        Stages = nstages(sp),
+        MeanDur = round(mom.mean; digits = 2),
+        CV2 = round(mom.cv2; digits = 2),
+        beta0 = round(b0; digits = 4),
+        GrowthRate_r = round(r_chk; digits = 4),
+        R0 = round(R0_val; digits = 3)
+    ))
+end
+DataFrame(summary_rows)
+```
+
+Even though all four models share the same mean duration $D = 10$ days and the exact same initial exponential growth rate $r = 0.12\text{ day}^{-1}$, the Euler–Lotka relationship forces very different basic reproduction numbers $R_0$. Under constant infectivity, the generation interval follows the backward-recurrence distribution with mean $\bar{G} = D(1 + \mathrm{CV}_I^2)/2$, so narrower infectious periods (Erlang-5, $\bar{G} = 6$ days) and early-peaked viral shedding achieve $r = 0.12\text{ day}^{-1}$ at a smaller $R_0$, whereas overdispersed durations (HyperExp, $\bar{G} = 20$ days) require a larger $R_0$.
+
+## Forward GLCT dynamics vs. continuum infection-age PDEs
+
+Let us solve each model forward via `solve_glct_tfgy` (returning a structured `TFGY` trajectory) and compare against the exact continuum infection-age PDE (`solve_infection_age_pde`) for matched Gamma, Weibull, and LogNormal kernels:
+
+```{julia}
+N_pop = 50_000.0
+I0 = 10.0
+T_end = 80.0
+
+fig = Figure(size = (1040, 400), fontsize = 12)
+ax1 = Axis(fig[1, 1];
+    title = "(A) GLCT Phase-Type Epidemic Trajectories (Matched r = 0.12)",
+    xlabel = "Time (days)",
+    ylabel = "Total infected prevalence I(t)"
+)
+ax2 = Axis(fig[1, 2];
+    title = "(B) Continuum Infection-Age PDE: Effective Coalescent Size ν_eff(s)",
+    xlabel = "Backward time s = T - t (days)",
+    ylabel = "Effective coalescent size ν_eff",
+    yscale = log10
+)
+
+cols = [:royalblue, :crimson, :seagreen, :darkorange]
+for (i, sp) in enumerate(specs)
+    b0 = beta0_for_growth_rate(sp, r_target)
+    v_eq = stable_stage_distribution(sp, r_target)
+    tf = solve_glct_tfgy(sp, b0, N_pop, N_pop - I0, I0 .* v_eq, 0.0, (0.0, T_end); res = 300)
+    t_fwd = reverse(tf.times)
+    I_tot = [sum(y) for y in reverse(tf.Ys)]
+    lines!(ax1, t_fwd, I_tot; color = cols[i], linewidth = 2.4, label = sp.name)
+end
+axislegend(ax1; position = :rt, framevisible = false, labelsize = 9.5)
+
+pde_kernels = [
+    ("Gamma (CV²=1.0, Exp)", kernel_gamma(D_mean, 1.0)),
+    ("Gamma (CV²=0.2, Erlang-5)", kernel_gamma(D_mean, 0.2)),
+    ("Weibull (CV²=0.2)", kernel_weibull(D_mean, 0.2)),
+    ("LogNormal (CV²=2.0)", kernel_lognormal(D_mean, 2.0))
+]
+
+pde_rows = NamedTuple[]
+for (i, (lbl, kern)) in enumerate(pde_kernels)
+    b0_k = euler_lotka_beta0(kern, r_target)
+    res_pde = solve_infection_age_pde(kern, b0_k, N_pop, I0, 55.0, 60.0; h = 0.1)
+    valid = findall(v -> isfinite(v) && v > 1.0, res_pde.nu_eff)
+    lines!(ax2, res_pde.s[valid], res_pde.nu_eff[valid]; color = cols[i], linewidth = 2.4, label = lbl)
+    push!(pde_rows, (
+        Kernel = lbl,
+        beta0 = round(b0_k; digits = 4),
+        TMRCA_days = round(res_pde.tmrca; digits = 2),
+        Cherries_norm = round(res_pde.cherries_norm; digits = 3),
+        Sackin_norm_Yule = round(res_pde.sackin_norm_yule; digits = 3)
+    ))
+end
+axislegend(ax2; position = :rt, framevisible = false, labelsize = 9.5)
+fig
+```
+
+```{julia}
+DataFrame(pde_rows)
+```
+
+## Differentiable structured coalescent inference (`glct_sc_loglik`)
+
+`glct_sc_loglik` combines `solve_glct_tfgy` with the Volz (2012) marginal structured coalescent (`:SC`) while propagating `ForwardDiff.Dual` numbers cleanly through both the forward epidemic ODE and the backward lineage-probability integration.
+
+Below we simulate a 50-tip genealogy from an Erlang-4 epidemic (`CV² = 0.25`) using `build_glct_sir_system` + `CoalescentStepper`, compute exact `ForwardDiff` gradients of `glct_sc_loglik`, and profile $\beta_0$ under the true Erlang-4 model versus a misspecified exponential SIR model:
+
+```{julia}
+sp_true = ph_erlang(4, D_mean; name = "Erlang-4")
+b0_true = beta0_for_growth_rate(sp_true, r_target)
+v_true = stable_stage_distribution(sp_true, r_target)
+
+# Build a Catalyst/MTK ReactionSystem for the 4-stage Erlang SIR model and simulate a tree
+sys_glct = build_glct_sir_system(sp_true)
+u0_sim = vcat([sys_glct.S => N_pop - I0],
+              [sys_glct.Y[k] => I0 * v_true[k] for k in 1:nstages(sp_true)],
+              [sys_glct.R => 0.0])
+p_sim = [sys_glct.params.beta0 => b0_true, sys_glct.params.N_pop => N_pop,
+         sys_glct.params.mu_nat => 0.0, sys_glct.params.Lambda_dem => 0.0,
+         sys_glct.params.amp => 0.0, sys_glct.params.omega => 2π / 365.0]
+tf_true = solve_glct_tfgy(sp_true, b0_true, N_pop, N_pop - I0, I0 .* v_true, 0.0, (0.0, 50.0); res = 300)
+y_end = tf_true.Ys[1]
+n_samp_vec = max.(1, round.(Int, 50 .* (y_end ./ sum(y_end))))
+n_samp_vec[end] += 50 - sum(n_samp_vec)
+
+prob_glct = TreeProblem(sys_glct.rs, sys_glct.Y, u0_sim, (0.0, 50.0), p_sim,
+                        [sys_glct.Y[k] => n_samp_vec[k] for k in 1:nstages(sp_true)])
+tree_glct = solve(prob_glct, CoalescentStepper(); rng = StableRNG(2026))
+bdt_glct = DatedTree(tree_glct; demes = ["Y1", "Y2", "Y3", "Y4"], minEdgeLength = 1e-4)
+bdt_glct.maxSampleTime = 50.0
+
+# Verify ForwardDiff automatic differentiation through glct_sc_loglik
+ll_fn = θ -> glct_sc_loglik(bdt_glct, sp_true, θ[1];
+    N_pop = N_pop, I0 = I0, t0 = 0.0, res = 250, seed = :stable)
+grad_ad = ForwardDiff.gradient(ll_fn, [b0_true])[1]
+eps_fd = 1e-5
+grad_fd = (ll_fn([b0_true + eps_fd]) - ll_fn([b0_true - eps_fd])) / (2 * eps_fd)
+@printf("At true β₀ = %.4f: ForwardDiff dℓ/dβ₀ = %.4f  (central FD = %.4f)\n",
+        b0_true, grad_ad, grad_fd)
+
+# Compare profile likelihoods for Erlang-4 (true) vs Exponential (misspecified)
+sp_exp = ph_exponential(D_mean)
+bdt_exp = DatedTree(tree_glct; demes = ["Y1"],
+                    sampleStates = ones(ntips(tree_glct), 1), minEdgeLength = 1e-4)
+bdt_exp.maxSampleTime = 50.0
+
+b0_grid = collect(range(0.18, 0.34; length = 15))
+ll_erl = [glct_sc_loglik(bdt_glct, sp_true, b; N_pop = N_pop, I0 = I0, t0 = 0.0, res = 250) for b in b0_grid]
+ll_exp = [glct_sc_loglik(bdt_exp,  sp_exp,  b; N_pop = N_pop, I0 = I0, t0 = 0.0, res = 250) for b in b0_grid]
+
+fig_prof = Figure(size = (720, 360), fontsize = 12)
+ax_p = Axis(fig_prof[1, 1];
+    title = "GLCT Structured Coalescent Profile Likelihood over β₀ (50-Tip Erlang-4 Tree)",
+    xlabel = "Baseline transmission rate β₀ (day⁻¹)",
+    ylabel = "Relative log-likelihood Δℓ"
+)
+lines!(ax_p, b0_grid, ll_erl .- maximum(ll_erl); color = :crimson, linewidth = 2.6, label = "Erlang-4 (true model)")
+lines!(ax_p, b0_grid, ll_exp .- maximum(ll_exp); color = :royalblue, linewidth = 2.4, linestyle = :dash, label = "Exponential SIR (misspecified)")
+vlines!(ax_p, [b0_true]; color = :black, linestyle = :dot, linewidth = 1.8, label = @sprintf("True β₀ = %.3f", b0_true))
+hlines!(ax_p, [-1.92]; color = :gray50, linestyle = :dashdot, label = "95% CI (-1.92)")
+ylims!(ax_p, -12, 0.8)
+axislegend(ax_p; position = :lb, framevisible = false)
+fig_prof
+```
+
+## Endemic equilibrium coalescent trajectories (`endemic_glct_tfgy`)
+
+For endemic pathogens with demographic turnover ($\mu_{\text{nat}} > 0$), `endemic_glct_tfgy` analytically solves the endemic equilibrium stage distribution and returns a stationary `TFGY` object directly:
+
+```{julia}
+end_rows = NamedTuple[]
+for sp in specs[1:3]
+    tf_end = endemic_glct_tfgy(sp, 2.5, 100_000.0, 1.0 / (50.0 * 365.0); tspan = (0.0, 100.0), res = 50)
+    Y_eq = tf_end.Ys[1]
+    inc_eq = sum(tf_end.Fs[1])
+    push!(end_rows, (
+        Model = sp.name,
+        Total_I_eq = round(sum(Y_eq); digits = 2),
+        Incidence_per_day = round(inc_eq; digits = 3),
+        Coalescent_Ne_approx = round(sum(Y_eq)^2 / (2 * inc_eq); digits = 1)
+    ))
+end
+DataFrame(end_rows)
+```
+
+When fitting misspecified phase-type models across ensembles of phylogenies, `godambe_sandwich` computes robust Godambe sandwich standard errors from the observed Hessian and replicate score vectors.

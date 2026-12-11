@@ -1253,3 +1253,15 @@ function mascot_mgp_laplace_fit(
         kwargs...,
     )
 end
+
+"""Primary alias for [`MascotSurrogateWorkspace`](@ref) (Volz 2012 structured-coalescent surrogate workspace)."""
+const SCSurrogateWorkspace = MascotSurrogateWorkspace
+
+"""Primary alias for [`mascot_mgp_surrogate_loglik`](@ref) (Volz 2012 deterministic structured-coalescent + sampling surrogate log-likelihood)."""
+const sc_mgp_surrogate_loglik = mascot_mgp_surrogate_loglik
+
+"""Primary alias for [`build_mascot_da_surrogate`](@ref) (build Volz 2012 structured-coalescent delayed-acceptance surrogate)."""
+const build_sc_da_surrogate = build_mascot_da_surrogate
+
+"""Primary alias for [`mascot_mgp_laplace_fit`](@ref) (Laplace approximation around Volz 2012 structured-coalescent surrogate MAP)."""
+const sc_mgp_laplace_fit = mascot_mgp_laplace_fit

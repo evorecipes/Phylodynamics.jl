@@ -132,7 +132,7 @@ the entire tree) using the Van Loan block-matrix exponential ([`expected_ctmc_ju
 weighted by the coalescent-conditioned joint branch endpoint posteriors `bdt_ace.edge_joints`.
 
 `direction = :backward` (default) uses the structured coalescent backward-in-time lineage
-generator `R_back` (consistent with `solvePikL1`, `solvePikMASCOT`, and BEAST 2 MASCOT);
+generator `R_back` (consistent with `solvePikL1`, `solvePikSC`, and Volz 2012);
 `direction = :forward` uses the forward-in-time generator `R_fwd`.
 """
 function expected_branch_jumps(

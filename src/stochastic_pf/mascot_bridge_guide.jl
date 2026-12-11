@@ -1390,3 +1390,15 @@ function mascot_to_fsmarkov_guide(
     end
     return FSMarkovGuide(m, π, Q, [copy(M) for M in mg.present], targ_list)
 end
+
+"""Primary alias for [`MascotBridgeGuide`](@ref) (Volz 2012 structured-coalescent bridge guide)."""
+const SCBridgeGuide = MascotBridgeGuide
+
+"""Primary alias for [`build_mascot_bridge_guide`](@ref) (build Volz 2012 structured-coalescent bridge guide)."""
+const build_sc_bridge_guide = build_mascot_bridge_guide
+
+"""Primary alias for [`eval_mascot_relhaz`](@ref) (evaluate Volz 2012 structured-coalescent relative hazard)."""
+const eval_sc_relhaz = eval_mascot_relhaz
+
+"""Primary alias for [`mascot_to_fsmarkov_guide`](@ref) (convert SC bridge guide to FS-Markov lineage guide)."""
+const sc_to_fsmarkov_guide = mascot_to_fsmarkov_guide

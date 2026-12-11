@@ -140,7 +140,7 @@ end
 
 """
     skyline_island_ml(tree_in::PhyloTree; n_epochs=6, delimiter="_", index=nothing, regex=nothing,
-                      likelihood=:MASCOT, rate_mode=:forward,
+                      likelihood=:SC, rate_mode=:forward,
                       prior=(log_ne_mean=1.0, log_ne_sd=2.0, gmrf_sd=0.5, log_rate_mean=-2.3, log_rate_sd=1.25),
                       minBL=1e-6, step_size_res=4, maxiters=250, use_autodiff=true,
                       conditioned_ace=true, jump_method=:vanloan) -> SkylineIslandFit
@@ -161,7 +161,7 @@ function skyline_island_ml(
     delimiter::String = "_",
     index::Union{Nothing,Int} = nothing,
     regex::Union{Nothing,Regex} = nothing,
-    likelihood::Symbol = :MASCOT,
+    likelihood::Symbol = :SC,
     rate_mode::Symbol = :forward,
     prior = (log_ne_mean = 1.0, log_ne_sd = 2.0, gmrf_sd = 0.5, log_rate_mean = -2.3, log_rate_sd = 1.25),
     minBL::Float64 = 1e-6,

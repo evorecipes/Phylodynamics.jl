@@ -115,7 +115,7 @@ end
     rx::CompiledReaction,
     src_sp::Int,
     u_t::AbstractVector{Float64},
-    pvec::Vector{Float64},
+    pvec::AbstractVector{Float64},
     t::Float64=0.0,
 )::Float64
     rate = if !rx.has_custom_rate
@@ -1866,7 +1866,7 @@ function _rb_cle_lineage_step!(
     model::StochasticPhyloModel,
     X::AbstractVector{Float64},
     a_vec::Vector{Float64},
-    pvec::Vector{Float64},
+    pvec::AbstractVector{Float64},
     alllins::Vector{Int},
     h::Float64;
     sum_q_buf::Union{Nothing, Vector{Float64}}=nothing,
@@ -2129,6 +2129,7 @@ function run_rb_pf(
     workspace::Union{Nothing, RBParticleFilterWorkspace}=nothing,
     doob_guide::Union{Nothing, DoobGuide}=nothing,
     lineage_guide::Union{Nothing, FSMarkovGuide}=nothing,
+    sc_guide::Union{Nothing, MascotBridgeGuide}=nothing,
     mascot_guide::Union{Nothing, MascotBridgeGuide}=nothing,
     rng::AbstractRNG=Random.default_rng(),
 )
@@ -2188,8 +2189,9 @@ function run_rb_pf(
     else
         nothing
     end
-    lg = if !isnothing(mascot_guide)
-        mascot_guide
+    mg_eff = !isnothing(sc_guide) ? sc_guide : mascot_guide
+    lg = if !isnothing(mg_eff)
+        mg_eff
     elseif model.n_demes > 1
         pvec_lg = isnothing(skyline) ? pvec : skyline.epoch_params[1]
         if isnothing(lineage_guide)
@@ -2210,13 +2212,13 @@ function run_rb_pf(
         nothing
     end
 
-    if !isnothing(mascot_guide)
-        mascot_guide.n_ev == length(tree_eff.events) ||
-            throw(DimensionMismatch("MascotBridgeGuide n_ev=$(mascot_guide.n_ev) != length(tree.events)=$(length(tree_eff.events))"))
+    if !isnothing(mg_eff)
+        mg_eff.n_ev == length(tree_eff.events) ||
+            throw(DimensionMismatch("SCBridgeGuide n_ev=$(mg_eff.n_ev) != length(tree.events)=$(length(tree_eff.events))"))
     end
 
     return _run_rb_pf_core(
-        model, tree_eff, u0_f, pvec, ws, dg, lg, mascot_guide, noise, rng,
+        model, tree_eff, u0_f, pvec, ws, dg, lg, mg_eff, noise, rng,
         Np, mode, hybrid_threshold, twist_strength, dt_max,
         n_cle_substeps, resample_threshold, resample_events,
         sort_resample, sort_mode, sort_scale, parallel, record_ess,
@@ -2231,7 +2233,7 @@ function _propagate_particle_chunk!(
     ev::MGPEvent,
     is_last_ev::Bool,
     model::StochasticPhyloModel,
-    pvec::Vector{Float64},
+    pvec_src::PV,
     X_arr::Matrix{Float64},
     Q_arr::Array{Float64, 3},
     logw::Vector{Float64},
@@ -2262,7 +2264,7 @@ function _propagate_particle_chunk!(
     in_case::Bool,
     case_bin_end::Int,
     allow_extra_substeps::Bool,
-) where {DG, LG, MG, NZ, RP, CD, PR, RNG<:AbstractRNG}
+) where {PV<:Union{Vector{Float64}, Matrix{Float64}}, DG, LG, MG, NZ, RP, CD, PR, RNG<:AbstractRNG}
     n_sp = model.n_species
     m = model.n_demes
     inf_idx = model.infected_idx
@@ -2316,6 +2318,7 @@ function _propagate_particle_chunk!(
                 continue
             end
             prng = isnothing(particle_rngs) ? rng : particle_rngs[p]
+            pvec = pvec_src isa Matrix{Float64} ? (@view pvec_src[:, p]) : pvec_src
             X = @view X_arr[:, p]
             Q = @view Q_arr[:, :, p]
             live = true
@@ -3411,7 +3414,7 @@ function _dispatch_particle_chunks!(
     ev::MGPEvent,
     is_last_ev::Bool,
     model::StochasticPhyloModel,
-    pvec_ev::Vector{Float64},
+    pvec_ev::PV,
     X_arr::Matrix{Float64},
     Q_arr::Array{Float64, 3},
     logw::Vector{Float64},
@@ -3441,7 +3444,7 @@ function _dispatch_particle_chunks!(
     c_in::Bool,
     c_end::Int,
     allow_extra_substeps::Bool,
-) where {DG, LG, MG, NZ, PR, RP, CD, RNG<:AbstractRNG}
+) where {PV<:Union{Vector{Float64}, Matrix{Float64}}, DG, LG, MG, NZ, PR, RP, CD, RNG<:AbstractRNG}
     base_sz, rem_sz = divrem(Np, n_chunks)
     Threads.@threads :dynamic for ci in 1:n_chunks
         p_lo = (ci - 1) * base_sz + min(ci - 1, rem_sz) + 1

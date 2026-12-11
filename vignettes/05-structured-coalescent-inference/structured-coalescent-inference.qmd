@@ -13,9 +13,9 @@ Unlike parsimony or time-homogeneous Mk2 trait models, the **Volz (2012) structu
 
 - **`DatedTree(tree; demes, sampleTimes, sampleStates)`**: Constructs a dated genealogy with tip state probability annotations.
 - **`build_demographic_process(rs, infected, u0, tspan, p)`**: Builds a callable demographic process `dm(theta, x0, t0, t1; res)` directly from a `ModelingToolkit.ReactionSystem`.
-- **`colik(bdt, theta, dm; likelihood = :PL2 | :PL1 | :QL)`**: Evaluates the structured coalescent log-likelihood using any of the three lineage-state integration approximations (`solvePikL1`, `solvePikL0`, or `solveQAL`).
+- **`colik(bdt, theta, dm; likelihood = :SC | :PL2 | :PL1 | :QL)`**: Evaluates the structured coalescent log-likelihood using any of four lineage-state integration approximations: the Volz (2012) marginal structured coalescent (`:SC` / `solvePikSC` / `sc_colik`, `ForwardDiff`-differentiable), `:PL2` (`solvePikL1`), `:PL1` (`solvePikL0`), or `:QL` (`solveQAL`).
 - **`ace(bdt, theta, dm)`**: Performs forward-backward Ancestral Character Estimation (`solveQfwd0`) to compute posterior deme probabilities at all internal nodes.
-- **`island_coalescent_ml(tree; ...)`**, **`confint_island_coalescent`**, and **`boot_island_coalescent`**: Fits an equilibrium constant-population structured coalescent island model.
+- **`island_coalescent_ml`**, **`skyline_island_ml`**, **`phylandml`**, **`confint_phylandml`**, **`laplace_confint_phylandml`**, and **`ensemble_island_coalescent`**: Fit equilibrium and piecewise-constant skyline structured coalescent island models, compute profile and Laplace confidence intervals, and compute exact branch-integrated expected jump counts (`expected_ctmc_jumps`, `stochastic_map_jumps`).
 
 ## Building a demographic process from a `ReactionSystem`
 
@@ -42,7 +42,7 @@ p  = [pr.nu1 => zp2.nu1, pr.mu1 => zp2.mu1, pr.gamma1 => zp2.gamma1, pr.m1 => zp
 dm = build_demographic_process(bundle.rs, [sp.Y1, sp.Y2], u0, (0.0, zp2.t_peak), p)
 ```
 
-Given a simulated phylogeny `t2`, we wrap it in a `DatedTree` and compare the `:PL2`, `:PL1`, and `:QL` likelihood approximations of `colik`:
+Given a simulated phylogeny `t2`, we wrap it in a `DatedTree` and compare all four likelihood approximations of `colik` (`:SC`, `:PL2`, `:PL1`, and `:QL`):
 
 ```{julia}
 t1 = simulate_coalescent_tree(model1_params(); n1 = 100, n2 = 10, rng = StableRNG(101))
@@ -53,8 +53,9 @@ bdt2 = DatedTree(t2; demes = ["Y1", "Y2"], minEdgeLength = 1e-5)
 theta_true = Dict("epsilon" => 0.01, "phi" => 4.0, "psi" => 0.0)
 
 DataFrame(
-    Approximation = [":PL2 (solvePikL1)", ":PL1 (solvePikL0)", ":QL (solveQAL)"],
+    Approximation = [":SC (solvePikSC)", ":PL2 (solvePikL1)", ":PL1 (solvePikL0)", ":QL (solveQAL)"],
     LogLikelihood = [
+        colik(bdt2, theta_true, dm; res = 300, timeOfOriginBoundaryCondition = false, likelihood = :SC),
         colik(bdt2, theta_true, dm; res = 300, timeOfOriginBoundaryCondition = false, likelihood = :PL2),
         colik(bdt2, theta_true, dm; res = 300, timeOfOriginBoundaryCondition = false, likelihood = :PL1),
         colik(bdt2, theta_true, dm; res = 300, timeOfOriginBoundaryCondition = false, likelihood = :QL)
@@ -146,3 +147,33 @@ And the internal-node ancestral character table `fit_island.ace` returned by `is
 ```{julia}
 first(fit_island.ace, 8)
 ```
+
+## Skyline island-model inference (`skyline_island_ml`) and Van Loan jump counts
+
+When effective population sizes $N_{e,k}(t)$ vary over time, `skyline_island_ml` fits a piecewise-constant demographic skyline with a Gaussian Markov random field (GMRF) smoothness prior on $\log N_{e,k}(t)$, optimizing with exact `ForwardDiff` gradients and computing exact Van Loan branch-integrated expected jump counts (`jump_method = :vanloan`, backed by `expected_ctmc_jumps`):
+
+```{julia}
+fit_sky = skyline_island_ml(t2; n_epochs = 4, likelihood = :SC,
+    maxiters = 100, jump_method = :vanloan)
+println("Skyline log-likelihood: ", round(fit_sky.loglik, digits = 2),
+        "  (log-posterior: ", round(fit_sky.logpost, digits = 2), ")")
+println("Van Loan expected jumps (row = from, col = to):")
+display(round.(fit_sky.expected_jumps, digits = 2))
+
+fig_sky = Figure(size = (720, 340), fontsize = 12)
+ax_sky = Axis(fig_sky[1, 1];
+    title = "Skyline Island Model: Inferred Effective Population Sizes Nₑ(t)",
+    xlabel = "Epoch (oldest → most recent)",
+    ylabel = "Effective population size Nₑ",
+    yscale = log10
+)
+epochs = 1:size(fit_sky.ne_matrix, 2)
+for (k, (lbl, col)) in enumerate([("Deme $(fit_sky.demes[1])", :royalblue), ("Deme $(fit_sky.demes[2])", :crimson)])
+    stairs!(ax_sky, collect(epochs), fit_sky.ne_matrix[k, :];
+        color = col, linewidth = 2.6, step = :center, label = lbl)
+end
+axislegend(ax_sky; position = :lt, framevisible = false)
+fig_sky
+```
+
+For general demographic models built with `build_demographic_process`, `phylandml`, `confint_phylandml`, and `laplace_confint_phylandml` provide full maximum-likelihood estimation and confidence intervals, while `ensemble_island_coalescent` pools estimates across a posterior sample of trees.

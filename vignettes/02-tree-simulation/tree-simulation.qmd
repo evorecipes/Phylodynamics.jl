@@ -11,7 +11,7 @@ A central design goal of `Phylodynamics.jl` is to allow users to simulate transm
 
 1. **`CoalescentStepper()`** (*Deterministic backward-in-time structured coalescent*): Solves the deterministic ODE system forward in time and integrates the Volz (2012) Markovian structured coalescent hazard backward in time using `OrdinaryDiffEq` `ContinuousCallback`s.
 2. **`ForwardSSAStepper()`** (*Forward-in-time individual-lineage stochastic simulation*): Runs an exact Gillespie SSA while tracking every individual infected host as a live lineage in `active_nodes[k]`, branching on transmission events ($k \to l$), recording state transitions on migration events, removing lineages on recovery/death, and pruning to the sampled tips at $T_{\text{sample}}$.
-3. **`ForwardBackwardSSAStepper()`** (*Forward-backward stochastic reaction tree simulation*): Runs an exact forward Gillespie SSA recording reaction events and reconstructs the sampled genealogy backward in time via hypergeometric event sampling, yielding both the full singleton-annotated reaction tree (`[&type="Y1",time=...]`) and the collapsed binary tree.
+3. **`ReMASTERStepper()`** (alias **`ForwardBackwardSSAStepper()`**, *forward-backward stochastic reaction tree simulation*): Runs an exact forward Gillespie SSA recording reaction events and reconstructs the sampled genealogy backward in time via hypergeometric event sampling for any number of infected demes, yielding both the full singleton-annotated reaction tree and the collapsed binary tree.
 
 ## Formulating a `TreeProblem` with `Pair` syntax
 
@@ -44,24 +44,24 @@ end
 prob_m2 = make_tree_problem(model2_params(); n1 = 60, n2 = 30)
 ```
 
-## Solving a `TreeProblem` with all three steppers
+## Solving a `TreeProblem` with all steppers
 
-We can solve `prob_m2` with each of the three steppers by changing only the solver argument to `solve`:
+We can solve `prob_m2` with each stepper by changing only the solver argument to `solve` (`ReMASTERStepper()` and `ForwardBackwardSSAStepper()` share the same exact forward-backward reaction-tracing engine):
 
 ```{julia}
 rng = StableRNG(2026)
 
 tree_coal = solve(prob_m2, CoalescentStepper(); rng = rng)
 tree_fwd  = solve(prob_m2, ForwardSSAStepper(); rng = rng)
-tree_fb   = solve(prob_m2, ForwardBackwardSSAStepper(); rng = rng)
+tree_rem  = solve(prob_m2, ReMASTERStepper(); rng = rng)
 
 DataFrame(
-    Engine = ["CoalescentStepper", "ForwardSSAStepper", "ForwardBackwardSSAStepper"],
-    Tips = [ntips(tree_coal), ntips(tree_fwd), ntips(tree_fb)],
-    True_J12 = [tree_coal.true_jumps_12, tree_fwd.true_jumps_12, tree_fb.true_jumps_12],
-    Parsimony_CS12 = [parsimony_counts(tree_coal).J_pars_1to2, parsimony_counts(tree_fwd).J_pars_1to2, parsimony_counts(tree_fb).J_pars_1to2],
-    Cherry_r = round.([cherry_assortativity(tree_coal).r, cherry_assortativity(tree_fwd).r, cherry_assortativity(tree_fb).r], digits = 3),
-    Sackin_IS_norm = round.([sackin_index(tree_coal).IS_norm, sackin_index(tree_fwd).IS_norm, sackin_index(tree_fb).IS_norm], digits = 3)
+    Engine = ["CoalescentStepper", "ForwardSSAStepper", "ReMASTERStepper"],
+    Tips = [ntips(tree_coal), ntips(tree_fwd), ntips(tree_rem)],
+    True_J12 = [tree_coal.true_jumps_12, tree_fwd.true_jumps_12, tree_rem.true_jumps_12],
+    Parsimony_CS12 = [parsimony_counts(tree_coal).J_pars_1to2, parsimony_counts(tree_fwd).J_pars_1to2, parsimony_counts(tree_rem).J_pars_1to2],
+    Cherry_r = round.([cherry_assortativity(tree_coal).r, cherry_assortativity(tree_fwd).r, cherry_assortativity(tree_rem).r], digits = 3),
+    Sackin_IS_norm = round.([sackin_index(tree_coal).IS_norm, sackin_index(tree_fwd).IS_norm, sackin_index(tree_rem).IS_norm], digits = 3)
 )
 ```
 
@@ -110,12 +110,14 @@ end
 fig
 ```
 
-## Full singleton reaction trees vs. collapsed binary trees (`ForwardBackwardSSAStepper`)
+## Full singleton reaction trees vs. collapsed binary trees (`ReMASTERStepper`)
 
-Both `simulate_forward_lineage_tree` and `simulate_forward_backward_tree` retain:
+Both `simulate_forward_lineage_tree` and `simulate_remaster_tree` (aliased as `simulate_forward_backward_tree`) retain:
 
 - `full_tree`: the full reaction tree containing degree-2 singleton nodes at the exact timestamps where a lineage jumps between host species (`true_jump_times_12`, `true_jump_times_21`), and
 - `binary_tree`: the collapsed binary tree obtained via `collapse_singletons(full_tree)`, which is what standard phylogenetic inference observes from sequence data.
+
+The generic `simulate_remaster_tree(rs, infected, u0, tspan, p, samples)` overload also works directly on arbitrary $m$-deme `ReactionSystem` models and returns the full $m \times m$ `jump_counts` matrix and `jump_times` array.
 
 ```{julia}
 sim_m3 = simulate_forward_backward_tree(model3_params(); n1 = 50, n2 = 25, rng = StableRNG(42))

@@ -4,8 +4,14 @@ Phylodynamics.jl links compartmental epidemiological models to phylogenetic
 simulation and inference using ModelingToolkit.jl and Catalyst.jl reaction systems.
 
 The package provides deterministic structured coalescent and stochastic
-transmission-tree simulation, analytical coalescent ODEs, parsimony and Mk2
-ancestral state reconstruction, and structured coalescent likelihoods.
+transmission-tree simulation (`CoalescentStepper`, `ForwardSSAStepper`,
+`ReMASTERStepper`), analytical and higher-order coalescent moment closures
+(`NB2`, `NMC2`, `NMC3`, synthetic likelihood), generalized linear chain trick
+(GLCT) phase-type models and infection-age PDEs, parsimony and Mk2 ancestral
+state reconstruction, equilibrium and skyline structured coalescent likelihoods,
+molecular clock dating (`lsd_date`, `treedater_date`), and forward-in-time
+stochastic marginal-lineage hybrid particle filtering (`run_rb_pf`,
+`build_sc_bridge_guide`, `run_cpm_pmmh`, `run_exact_da_pmmh`, `run_mif2`).
 
 ## Getting started
 

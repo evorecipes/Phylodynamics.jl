@@ -780,6 +780,8 @@ function _new_nodes_order(nn::Vector{Int}, extantLines::Vector{Int}, bdt::DatedT
     return o
 end
 
+@inline _is_sc_lik(s::Symbol)::Bool = (s === :SC || s === :MASCOT)
+
 # Generic ForwardDiff-compatible structured coalescent log-likelihood evaluator (no mutation of bdt)
 function _colik_pik_fgy_typed(
     bdt_in::DatedTree,
@@ -808,7 +810,7 @@ function _colik_pik_fgy_typed(
     hres = length(tfgy.times)
     treeT = abs(tfgy.times[1] - tfgy.times[end])
     get_fgy(h) = begin
-        if likelihood === :MASCOT && hres > 1
+        if _is_sc_lik(likelihood) && hres > 1
             t_eval = tfgy.times[1] - h
             if t_eval >= tfgy.times[1]
                 return (F = tfgy.Fs[1], G = tfgy.Gs[1], Y = tfgy.Ys[1])
@@ -882,7 +884,7 @@ function _colik_pik_fgy_typed(
                     mstates[:, u] .= col ./ s
                 end
             end
-        elseif likelihood === :MASCOT
+        elseif _is_sc_lik(likelihood)
             pik0 = Matrix{T}(view(mstates, :, extantLines))
             pikl = solvePikMASCOT(tfgy, h0, h1, pik0; rtol=rtol, atol=atol, min_y=min_y, finite_sample_F=finite_sample_F)
             mstates[:, extantLines] .= pikl.pik
@@ -907,7 +909,7 @@ function _colik_pik_fgy_typed(
 
         newNodes = [u for u in nah[ih + 1] if u > bdt_in.n]
         A = vec(sum(view(mstates, :, extantLines); dims=2))
-        if likelihood !== :MASCOT
+        if !_is_sc_lik(likelihood)
             YmA = sum(fgy.Y) - length(extantLines)
             if YmA < z_T
                 if (length(extantLines) / bdt_in.n) > forgiveAgtY
@@ -921,7 +923,7 @@ function _colik_pik_fgy_typed(
         for alpha in _new_nodes_order(newNodes, extantLines, bdt_in)
             u = bdt_in.daughters[alpha, 1]
             v = bdt_in.daughters[alpha, 2]
-            pa, corate = likelihood === :MASCOT ?
+            pa, corate = _is_sc_lik(likelihood) ?
                 _update_alpha_mascot(view(mstates, :, u), view(mstates, :, v), fgy.F, fgy.Y; min_y=min_y) :
                 update_alpha0(view(mstates, :, u), view(mstates, :, v), fgy.F, fgy.Y, A)
             if isnan(L)
@@ -955,8 +957,9 @@ end
 
 Compute the structured coalescent log-likelihood given a `DatedTree` and a `TFGY` demographic history
 (ported from `phydynR/R/colik.pik0.R` and `colikModular.R`).
-Supports `likelihood = :PL2` (default), `:PL1`, `:QL`, and `:MASCOT` (Müller et al. 2018 Eq. 2
-adaptive ODE), and generic element types `TFGY{T}` (including `ForwardDiff.Dual`).
+Supports `likelihood = :SC` (Volz 2012 marginal structured coalescent adaptive ODE;
+alias `:MASCOT`), `:PL2` (default), `:PL1`, and `:QL`, and generic element types
+`TFGY{T}` (including `ForwardDiff.Dual`).
 """
 function colik_pik_fgy(
     bdt_in::DatedTree,
@@ -1024,7 +1027,7 @@ function colik_pik_fgy(
     hres = length(tfgy.times)
     treeT = abs(tfgy.times[1] - tfgy.times[end])
     get_fgy(h) = begin
-        if likelihood === :MASCOT && hres > 1
+        if _is_sc_lik(likelihood) && hres > 1
             t_eval = tfgy.times[1] - h
             if t_eval >= tfgy.times[1]
                 return (F = tfgy.Fs[1], G = tfgy.Gs[1], Y = tfgy.Ys[1])
@@ -1099,7 +1102,7 @@ function colik_pik_fgy(
                     B_branch[u] = mx > 0.0 ? max.(0.0, Bu ./ mx) : max.(0.0, Bu)
                 end
             end
-        elseif likelihood === :MASCOT
+        elseif _is_sc_lik(likelihood)
             pik0 = Matrix{Float64}(view(bdt.mstates, :, extantLines))
             pikl = solvePikMASCOT(tfgy, h0, h1, pik0; rtol=rtol, atol=atol, min_y=min_y,
                                   record_kernels=record_branch_kernels, finite_sample_F=finite_sample_F)
@@ -1140,7 +1143,7 @@ function colik_pik_fgy(
 
         newNodes = [u for u in nodesAtHeight[ih + 1] if u > bdt.n]
         A = vec(sum(view(bdt.mstates, :, extantLines); dims=2))
-        if likelihood !== :MASCOT
+        if !_is_sc_lik(likelihood)
             YmA = sum(fgy.Y) - length(extantLines)
             if YmA < 0.0
                 if (length(extantLines) / bdt.n) > forgiveAgtY
@@ -1154,7 +1157,7 @@ function colik_pik_fgy(
         for alpha in _new_nodes_order(newNodes, extantLines, bdt)
             u = bdt.daughters[alpha, 1]
             v = bdt.daughters[alpha, 2]
-            pa, corate = likelihood === :MASCOT ?
+            pa, corate = _is_sc_lik(likelihood) ?
                 _update_alpha_mascot(view(bdt.mstates, :, u), view(bdt.mstates, :, v), fgy.F, fgy.Y; min_y=min_y) :
                 update_alpha0(view(bdt.mstates, :, u), view(bdt.mstates, :, v), fgy.F, fgy.Y, A)
             bdt.coalescentRates[alpha] = corate
@@ -1328,7 +1331,7 @@ ancestral state probabilities at all nodes and `bdt.edge_joints` with exact per-
 joint endpoint posteriors `P(X_p = k, X_c = l | data)`.
 
 When `conditioned = true` (default), records coalescent-conditioned backward lineage
-transition kernels `B_{c -> p}` during the bottom-up pass (`:PL2`, `:PL1`, `:MASCOT`, or `:QL`)
+transition kernels `B_{c -> p}` during the bottom-up pass (`:SC`, `:PL2`, `:PL1`, or `:QL`)
 and performs exact Pearl / Felsenstein backward–forward smoothing on the tree. When
 `conditioned = false`, uses the legacy unconditioned `solveQfwd0` top-down pass.
 """
@@ -1367,7 +1370,7 @@ function ace(
     hres = length(tfgy.times)
     treeT = abs(tfgy.times[1] - tfgy.times[end])
     get_fgy(h) = begin
-        if likelihood === :MASCOT && hres > 1
+        if _is_sc_lik(likelihood) && hres > 1
             t_eval = tfgy.times[1] - h
             if t_eval >= tfgy.times[1]
                 return (F = tfgy.Fs[1], G = tfgy.Gs[1], Y = tfgy.Ys[1])
@@ -1600,7 +1603,7 @@ function ace(
         nodes_h0 = nodesAtHeight[ih - 1]
 
         if h1 > h0 && !isempty(extantLines)
-            QQ = solveQfwd0(tfgy, m, h1, h0; min_y = (likelihood === :MASCOT ? min_y : 1.0))
+            QQ = solveQfwd0(tfgy, m, h1, h0; min_y = (_is_sc_lik(likelihood) ? min_y : 1.0))
             acestates[:, extantLines] .= QQ * view(acestates, :, extantLines)
         end
 
@@ -1909,7 +1912,7 @@ function _phyland_eval_island_ll(
     likelihood::Symbol = :PL2,
     step_size_res::Real = 10
 ) where {T<:Real}
-    if likelihood === :MASCOT
+    if _is_sc_lik(likelihood)
         ne_lo, ne_hi = T(-15.0), T(15.0)
         r_lo, r_hi = T(-15.0), T(10.0)
         Ne_vec = [exp(clamp(log_par[k], ne_lo, ne_hi)) for k in 1:m]
