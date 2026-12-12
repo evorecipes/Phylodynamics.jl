@@ -1466,6 +1466,31 @@ end
         @test ll_sc.use_sc_bridge && isfinite(ll_sc([log(1.0)]))
         res_mif_sc = run_mif2(seir_m, t_sc, u0_sc, p_sc, [:β], [1.0]; Nmif=3, Np=24, rw_sd=0.1, auto_scale_rw_sd=true, mode=:hybrid, use_sc_bridge=true, n_eval=2, rng=StableRNG(9603))
         @test isfinite(res_mif_sc.eval_loglik)
+
+        # Gemini 4 Carbon final review regressions:
+        # (a) _mif2_logmeanexp_se avoids catastrophic cancellation when gap > 37 log-units
+        lme_gap, se_gap = Phylodynamics._mif2_logmeanexp_se([-10.0, -60.0, -60.5, -61.0])
+        @test isfinite(lme_gap) && isfinite(se_gap) && se_gap > 0.0
+        # (b) run_mif2 preserves non-inferred skyline epoch variation even when fixed_params has that key
+        sky_2ep = SkylineSchedule(seir_m, [1.0],
+            [(β=1.4, σ=0.5, γ=0.3, ω=0.0, ψ=0.0, χ=0.05, pop=300.0),
+             (β=0.4, σ=0.5, γ=0.3, ω=0.0, ψ=0.0, χ=0.05, pop=300.0)])
+        r_sky_pres = run_mif2(seir_m, t_sc, u0_sc, p_sc, [:σ], [0.5];
+                              skyline=sky_2ep, Nmif=2, Np=24, rw_sd=0.05, mode=:hybrid, n_eval=2, rng=StableRNG(9604))
+        @test isfinite(r_sky_pres.eval_loglik)
+        # (c) run_mif2 rejects overlap between infer_params and skyline_infer_params
+        @test_throws ArgumentError run_mif2(seir_m, t_sc, u0_sc, p_sc, [:β], [1.0, 1.0];
+                                            skyline=sky_2ep, skyline_infer_params=[:β => 1], Nmif=2, Np=16)
+        # (d) run_mif2_multistart accepts PhyloTree with t0/tf kwargs
+        pt_m = read_newick("((A:0.8,B:1.0):0.5,C:1.2):0.3;")
+        lbdp_m2 = make_lbdp_model()
+        ms_pt = run_mif2_multistart(lbdp_m2, pt_m, (I=1.0,), (μ=0.4, ψ=0.0, χ=0.3), [:λ], [[0.8], [1.4]];
+                                    t0=0.0, tf=2.0, Nmif=3, Np=24, rw_sd=0.1, mode=:exact_jump, n_eval=2,
+                                    parallel_starts=false, rng=StableRNG(9605))
+        @test ms_pt isa MIF2MultiStartResult && isfinite(ms_pt.best.eval_loglik)
+        # (e) run_cpm_pmmh validates 0 <= burnin < n_iter
+        @test_throws ArgumentError run_cpm_pmmh(lbdp_m2, t_sc, (I=1.0,), (μ=0.4, ψ=0.0, χ=0.3), [:λ], [1.0],
+                                                θ -> 0.0; n_iter=10, burnin=10, Np=16)
     end
 
 end

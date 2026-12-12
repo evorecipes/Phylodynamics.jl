@@ -97,10 +97,31 @@ function _mif2_logmeanexp_se(lls::AbstractVector{Float64})
         return (lme, NaN)
     end
     # Leave-one-out jackknife SE matching pomp::logmeanexp(..., se = TRUE)
+    # Compute each LOO log-mean-exp with its own local maximum to avoid
+    # catastrophic cancellation when one replicate exceeds others by > 37 log-units.
     jk = Vector{Float64}(undef, n)
     for i in 1:n
-        si = s_all - (isfinite(lls[i]) ? exp(lls[i] - m_max) : 0.0)
-        jk[i] = si > 0.0 ? (m_max + log(si / (n - 1))) : -Inf
+        mi = -Inf
+        for j in 1:n
+            j == i && continue
+            v = lls[j]
+            if isfinite(v) && v > mi
+                mi = v
+            end
+        end
+        if !isfinite(mi)
+            jk[i] = -Inf
+        else
+            si = 0.0
+            for j in 1:n
+                j == i && continue
+                v = lls[j]
+                if isfinite(v)
+                    si += exp(v - mi)
+                end
+            end
+            jk[i] = si > 0.0 ? (mi + log(si / (n - 1))) : -Inf
+        end
     end
     all(isfinite, jk) || return (lme, NaN)
     jk_mean = mean(jk)
@@ -239,7 +260,12 @@ function run_mif2(
     sky_pidx = Int[]
     sky_ep = Int[]
     n_epochs = isnothing(skyline) ? 1 : length(skyline.epoch_params)
+    infer_set = Set(infer_params)
+    seen_sky = Set{Pair{Symbol, Int}}()
     for (sym, ep) in skyline_infer_params
+        sym in infer_set && throw(ArgumentError("Parameter :$sym cannot appear in both infer_params and skyline_infer_params"))
+        ((sym => ep) in seen_sky) && throw(ArgumentError("Duplicate entry :$sym => $ep in skyline_infer_params"))
+        push!(seen_sky, sym => ep)
         idx = _mif2_param_idx(model, sym)
         idx > 0 || throw(ArgumentError("Unknown parameter :$sym in skyline_infer_params"))
         (1 <= ep <= n_epochs) || throw(BoundsError("Epoch $ep out of 1:$n_epochs for :$sym"))
@@ -312,13 +338,19 @@ function run_mif2(
     else
         Vector{Float64}[]
     end
-    if !isnothing(skyline)
-        for ep in base_sky_params
-            for (k, v) in pairs(fixed_params)
-                idx = _mif2_param_idx(model, k)
-                idx > 0 && (ep[idx] = Float64(v))
-            end
+
+    # Validate rho_pulses and case_data bounds upfront (matching run_rb_pf)
+    if !isnothing(rho_pulses)
+        for rp in rho_pulses
+            (length(rp.rho) == 1 || length(rp.rho) == model.n_demes) ||
+                throw(DimensionMismatch("RhoSamplePulse rho length ($(length(rp.rho))) must be 1 or model.n_demes ($(model.n_demes))"))
+            (tree.t0 - 1e-9 <= rp.time <= tree.tf + 1e-9) ||
+                throw(ArgumentError("RhoSamplePulse time ($(rp.time)) lies outside tree span [$(tree.t0), $(tree.tf)]"))
         end
+    end
+    if !isnothing(case_data)
+        (case_data.t_edges[1] >= tree.t0 - 1e-9 && case_data.t_edges[end] <= tree.tf + 1e-9) ||
+            throw(ArgumentError("CaseCountData span [$(case_data.t_edges[1]), $(case_data.t_edges[end])] must lie within tree span [$(tree.t0), $(tree.tf)]"))
     end
 
     # Prepare effective tree with epoch / rho / case boundaries injected once
@@ -823,10 +855,27 @@ function run_mif2(
     eval_lls = Float64[]
     if n_eval > 0
         sky_final = _build_mean_state(cur_mean_log)
+        u0_eval = copy(u0_mean)
+        if n_u0_inf > 0
+            need_int_eval = (mode === :exact_jump) ||
+                (mode === :hybrid && any(k -> u0_eval[k] < hybrid_threshold, model.infected_idx))
+            if need_int_eval
+                @inbounds for j in 1:n_u0_inf
+                    u0_eval[u0_sidx[j]] = max(1.0, round(u0_eval[u0_sidx[j]]))
+                end
+                if susc_idx > 0
+                    other = 0.0
+                    @inbounds for s in 1:n_sp
+                        s != susc_idx && (other += u0_eval[s])
+                    end
+                    u0_eval[susc_idx] = max(0.0, round(N_total_base - other))
+                end
+            end
+        end
         mg_final = if use_bridge
             try
                 build_sc_bridge_guide(
-                    model, tree_eff, u0_mean,
+                    model, tree_eff, u0_eval,
                     isnothing(sky_final) ? pvec_mean : nothing;
                     skyline=sky_final,
                     bridge_mode=sc_bridge_mode,
@@ -844,7 +893,7 @@ function run_mif2(
         sizehint!(eval_lls, n_eval)
         for _ in 1:n_eval
             r_ev = run_rb_pf(
-                model, tree_eff, u0_mean,
+                model, tree_eff, u0_eval,
                 isnothing(sky_final) ? pvec_mean : nothing;
                 Np=Np_eval,
                 mode=mode,
@@ -914,7 +963,7 @@ highest-likelihood MLE (`best`) alongside all individual start results.
 """
 function run_mif2_multistart(
     model::StochasticPhyloModel,
-    tree::Union{MGPTree, PhyloTree},
+    tree::MGPTree,
     u0,
     fixed_params::NamedTuple,
     infer_params::Vector{Symbol},
@@ -932,18 +981,17 @@ function run_mif2_multistart(
     n_s = length(starts)
     n_s >= 1 || throw(ArgumentError("init_starts must contain at least one starting point"))
 
-    mt = tree isa PhyloTree ? mgp_tree(tree) : tree
     seeds = [rand(rng, UInt64) for _ in 1:n_s]
     results = Vector{MIF2Result}(undef, n_s)
 
     if parallel_starts && Threads.nthreads() > 1 && n_s > 1
         Threads.@threads :dynamic for s in 1:n_s
-            results[s] = run_mif2(model, mt, u0, fixed_params, infer_params, starts[s];
+            results[s] = run_mif2(model, tree, u0, fixed_params, infer_params, starts[s];
                                   rng=StableRNG(seeds[s]), kwargs...)
         end
     else
         for s in 1:n_s
-            results[s] = run_mif2(model, mt, u0, fixed_params, infer_params, starts[s];
+            results[s] = run_mif2(model, tree, u0, fixed_params, infer_params, starts[s];
                                   rng=StableRNG(seeds[s]), kwargs...)
         end
     end
@@ -961,4 +1009,19 @@ function run_mif2_multistart(
 
     rt = (time_ns() - t0_ns) / 1e9
     return MIF2MultiStartResult(results[best_idx], best_idx, results, rt)
+end
+
+function run_mif2_multistart(
+    model::StochasticPhyloModel,
+    tree::PhyloTree,
+    u0,
+    fixed_params::NamedTuple,
+    infer_params::Vector{Symbol},
+    init_starts;
+    t0::Real=0.0,
+    tf::Union{Nothing, Real}=nothing,
+    kwargs...
+)
+    mt = mgp_tree(tree; t0=t0, tf=tf)
+    return run_mif2_multistart(model, mt, u0, fixed_params, infer_params, init_starts; kwargs...)
 end

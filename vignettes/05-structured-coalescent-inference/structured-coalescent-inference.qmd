@@ -163,7 +163,7 @@ display(round.(fit_sky.expected_jumps, digits = 2))
 fig_sky = Figure(size = (720, 340), fontsize = 12)
 ax_sky = Axis(fig_sky[1, 1];
     title = "Skyline Island Model: Inferred Effective Population Sizes Nₑ(t)",
-    xlabel = "Epoch (oldest → most recent)",
+    xlabel = "Epoch (most recent → oldest)",
     ylabel = "Effective population size Nₑ",
     yscale = log10
 )
@@ -176,4 +176,4 @@ axislegend(ax_sky; position = :lt, framevisible = false)
 fig_sky
 ```
 
-For general demographic models built with `build_demographic_process`, `phylandml`, `confint_phylandml`, and `laplace_confint_phylandml` provide full maximum-likelihood estimation and confidence intervals, while `ensemble_island_coalescent` pools estimates across a posterior sample of trees.
+For equilibrium island models (`gen_island_model`), `phylandml`, `confint_phylandml`, and `laplace_confint_phylandml` provide full maximum-likelihood estimation and confidence intervals, while `ensemble_island_coalescent` pools estimates across a posterior sample of trees.

@@ -29,7 +29,7 @@ using SciMLBase
 using StableRNGs
 using Statistics
 
-# Parse a sequentially sampled tree with both terminal tips and a sampled ancestor
+# Parse a sequentially sampled tree with four terminal tips
 nwk_lbdp = "((A:1.2,B:0.9):0.8,(C:1.5,D:1.1):0.6):0.5;"
 tree_lbdp = parse_mgp_newick(nwk_lbdp; t0 = 0.0, time = 2.6)
 

@@ -585,6 +585,8 @@ function run_cpm_pmmh(
     rng::AbstractRNG=Random.default_rng(),
 )
     t_start = time_ns()
+    (0 <= burnin < n_iter) ||
+        throw(ArgumentError("burnin ($burnin) must satisfy 0 <= burnin < n_iter ($n_iter)"))
     da_temper > 0.0 && isfinite(da_temper) ||
         throw(ArgumentError("da_temper must be finite and positive, got $da_temper"))
     0.0 <= indep_prop_prob <= 1.0 ||

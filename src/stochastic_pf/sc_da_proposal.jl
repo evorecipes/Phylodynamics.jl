@@ -1,7 +1,7 @@
 """
     sc_da_proposal.jl
 
-Fast, model-agnostic deterministic Volz (2012) marginal structured coalescent (`SC`) structured coalescent + sequential
+Fast, model-agnostic deterministic Volz (2012) marginal structured coalescent (`SC`) + sequential
 sampling-rate surrogate (`sc_mgp_surrogate_loglik`) and closure builders
 (`build_sc_da_surrogate`, `sc_mgp_laplace_fit`) for outer parameter-level
 Delayed-Acceptance PMMH / CPM-PMMH (`run_cpm_pmmh`).
@@ -11,7 +11,7 @@ Key features:
   from any compiled `StochasticPhyloModel` (`Catalyst.ReactionSystem`), supporting
   arbitrary `m >= 1` infected stages, same-stage and cross-stage transmission,
   migration/progression, destructive sampling outflow, and `SkylineSchedule`.
-- Backward Volz (2012) marginal structured coalescent (`SC`) (Müller et al. 2018 Eq. 2) marginal lineage-state integration
+- Backward Volz (2012) / Müller et al. (2018) marginal lineage-state integration
   along any `MGPTree` (both single-root trees and multi-root forests, with
   terminal and inline sampled ancestors) using unconditionally positive,
   simplex-preserving 2nd-order Strang splitting with closed-form 2×2 matrix
@@ -740,7 +740,7 @@ end
                                 finite_sample_F=true, min_y=1e-6,
                                 skyline=nothing, workspace=nothing) -> Float64
 
-Fast, model-agnostic deterministic Volz (2012) marginal structured coalescent (`SC`) structured coalescent + optional
+Fast, model-agnostic deterministic Volz (2012) marginal structured coalescent (`SC`) + optional
 sequential sampling-rate surrogate log-likelihood evaluated directly on any
 `StochasticPhyloModel` and `MGPTree` (single-root trees or multi-root forests,
 with terminal and inline sampled ancestors, and arbitrary `m >= 1` infected stages).
@@ -1119,7 +1119,7 @@ surrogate posterior in unconstrained log-parameter space on ANY `MGPTree`
 
 Returns `(init_vals, log_map, laplace_cov, proposal_cov, neg_hessian,
 logpost_map, converged, da_loglik)` ready to pass into `run_cpm_pmmh` for
-Volz (2012) marginal structured coalescent (`SC`)-Laplace RW preconditioning (`proposal_cov`), independent/mixture
+SC-Laplace RW preconditioning (`proposal_cov`), independent/mixture
 Student-t proposals (`indep_prop_mean=fit.log_map`,
 `indep_prop_cov=fit.laplace_cov`), and Delayed Acceptance (`da_loglik=fit.da_loglik`).
 """

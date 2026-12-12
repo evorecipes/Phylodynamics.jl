@@ -192,10 +192,10 @@ function fit_structured_coalescent(
 end
 
 """
-    profile_structured_coalescent(tree_m1::PhyloTree, tree_m2::PhyloTree, tree_m3::PhyloTree; likelihood::Symbol=:QL)
+    profile_structured_coalescent(tree_m1::PhyloTree, tree_m2::PhyloTree, tree_m3::PhyloTree; likelihood::Symbol=:PL2)
 
-Compute 1D profile log-likelihood curves for `epsilon` (on `tree_m1`), `phi` (on `tree_m2`),
-and `psi` (on `tree_m3`), plus a 2D `(epsilon, phi)` surface on `tree_m2`.
+Compute 1D profile log-likelihood curves for `phi` on `tree_m1` (returned under `profile_eps`)
+and `tree_m2` (`profile_phi`), and for `psi` on `tree_m2` and `tree_m3` (`profile_psi`).
 """
 function profile_structured_coalescent(
     tree_m1::PhyloTree,

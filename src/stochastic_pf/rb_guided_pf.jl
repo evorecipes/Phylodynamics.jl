@@ -640,15 +640,6 @@ end
 # Pre-Allocated Contiguous Particle Filter Workspace (`RBParticleFilterWorkspace`)
 # ---------------------------------------------------------------------------
 
-"""
-    RBParticleFilterWorkspace
-
-Reusable zero-allocation workspace for `run_rb_pf`, storing contiguous
-column-major particle arrays (`X_arr`: `n_sp × Np`, `Q_arr`: `m × n_lin × Np`),
-resampling buffers, and pre-allocated `DoobGuide` + `FSMarkovGuide` buffers.
-Passing a persistent workspace inside `run_cpm_pmmh` eliminates virtually all
-per-iteration heap allocations and ODE setup overhead.
-"""
 struct _RBParticleScratch
     a_raw::Vector{Float64}
     a_prop::Vector{Float64}
@@ -706,6 +697,15 @@ function _RBParticleScratch(n_sp::Int, m::Int, max_slots::Int, n_rxns::Int, max_
     )
 end
 
+"""
+    RBParticleFilterWorkspace
+
+Reusable zero-allocation workspace for [`run_rb_pf`](@ref), storing contiguous
+column-major particle arrays (`X_arr`: `n_sp × Np`, `Q_arr`: `m × n_lin × Np`),
+resampling buffers, and pre-allocated `DoobGuide` + `FSMarkovGuide` buffers.
+Passing a persistent workspace inside `run_cpm_pmmh` eliminates virtually all
+per-iteration heap allocations and ODE setup overhead.
+"""
 mutable struct RBParticleFilterWorkspace
     Np::Int
     n_sp::Int
@@ -2102,6 +2102,22 @@ end
     return length(rp.rho) == 1 ? rp.rho[1] : rp.rho[k]
 end
 
+"""
+    run_rb_pf(model::StochasticPhyloModel, tree::MGPTree, u0, params;
+              Np=128, mode=:hybrid, hybrid_threshold=25.0, twist_strength=0.0,
+              dt_max=0.1, n_cle_substeps=0, resample_threshold=0.5,
+              sort_resample=false, parallel=false, skyline=nothing,
+              rho_pulses=nothing, case_data=nothing, sc_guide=nothing,
+              workspace=nothing, noise=nothing, rng=Random.default_rng()) -> PFResult
+
+Run the marginal-lineage (Rao–Blackwellized) forward-in-time stochastic phylodynamic
+particle filter on `tree` under compiled `model`. Supports `:exact_jump`, `:cle`,
+and `:hybrid` (exact discrete Gillespie jumps below `hybrid_threshold`, Esscher-tilted
+Chemical Langevin diffusion above), optional Volz (2012) structured-coalescent bridge
+guiding (`sc_guide::SCBridgeGuide`), piecewise-constant `skyline`, contemporaneous
+`rho_pulses`, epidemiological `case_data`, correlated noise (`noise::PFNoise`), and
+multi-threaded particle chunks (`parallel=true`).
+"""
 function run_rb_pf(
     model::StochasticPhyloModel,
     tree::MGPTree,
