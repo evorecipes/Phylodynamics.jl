@@ -367,6 +367,215 @@ end
 
 # Adaptive Dormand-Prince RK45 (5(4) FSAL) integrator for constant diagonal island SC ODE.
 # Generic over T <: Real so ForwardDiff.Dual derivatives propagate through every stage cleanly.
+# ForwardDiff-compatible column-stochastic matrix exponential exp(dt * R) for stiff SC intervals
+function _sc_expm_col_gen(R::Matrix{T}, dt::Float64, m::Int)::Matrix{T} where {T<:Real}
+    z_T = zero(T)
+    o_T = one(T)
+    M = Matrix{T}(undef, m, m)
+    if m == 2
+        @inbounds begin
+            r12 = _primal_val(R[1, 2]) > 0.0 ? R[1, 2] : z_T
+            r21 = _primal_val(R[2, 1]) > 0.0 ? R[2, 1] : z_T
+            lam = r12 + r21
+            if _primal_val(lam) * dt <= 1e-15
+                M[1, 1] = o_T; M[1, 2] = z_T
+                M[2, 1] = z_T; M[2, 2] = o_T
+            else
+                inv_lam = o_T / lam
+                π1 = r12 * inv_lam
+                π2 = r21 * inv_lam
+                e = exp(-lam * dt)
+                om = o_T - e
+                M[1, 1] = π1 + π2 * e
+                M[2, 1] = π2 * om
+                M[1, 2] = π1 * om
+                M[2, 2] = π2 + π1 * e
+            end
+        end
+        return M
+    end
+    max_diag = 0.0
+    @inbounds for l in 1:m
+        d = -_primal_val(R[l, l]) * dt
+        d > max_diag && (max_diag = d)
+    end
+    if max_diag <= 1e-15
+        @inbounds for j in 1:m, i in 1:m
+            M[i, j] = (i == j) ? o_T : z_T
+        end
+        return M
+    end
+    s = 0
+    scale = 1.0
+    while max_diag * scale > 0.125 && s < 45
+        s += 1
+        scale *= 0.5
+    end
+    T1 = (dt * scale) .* R
+    I_m = Matrix{T}(I, m, m)
+    M = I_m + T1 * (I_m + (T1 * T(0.5)) * (I_m + (T1 * T(1.0 / 3.0)) * (I_m + (T1 * T(0.25)) * (I_m + (T1 * T(0.2)) * (I_m + T1 * T(1.0 / 6.0))))))
+    for _ in 1:s
+        M = M * M
+    end
+    @inbounds for j in 1:m
+        cs = z_T
+        for i in 1:m
+            v = _primal_val(M[i, j]) > 0.0 ? M[i, j] : z_T
+            M[i, j] = v
+            cs += v
+        end
+        if _primal_val(cs) > 0.0
+            inv_cs = o_T / cs
+            for i in 1:m
+                M[i, j] *= inv_cs
+            end
+        end
+    end
+    return M
+end
+
+# Single 2nd-order Strang step: half exact migration -> coalescent hazard & survival -> half exact migration
+@inline function _sc_strang_step_diag!(
+    P::AbstractMatrix{T},
+    M_half::Matrix{T},
+    coal_rate::Vector{T},
+    dh::Float64,
+    A::Vector{T},
+    P_tmp::AbstractMatrix{T},
+)::T where {T<:Real}
+    m, n = size(P)
+    z_T = zero(T)
+    o_T = one(T)
+
+    # 1. Half-step exact migration (pins P to quasi-stationary state when migration is stiff)
+    @inbounds for z in 1:n
+        s = z_T
+        for i in 1:m
+            acc = z_T
+            for j in 1:m
+                acc += M_half[i, j] * P[j, z]
+            end
+            acc = _primal_val(acc) > 0.0 ? acc : z_T
+            P_tmp[i, z] = acc
+            s += acc
+        end
+        if _primal_val(s) > 0.0
+            inv_s = o_T / s
+            for i in 1:m
+                P[i, z] = P_tmp[i, z] * inv_s
+            end
+        end
+    end
+
+    # 2. Coalescent hazard quadrature and conditioning survival step
+    L_step = z_T
+    if n >= 2
+        @inbounds begin
+            for k in 1:m
+                A[k] = z_T
+            end
+            for z in 1:n, k in 1:m
+                A[k] += P[k, z]
+            end
+            dL = z_T
+            for k in 1:m
+                sk2 = z_T
+                for z in 1:n
+                    pkz = P[k, z]
+                    sk2 += pkz * pkz
+                end
+                pairs_k = T(0.5) * (A[k] * A[k] - sk2)
+                if _primal_val(pairs_k) > 0.0
+                    dL += coal_rate[k] * pairs_k
+                end
+            end
+            L_step = dh * dL
+
+            for z in 1:n
+                s = z_T
+                for k in 1:m
+                    other_k = A[k] - P[k, z]
+                    rk = _primal_val(other_k) > 0.0 ? (coal_rate[k] * other_k) : z_T
+                    v = P[k, z] * exp(-dh * rk)
+                    v = _primal_val(v) > 0.0 ? v : z_T
+                    P_tmp[k, z] = v
+                    s += v
+                end
+                if _primal_val(s) > 0.0
+                    inv_s = o_T / s
+                    for k in 1:m
+                        P[k, z] = P_tmp[k, z] * inv_s
+                    end
+                end
+            end
+        end
+    end
+
+    # 3. Second half-step exact migration
+    @inbounds for z in 1:n
+        s = z_T
+        for i in 1:m
+            acc = z_T
+            for j in 1:m
+                acc += M_half[i, j] * P[j, z]
+            end
+            acc = _primal_val(acc) > 0.0 ? acc : z_T
+            P_tmp[i, z] = acc
+            s += acc
+        end
+        if _primal_val(s) > 0.0
+            inv_s = o_T / s
+            for i in 1:m
+                P[i, z] = P_tmp[i, z] * inv_s
+            end
+        end
+    end
+
+    return L_step
+end
+
+# Unconditionally A-stable 2nd-order Strang splitting for stiff migration intervals in diagonal-coalescent SC.
+# Includes a short graded boundary layer (4 geometric steps on the 1/max_mig timescale) to capture rapid
+# initial lineage relaxation accurately before stepping across the quasi-stationary bulk of the interval.
+function _sc_integrate_stiff_strang_diag!(
+    P::AbstractMatrix{T},
+    R::Matrix{T},
+    coal_rate::Vector{T},
+    dt_tot::Float64,
+    max_mig::Float64,
+    max_coal::Float64,
+    A::Vector{T},
+    P_tmp::AbstractMatrix{T},
+)::T where {T<:Real}
+    m, _ = size(P)
+    L = zero(T)
+    dt_rem = dt_tot
+
+    if max_mig > 0.0 && isfinite(max_mig)
+        tau = 1.0 / max_mig
+        # 4 graded steps covering 8*tau (at most 25% of dt_tot) to resolve initial fast transient
+        bl_total = 8.0 * tau
+        if bl_total < 0.25 * dt_tot && bl_total > 0.0
+            for mult in (0.25, 0.75, 2.0, 5.0)
+                dh_bl = mult * tau
+                M_bl = _sc_expm_col_gen(R, 0.5 * dh_bl, m)
+                L += _sc_strang_step_diag!(P, M_bl, coal_rate, dh_bl, A, P_tmp)
+            end
+            dt_rem -= bl_total
+        end
+    end
+
+    raw_sub = max(4.0, max_coal * dt_rem / 0.08)
+    n_sub = (!isfinite(raw_sub) || raw_sub >= 128.0) ? 128 : max(4, ceil(Int, raw_sub))
+    dh = dt_rem / n_sub
+    M_half = _sc_expm_col_gen(R, 0.5 * dh, m)
+
+    for _ in 1:n_sub
+        L += _sc_strang_step_diag!(P, M_half, coal_rate, dh, A, P_tmp)
+    end
+    return L
+end
+
 function _dopri5_sc_diag!(
     P::AbstractMatrix{T},
     P_tmp::AbstractMatrix{T},
@@ -436,6 +645,20 @@ function _dopri5_sc_diag!(
     surv_f = rec_k ? zeros(Float64, m) : Float64[]
     tmp_B1 = rec_k ? zeros(Float64, m, m) : zeros(Float64, 0, 0)
     tmp_B2 = rec_k ? zeros(Float64, m, m) : zeros(Float64, 0, 0)
+
+    # Stiff-migration fast path: unconditionally A-stable exact matrix-exponential Strang splitting
+    # prevents DOPRI5 step-size collapse during extreme L-BFGS trial evaluations (e.g. rate_mode=:forward).
+    max_mig = 0.0
+    max_coal = 0.0
+    @inbounds for k in 1:m
+        mk = -_primal_val(R[k, k])
+        ck = _primal_val(coal_rate[k]) * _primal_val(A[k])
+        mk > max_mig && (max_mig = mk)
+        ck > max_coal && (max_coal = ck)
+    end
+    if !rec_k && max_mig * dt_tot > 250.0
+        return _sc_integrate_stiff_strang_diag!(P, R, coal_rate, dt_tot, max_mig, max_coal, A, P_tmp)
+    end
 
     # Dormand-Prince 5(4) coefficients
     a21 = 1.0 / 5.0

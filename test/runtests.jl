@@ -374,6 +374,18 @@ include("coalescent_symbolics.jl")
         @test all(isfinite, ens_sc.summary.estimate)
         @test all(r -> r.ci_lower < r.estimate < r.ci_upper, eachrow(ens_sc.summary))
         @test isapprox(sum(values(ens_sc.root_probs)), 1.0; atol=1e-9)
+
+        # Stiff-migration SC Strang-splitting fast path: zero DOPRI5 warnings and exact ForwardDiff gradient
+        bdt_stiff = trees_ens[1]
+        ll_stiff = @test_logs sc_colik(bdt_stiff, [50.0, 5.0], [0.0 1e7; 1e-3 0.0])
+        @test isfinite(ll_stiff)
+        f_stiff_ad(v) = sc_colik(bdt_stiff, [exp(v[1]), exp(v[2])], [0.0 exp(v[3]); exp(v[4]) 0.0])
+        x_stiff = [log(50.0), log(5.0), log(1e7), log(1e-3)]
+        g_ad_stiff = ForwardDiff.gradient(f_stiff_ad, x_stiff)
+        eps_s = 1e-6
+        g_fd_stiff = [(f_stiff_ad(x_stiff .+ eps_s .* (1:4 .== i)) - f_stiff_ad(x_stiff .- eps_s .* (1:4 .== i))) / (2 * eps_s) for i in 1:4]
+        @test all(isfinite, g_ad_stiff)
+        @test maximum(abs.(g_ad_stiff .- g_fd_stiff) ./ max.(1.0, abs.(g_fd_stiff))) < 1e-5
     end
 
     @testset "6. Reference Data Verification" begin
