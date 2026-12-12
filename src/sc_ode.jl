@@ -635,11 +635,11 @@ function _dopri5_sc_diag!(
     h = h0
     L = z_T
     steps = 0
-    max_steps = 50_000
     h_eps = 1e-14 * max(1.0, abs(h1))
 
     # Optional kernel-recording scratch buffers (only for Float64)
     rec_k = (B_mats !== nothing && T === Float64)
+    max_steps = rec_k ? 50_000 : 10_000
     phi_diag_f = rec_k ? diagm(0 => Float64[_primal_val(coal_rate[k]) for k in 1:m]) : zeros(Float64, 0, 0)
     A_k_f = rec_k ? zeros(Float64, m) : Float64[]
     surv_f = rec_k ? zeros(Float64, m) : Float64[]
@@ -788,7 +788,21 @@ function _dopri5_sc_diag!(
     end
 
     if h < h1 - h_eps
-        @warn "SC DOPRI5 integrator reached max_steps=$max_steps before target height" h h1
+        if !rec_k
+            rem_dt = h1 - h
+            rem_coal = 0.0
+            @inbounds for k in 1:m
+                s_k = 0.0
+                for z in 1:n
+                    s_k += _primal_val(P[k, z])
+                end
+                ck = _primal_val(coal_rate[k]) * s_k
+                ck > rem_coal && (rem_coal = ck)
+            end
+            L += _sc_integrate_stiff_strang_diag!(P, R, coal_rate, rem_dt, max_mig, rem_coal, A, P_tmp)
+        else
+            @warn "SC DOPRI5 integrator reached max_steps=$max_steps before target height" h h1
+        end
     end
 
     return L
