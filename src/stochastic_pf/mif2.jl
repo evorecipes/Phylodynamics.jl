@@ -757,7 +757,7 @@ function run_mif2(
                 )
             end
 
-            lse = _pf_logsumexp(logw)
+            lse = _pf_logsumexp(@view logw[1:Np])
             if !isfinite(lse)
                 collapsed = true
                 break

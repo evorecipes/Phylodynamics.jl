@@ -157,8 +157,7 @@ end
     return m + log(s)
 end
 
-function _pf_systematic_resample!(ancestors::Vector{Int}, weights::Vector{Float64}, u0::Float64)
-    Np = length(weights)
+function _pf_systematic_resample!(ancestors::AbstractVector{Int}, weights::AbstractVector{Float64}, u0::Float64, Np::Int=length(weights))
     cdf = weights[1]
     j = 1
     invNp = 1.0 / Np

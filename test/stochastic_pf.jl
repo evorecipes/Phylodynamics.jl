@@ -1491,6 +1491,49 @@ end
         # (e) run_cpm_pmmh validates 0 <= burnin < n_iter
         @test_throws ArgumentError run_cpm_pmmh(lbdp_m2, t_sc, (I=1.0,), (μ=0.4, ψ=0.0, χ=0.3), [:λ], [1.0],
                                                 θ -> 0.0; n_iter=10, burnin=10, Np=16)
+
+        # Codex (gpt-6.2-astra) review regressions:
+        # (f) run_rb_pf likelihood is invariant to workspace capacity (ws.Np >= Np), sorted or unsorted
+        t_one = parse_mgp_newick("[&&PhyloPOMP type=sample]:1.0;"; t0=0.0, time=1.0)
+        p_one = (λ=0.0, μ=0.0, ψ=1.0, χ=0.0)
+        ws16 = RBParticleFilterWorkspace(lbdp_m2, t_one, 16)
+        ws64 = RBParticleFilterWorkspace(lbdp_m2, t_one, 64)
+        for m_mode in (:exact_jump, :cle), sr in (false, true)
+            r_16 = run_rb_pf(lbdp_m2, t_one, (I=1.0,), p_one; Np=16, mode=m_mode, sort_resample=sr, workspace=ws16, rng=StableRNG(9701))
+            r_64 = run_rb_pf(lbdp_m2, t_one, (I=1.0,), p_one; Np=16, mode=m_mode, sort_resample=sr, workspace=ws64, rng=StableRNG(9701))
+            @test r_16.loglik == r_64.loglik
+        end
+        # (g) sc_mgp_surrogate_loglik resolves narrow skyline epochs even at coarse n_grid=3
+        sky_narrow = SkylineSchedule(lbdp_m2, [0.1, 0.12], [p_one, merge(p_one, (ψ=101.0,)), p_one])
+        ll_g3 = sc_mgp_surrogate_loglik(lbdp_m2, t_one, (I=1.0,), p_one; skyline=sky_narrow, n_grid=3)
+        ll_g1001 = sc_mgp_surrogate_loglik(lbdp_m2, t_one, (I=1.0,), p_one; skyline=sky_narrow, n_grid=1001)
+        @test isapprox(ll_g3, -3.0; atol=1e-9)
+        @test isapprox(ll_g3, ll_g1001; atol=1e-9)
+        # (h) build_sc_da_surrogate handles extreme log-parameters without InexactError
+        f_ext = build_sc_da_surrogate(lbdp_m2, t_one, (I=1.0,), p_one, [:λ])
+        @test f_ext([60.0]) isa Float64
+        # (i) run_exact_da_pmmh preserves exact detailed balance when Stage-1 collapse prob depends on theta
+        rng_col = StableRNG(9702)
+        surr_col = x -> (x[1] < 0.0 && rand(rng_col) < 0.75) ? -Inf : 0.0
+        ex_flat = x -> 0.0
+        lp_unif_log = θ -> (exp(-1.0) <= θ[1] <= exp(1.0)) ? -log(θ[1]) : -Inf
+        res_da_bal = run_exact_da_pmmh(surr_col, ex_flat, [:θ], [1.0], lp_unif_log;
+                                       n_iter=6000, burnin=500, warmup_surrogate=0, K=2, proposal_sd=0.8,
+                                       refresh_u1=true, rng=StableRNG(9703))
+        frac_neg = mean(res_da_bal.log_chain[501:end, 1] .< 0.0)
+        @test 0.44 < frac_neg < 0.56
+        # (j) colik_pik_fgy and ace reject unknown/obsolete likelihood symbols
+        bdt_v = DatedTree(
+            read_newick("((A_1:1.0,B_1:1.0):1.0,(C_2:1.0,D_2:1.0):1.0);");
+            sampleTimes=[2.0, 2.0, 2.0, 2.0],
+            sampleStates=[1.0 0.0; 1.0 0.0; 0.0 1.0; 0.0 1.0],
+            demes=["1", "2"],
+        )
+        tfgy_v = TFGY([2.0, 0.0], [zeros(2, 2), zeros(2, 2)], [zeros(2, 2), zeros(2, 2)],
+                      [[10.0, 10.0], [10.0, 10.0]], [[0.0, 0.0], [0.0, 0.0]], ["1", "2"])
+        @test_throws ArgumentError colik_pik_fgy(bdt_v, tfgy_v; likelihood=:MASCOT)
+        @test_throws ArgumentError colik_pik_fgy(bdt_v, tfgy_v; likelihood=:BOGUS)
+        @test_throws ArgumentError ace(bdt_v, tfgy_v; likelihood=:MASCOT)
     end
 
 end

@@ -1227,13 +1227,14 @@ function run_exact_da_pmmh(
     s1_moved = falses(n_iter)
 
     for it in 1:n_iter
-        # Exact Gibbs refresh of Stage-1 noise u1 (u1 ⟂ (θ, u2) under extended target)
+        # Exact Gibbs refresh of Stage-1 noise u1 (u1 ⟂ (θ, u2) under extended target).
+        # If the refreshed Stage-1 surrogate collapses (-Inf), keep cur_surr_ll = -Inf and
+        # skip the K-step inner proposal so both forward and reverse fluxes carry the exact
+        # symmetric non-collapse indicator I[L_1(θ, u_1) > 0] I[L_1(θ', u_1') > 0].
         if refresh_u1
             ref_ll = _safe_eval(surrogate_ll, cur_θlog)
             n_surr_evals += 1
-            if isfinite(ref_ll)
-                cur_surr_ll = ref_ll
-            end
+            cur_surr_ll = ref_ll
         end
 
         # K-step reversible Stage-1 symmetric RW pseudo-marginal transition
@@ -1244,26 +1245,28 @@ function run_exact_da_pmmh(
         inner_surr_lpost = inner_surr_ll + inner_lp
         moved = false
 
-        for _ in 1:K
-            randn!(rng, z_buf)
-            mul!(step_buf, L_prop, z_buf)
-            @inbounds for j in 1:d
-                cand_θlog[j] = inner_θlog[j] + step_buf[j]
-                cand_θ[j] = exp(cand_θlog[j])
-            end
-            cand_lp = log_prior_fn(cand_θ) + sum(cand_θlog)
-            if isfinite(cand_lp)
-                cand_surr_ll = _safe_eval(surrogate_ll, cand_θlog)
-                n_surr_evals += 1
-                if isfinite(cand_surr_ll)
-                    cand_surr_lpost = cand_surr_ll + cand_lp
-                    if log(rand(rng)) < (cand_surr_lpost - inner_surr_lpost)
-                        copyto!(inner_θlog, cand_θlog)
-                        copyto!(inner_θ, cand_θ)
-                        inner_lp = cand_lp
-                        inner_surr_ll = cand_surr_ll
-                        inner_surr_lpost = cand_surr_lpost
-                        moved = true
+        if isfinite(cur_surr_ll)
+            for _ in 1:K
+                randn!(rng, z_buf)
+                mul!(step_buf, L_prop, z_buf)
+                @inbounds for j in 1:d
+                    cand_θlog[j] = inner_θlog[j] + step_buf[j]
+                    cand_θ[j] = exp(cand_θlog[j])
+                end
+                cand_lp = log_prior_fn(cand_θ) + sum(cand_θlog)
+                if isfinite(cand_lp)
+                    cand_surr_ll = _safe_eval(surrogate_ll, cand_θlog)
+                    n_surr_evals += 1
+                    if isfinite(cand_surr_ll)
+                        cand_surr_lpost = cand_surr_ll + cand_lp
+                        if log(rand(rng)) < (cand_surr_lpost - inner_surr_lpost)
+                            copyto!(inner_θlog, cand_θlog)
+                            copyto!(inner_θ, cand_θ)
+                            inner_lp = cand_lp
+                            inner_surr_ll = cand_surr_ll
+                            inner_surr_lpost = cand_surr_lpost
+                            moved = true
+                        end
                     end
                 end
             end

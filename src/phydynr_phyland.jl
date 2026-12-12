@@ -781,6 +781,13 @@ function _new_nodes_order(nn::Vector{Int}, extantLines::Vector{Int}, bdt::DatedT
 end
 
 
+@inline function _validate_sc_likelihood(likelihood::Symbol)
+    if likelihood === :SC || likelihood === :PL2 || likelihood === :PL1 || likelihood === :QL
+        return nothing
+    end
+    throw(ArgumentError("Unsupported structured coalescent likelihood=:$(likelihood). Expected one of :SC, :PL2, :PL1, or :QL."))
+end
+
 # Generic ForwardDiff-compatible structured coalescent log-likelihood evaluator (no mutation of bdt)
 function _colik_pik_fgy_typed(
     bdt_in::DatedTree,
@@ -801,6 +808,7 @@ function _colik_pik_fgy_typed(
     extantAtEvent_list::Union{Nothing,Vector{Vector{Int}}} = nothing,
     nodesAtHeight::Union{Nothing,Vector{Vector{Int}}} = nothing
 ) where {T<:Real}
+    _validate_sc_likelihood(likelihood)
     t0 = tfgy.times[end]
     if min(bdt_in.maxHeight, maxHeight) > (bdt_in.maxSampleTime - t0) && timeOfOriginBoundaryCondition
         return T(-Inf)
@@ -981,6 +989,7 @@ function colik_pik_fgy(
     extantAtEvent_list::Union{Nothing,Vector{Vector{Int}}} = nothing,
     nodesAtHeight::Union{Nothing,Vector{Vector{Int}}} = nothing
 ) where {T<:Real}
+    _validate_sc_likelihood(likelihood)
     T_eff = sampleStates === nothing ? T : promote_type(T, eltype(sampleStates))
     if T_eff !== Float64
         returnTree && throw(ArgumentError("returnTree=true requires Float64 TFGY and sampleStates, got $T_eff"))
@@ -1348,6 +1357,7 @@ function ace(
     atol::Float64 = 1e-6,
     min_y::Float64 = 1e-6
 )::DatedTree
+    _validate_sc_likelihood(likelihood)
     m = bdt_in.m
     ntot = bdt_in.n + bdt_in.Nnode
     res_colik = colik_pik_fgy(

@@ -178,52 +178,83 @@ function _solve_sc_demography!(
             end
         end
         isfinite(max_rate) || return (false, 0.0)
-        n_sub = max(1, min(32, ceil(Int, max_rate * dt_grid / 0.30)))
-        h = dt_grid / n_sub
-        h6 = h / 6.0
-
         k1x, k2x, k3x, k4x, ut, um = ws.k1_x, ws.k2_x, ws.k3_x, ws.k4_x, ws.u_tmp, ws.u_mid
-        @inbounds for j in 1:(n_grid - 1)
-            t_j = ws.t_grid[j]
-            pv_j = isnothing(skyline) ? pvec : skyline_params_at(skyline, t_j + 0.5 * dt_grid)
-            for i in 1:n_sp
-                ut[i] = ws.X_ref[i, j]
-            end
-            for s_i in 1:n_sub
-                ts0 = t_j + (s_i - 1) * h
+
+        @inline function _rk4_subsegment!(ta::Float64, tb::Float64, pv_seg::Vector{Float64})::Tuple{Bool, Float64}
+            seg_dt = tb - ta
+            seg_dt <= 0.0 && return (true, 0.0)
+            raw_sub = max_rate * seg_dt / 0.30
+            n_sub_seg = (!isfinite(raw_sub) || raw_sub >= 32.0) ? 32 : max(1, ceil(Int, raw_sub))
+            h = seg_dt / n_sub_seg
+            h6 = h / 6.0
+            dΛ = 0.0
+            @inbounds for s_i in 1:n_sub_seg
+                ts0 = ta + (s_i - 1) * h
                 tsm = ts0 + 0.5 * h
                 ts1 = ts0 + h
 
-                s1 = _total_sampling_rate(ut, model, pv_j)
-                _eval_det_rhs!(k1x, ut, model, pv_j, ts0)
+                s1 = _total_sampling_rate(ut, model, pv_seg)
+                _eval_det_rhs!(k1x, ut, model, pv_seg, ts0)
                 for i in 1:n_sp
                     v = ut[i] + 0.5 * h * k1x[i]
                     um[i] = v > 0.0 ? v : 0.0
                 end
 
-                s2 = _total_sampling_rate(um, model, pv_j)
-                _eval_det_rhs!(k2x, um, model, pv_j, tsm)
+                s2 = _total_sampling_rate(um, model, pv_seg)
+                _eval_det_rhs!(k2x, um, model, pv_seg, tsm)
                 for i in 1:n_sp
                     v = ut[i] + 0.5 * h * k2x[i]
                     um[i] = v > 0.0 ? v : 0.0
                 end
 
-                s3 = _total_sampling_rate(um, model, pv_j)
-                _eval_det_rhs!(k3x, um, model, pv_j, tsm)
+                s3 = _total_sampling_rate(um, model, pv_seg)
+                _eval_det_rhs!(k3x, um, model, pv_seg, tsm)
                 for i in 1:n_sp
                     v = ut[i] + h * k3x[i]
                     um[i] = v > 0.0 ? v : 0.0
                 end
 
-                s4 = _total_sampling_rate(um, model, pv_j)
-                _eval_det_rhs!(k4x, um, model, pv_j, ts1)
+                s4 = _total_sampling_rate(um, model, pv_seg)
+                _eval_det_rhs!(k4x, um, model, pv_seg, ts1)
 
                 for i in 1:n_sp
                     v = ut[i] + h6 * (k1x[i] + 2.0 * k2x[i] + 2.0 * k3x[i] + k4x[i])
                     (isfinite(v) && v < 1e100) || return (false, 0.0)
                     ut[i] = v > 0.0 ? v : 0.0
                 end
-                Λ_samp += h6 * (s1 + 2.0 * s2 + 2.0 * s3 + s4)
+                dΛ += h6 * (s1 + 2.0 * s2 + 2.0 * s3 + s4)
+                (isfinite(dΛ) && dΛ < 1e100) || return (false, 0.0)
+            end
+            return (true, dΛ)
+        end
+
+        @inbounds for j in 1:(n_grid - 1)
+            t_j = ws.t_grid[j]
+            t_next = ws.t_grid[j + 1]
+            for i in 1:n_sp
+                ut[i] = ws.X_ref[i, j]
+            end
+            if isnothing(skyline) || isempty(skyline.change_times)
+                ok_seg, dΛ = _rk4_subsegment!(t_j, t_next, isnothing(skyline) ? pvec : skyline.epoch_params[1])
+                ok_seg || return (false, 0.0)
+                Λ_samp += dΛ
+                (isfinite(Λ_samp) && Λ_samp < 1e100) || return (false, 0.0)
+            else
+                ta = t_j
+                for tc in skyline.change_times
+                    if tc > ta && tc < t_next
+                        pv_seg = skyline_params_at(skyline, 0.5 * (ta + tc))
+                        ok_seg, dΛ = _rk4_subsegment!(ta, tc, pv_seg)
+                        ok_seg || return (false, 0.0)
+                        Λ_samp += dΛ
+                        (isfinite(Λ_samp) && Λ_samp < 1e100) || return (false, 0.0)
+                        ta = tc
+                    end
+                end
+                pv_seg = skyline_params_at(skyline, 0.5 * (ta + t_next))
+                ok_seg, dΛ = _rk4_subsegment!(ta, t_next, pv_seg)
+                ok_seg || return (false, 0.0)
+                Λ_samp += dΛ
                 (isfinite(Λ_samp) && Λ_samp < 1e100) || return (false, 0.0)
             end
             for i in 1:n_sp
@@ -532,7 +563,8 @@ function _propagate_sc_interval!(
     # Fast exact path for 1-deme models (SIR, LBDP): pure Kingman/Volz coalescent integral
     if m == 1
         n_act < 2 && return 0.0
-        n_sub = max(1, min(32, ceil(Int, dt / max(dt_grid, 1e-6))))
+        raw_sub1 = dt / max(dt_grid, 1e-6)
+        n_sub = (!isfinite(raw_sub1) || raw_sub1 >= 32.0) ? 32 : max(1, ceil(Int, raw_sub1))
         dh = dt / n_sub
         pair_fac = Float64(n_act * (n_act - 1)) # 2 * binom(n_act, 2)
         L_int = 0.0
@@ -569,8 +601,10 @@ function _propagate_sc_interval!(
         end
     end
     c_scale = (n_act > 1 ? (n_act - 1) * max_phi : 0.0)
-    n_sub_grid = dt_grid > 0.0 ? ceil(Int, dt / max(dt_grid, 0.25)) : 1
-    n_sub_coal = ceil(Int, c_scale * dt / 0.25)
+    raw_grid = dt_grid > 0.0 ? dt / max(dt_grid, 0.25) : 1.0
+    raw_coal = c_scale * dt / 0.25
+    n_sub_grid = (!isfinite(raw_grid) || raw_grid >= 32.0) ? 32 : max(1, ceil(Int, raw_grid))
+    n_sub_coal = (!isfinite(raw_coal) || raw_coal >= 32.0) ? 32 : max(1, ceil(Int, raw_coal))
     n_sub = max(1, min(32, max(n_sub_grid, n_sub_coal)))
     dh = dt / n_sub
     half_dh = 0.5 * dh

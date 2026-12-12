@@ -271,7 +271,8 @@ function build_doob_guide!(
             end
         end
     end
-    n_sub = max(1, min(16, ceil(Int, max_rate * dt_grid / 0.30)))
+    raw_sub = max_rate * dt_grid / 0.30
+    n_sub = (!isfinite(raw_sub) || raw_sub >= 16.0) ? 16 : max(1, ceil(Int, raw_sub))
     h = dt_grid / n_sub
 
     k1x, k2x, k3x, k4x, ut = dg.k1_x, dg.k2_x, dg.k3_x, dg.k4_x, dg.u_tmp
@@ -3684,7 +3685,7 @@ function _run_rb_pf_core(
             n_cle_clips += n_cl
         end
 
-        lse = _pf_logsumexp(logw)
+        lse = _pf_logsumexp(@view logw[1:Np])
         if !isfinite(lse)
             rt = (time_ns() - t_start) / 1e6
             et_dead = record_ess ? copy(view(ess_trace, 1:n_ess_recorded)) : Float64[]
@@ -3744,7 +3745,7 @@ function _run_rb_pf_core(
                             sort_keys_u32[p] = _hilbert_index_2d(ix, iy)
                             ord[p] = p
                         end
-                        sortperm!(ord, sort_keys_u32)
+                        sortperm!(@view(ord[1:Np]), @view(sort_keys_u32[1:Np]))
                     else
                         @inbounds for p in 1:Np
                             sk = 0.0
@@ -3754,12 +3755,12 @@ function _run_rb_pf_core(
                             sort_keys[p] = sk
                             ord[p] = p
                         end
-                        sortperm!(ord, sort_keys)
+                        sortperm!(@view(ord[1:Np]), @view(sort_keys[1:Np]))
                     end
                     @inbounds for i in 1:Np
                         w_sorted[i] = w[ord[i]]
                     end
-                    _pf_systematic_resample!(anc, w_sorted, u0_r)
+                    _pf_systematic_resample!(anc, w_sorted, u0_r, Np)
                     @inbounds for p in 1:Np
                         a = ord[anc[p]]
                         was_cle_new[p] = was_cle[a]
@@ -3781,7 +3782,7 @@ function _run_rb_pf_core(
                         end
                     end
                 else
-                    _pf_systematic_resample!(anc, w, u0_r)
+                    _pf_systematic_resample!(anc, w, u0_r, Np)
                     @inbounds for p in 1:Np
                         a = anc[p]
                         was_cle_new[p] = was_cle[a]
@@ -3819,7 +3820,9 @@ function _run_rb_pf_core(
                 ws.flux_arr, ws.flux_new = flux_arr, flux_new
                 ws.rho_sampled_k, ws.rho_sampled_new = rho_sampled_k, rho_sampled_new
                 ws.log_psi, ws.log_psi_new = log_psi, log_psi_new
-                fill!(logw, 0.0)
+                @inbounds for p in 1:Np
+                    logw[p] = 0.0
+                end
                 n_resamples += 1
             end
         end
