@@ -287,7 +287,11 @@ export PhyloTree,
        saasi_loglik,
        saasi,
        fit_saasi_ml,
-       sim_bds_tree
+       sim_bds_tree,
+       MTBDParams,
+       mtbd_ace,
+       verify_volz_mtbd_duality,
+       nonlinear_mtbd_ace
 
 include("types_and_trees.jl")
 include("coalescent_base.jl")
@@ -307,6 +311,7 @@ include("inference.jl")
 include("tree_dating.jl")
 include("tree_layout.jl")
 include("saasi.jl")
+include("mtbd_duality.jl")
 include("stochastic_pf/mgp_tree.jl")
 include("stochastic_pf/catalyst_stochastic_model.jl")
 include("stochastic_pf/fsmarkov_guide.jl")

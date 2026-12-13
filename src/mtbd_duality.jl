@@ -1,0 +1,815 @@
+# ==============================================================================
+# mtbd_duality.jl
+# General Multi-Type Birth-Death-Migration-Sampling (MTBD), Nonlinear
+# Reaction-Network MTBD/SAASI, and Exact Algebraic Verification of the
+# Volz (2012) Structured Coalescent <-> SAASI/MTBD Duality Theorem.
+# ==============================================================================
+
+"""
+    MTBDParams
+
+Parameters for a general Multi-Type Birth-Death-Migration-Sampling (MTBD) process with
+both within-deme (`lambda[i,i]`) and cross-deme (`lambda[i,j]`, `i != j`) transmission,
+per-lineage migration `Q` (`Q[i,j]` = rate `i -> j`, row sums 0), natural removal `mu`,
+continuous sampling-with-removal `psi`, contemporaneous sampling probabilities `rho` at
+present (`s = 0`), and root prior `root_prior`.
+"""
+struct MTBDParams
+    states::Vector{String}
+    lambda::Matrix{Float64}
+    Q::Matrix{Float64}
+    mu::Vector{Float64}
+    psi::Vector{Float64}
+    rho::Vector{Float64}
+    root_prior::Vector{Float64}
+end
+
+function MTBDParams(
+    states::AbstractVector{<:AbstractString},
+    lambda::AbstractMatrix{<:Real},
+    Q::AbstractMatrix{<:Real},
+    mu::AbstractVector{<:Real},
+    psi::AbstractVector{<:Real};
+    rho::AbstractVector{<:Real} = zeros(Float64, length(states)),
+    root_prior::Union{Nothing,AbstractVector{<:Real}} = nothing
+)
+    m = length(states)
+    size(lambda) == (m, m) || throw(DimensionMismatch("lambda must be $m × $m"))
+    size(Q) == (m, m) || throw(DimensionMismatch("Q must be $m × $m"))
+    length(mu) == m && length(psi) == m && length(rho) == m ||
+        throw(DimensionMismatch("mu, psi, rho must have length $m"))
+    any(x -> x < 0, lambda) && throw(ArgumentError("lambda entries must be non-negative"))
+    any(x -> x < 0, mu) && throw(ArgumentError("mu entries must be non-negative"))
+    any(x -> x < 0, psi) && throw(ArgumentError("psi entries must be non-negative"))
+    any(x -> x < 0 || x > 1, rho) && throw(ArgumentError("rho entries must lie in [0, 1]"))
+    Qm = Matrix{Float64}(Q)
+    for i in 1:m
+        Qm[i, i] = 0.0
+        for j in 1:m
+            i != j && Qm[i, j] < 0 && throw(ArgumentError("Off-diagonal Q entries must be non-negative"))
+        end
+        Qm[i, i] = -sum(Qm[i, :])
+    end
+    rp = root_prior === nothing ? fill(1.0 / m, m) : Float64.(collect(root_prior))
+    (length(rp) == m && all(x -> x >= 0, rp) && abs(sum(rp) - 1.0) <= 1e-6) ||
+        throw(ArgumentError("root_prior must be a probability vector of length $m"))
+    return MTBDParams(String.(collect(states)), Matrix{Float64}(lambda), Qm,
+                      Float64.(collect(mu)), Float64.(collect(psi)),
+                      Float64.(collect(rho)), rp)
+end
+
+MTBDParams(p::SAASIParams, Q::AbstractMatrix{<:Real}; rho::AbstractVector{<:Real} = zeros(Float64, length(p.states))) =
+    MTBDParams(p.states, Matrix(Diagonal(p.lambda)), Q, p.mu, p.psi; rho = rho, root_prior = p.root_prior)
+
+# Solve backward extinction ODE E(s) on [0, t_max] for general constant-rate MTBD
+function _mtbd_solve_E(
+    lambda::AbstractMatrix{T},
+    Q::AbstractMatrix{T},
+    mu::AbstractVector{T},
+    psi::AbstractVector{T},
+    rho::AbstractVector{<:Real},
+    t_max::Float64
+) where {T<:Real}
+    m = length(mu)
+    E0 = T[one(T) - T(rho[i]) for i in 1:m]
+    t_end = max(t_max, 1e-9)
+    function rhs!(dE, E, _, _)
+        @inbounds for i in 1:m
+            Ei = E[i]
+            lam_sum = zero(T)
+            lam_prod = zero(T)
+            q_mig = zero(T)
+            for j in 1:m
+                lij = lambda[i, j]
+                lam_sum += lij
+                lam_prod += lij * Ei * E[j]
+                if j != i
+                    q_mig += Q[i, j] * (E[j] - Ei)
+                end
+            end
+            dE[i] = mu[i] - (lam_sum + mu[i] + psi[i]) * Ei + lam_prod + q_mig
+        end
+        return nothing
+    end
+    prob = ODEProblem(rhs!, E0, (0.0, t_end))
+    return solve(prob, Tsit5(); reltol = 1e-12, abstol = 1e-13)
+end
+
+# General MTBD branch generator M(s) for dD/ds = M(s) * D
+function _mtbd_branch_M!(
+    M::Matrix{T},
+    Et::AbstractVector{<:Real},
+    lambda::AbstractMatrix{T},
+    Q::AbstractMatrix{T},
+    mu::AbstractVector{T},
+    psi::AbstractVector{T}
+) where {T<:Real}
+    m = length(mu)
+    @inbounds for i in 1:m
+        Ei = T(Et[i])
+        diag_val = -(mu[i] + psi[i])
+        for j in 1:m
+            lij = lambda[i, j]
+            if j == i
+                diag_val += (T(2) * Ei - one(T)) * lij
+            else
+                Ej = T(Et[j])
+                qij = Q[i, j]
+                M[i, j] = lij * Ei + qij
+                diag_val += lij * (Ej - one(T)) - qij
+            end
+        end
+        M[i, i] = diag_val
+    end
+    return M
+end
+
+# Propagate general MTBD branch [tc, tp] using adaptive 4th-order Gauss-Legendre Magnus
+function _mtbd_branch_propagator(
+    sol_E,
+    tc::Float64,
+    tp::Float64,
+    lambda::AbstractMatrix{T},
+    Q::AbstractMatrix{T},
+    mu::AbstractVector{T},
+    psi::AbstractVector{T}
+) where {T<:Real}
+    m = length(mu)
+    dt_total = tp - tc
+    if dt_total <= 0.0
+        return Matrix{T}(I, m, m), zero(T)
+    end
+    # Use adaptive boundary-layer subdivision matching saasi.jl
+    lam_eff = Float64[sum(_primal_val(lambda[i, j]) for j in 1:m) for i in 1:m]
+    bds_scale = maximum(lam_eff[i] + _primal_val(mu[i]) + _primal_val(psi[i]) for i in 1:m)
+    intervals = _saasi_adaptive_intervals(sol_E, lam_eff, tc, tp, bds_scale)
+    c1 = 0.5 - sqrt(3.0) / 6.0
+    c2 = 0.5 + sqrt(3.0) / 6.0
+    a_comm = sqrt(3.0) / 12.0
+    M1 = zeros(T, m, m)
+    M2 = zeros(T, m, m)
+    Omega = zeros(T, m, m)
+    P_tot = Matrix{T}(I, m, m)
+    log_shift = zero(T)
+    for (ta, tb, is_flat) in intervals
+        h = tb - ta
+        if is_flat
+            _mtbd_branch_M!(M1, sol_E(0.5 * (ta + tb)), lambda, Q, mu, psi)
+            @. Omega = T(h) * M1
+        else
+            t1 = ta + c1 * h
+            t2 = ta + c2 * h
+            _mtbd_branch_M!(M1, sol_E(t1), lambda, Q, mu, psi)
+            _mtbd_branch_M!(M2, sol_E(t2), lambda, Q, mu, psi)
+            @. Omega = (T(0.5 * h)) * (M1 + M2)
+            comm_scale = T(a_comm * h * h)
+            Omega .+= comm_scale .* (M2 * M1 - M1 * M2)
+        end
+        Ek, ls_k = _saasi_expm_scaled(Omega, 1.0)
+        P_tot = Ek * P_tot
+        log_shift += ls_k
+        mx = maximum(abs, P_tot)
+        if mx > 0.0 && isfinite(mx) && (mx < 1e-100 || mx > 1e100)
+            P_tot ./= mx
+            log_shift += log(mx)
+        end
+    end
+    return P_tot, log_shift
+end
+
+"""
+    mtbd_ace(tree::PhyloTree, tip_states::AbstractVector{<:AbstractString}, params::MTBDParams;
+             contemporaneous_tol=1e-9) -> NamedTuple
+
+Exact post-order likelihood and adjoint pre-order marginal ancestral state reconstruction
+under a general Multi-Type Birth-Death-Migration-Sampling (MTBD) model supporting both
+within-deme (`lambda[i,i]`) and cross-deme (`lambda[i,j]`) transmission as well as migration `Q`
+and continuous (`psi`) or contemporaneous (`rho`) sampling.
+"""
+function mtbd_ace(
+    tree::PhyloTree,
+    tip_states::AbstractVector{<:AbstractString},
+    params::MTBDParams;
+    contemporaneous_tol::Float64 = 1e-9
+)
+    m = length(params.states)
+    state_idx = Dict(s => i for (i, s) in enumerate(params.states))
+    ntip = ntips(tree)
+    ntot = ntotal_nodes(tree)
+    length(tip_states) == ntip || throw(DimensionMismatch("length(tip_states) != ntips"))
+    tip_s = [state_idx[String(s)] for s in tip_states]
+
+    # Node heights measured backward from most recent tip (s = 0 at present)
+    n_times_root = compute_node_times_from_root(tree.edge, tree.edge_length, ntip, tree.nnode)
+    max_t = maximum(n_times_root[1:ntip])
+    heights = max_t .- n_times_root
+    t_root = heights[root_node(tree)]
+
+    sol_E = _mtbd_solve_E(params.lambda, params.Q, params.mu, params.psi, params.rho, t_root)
+
+    # Build child adjacency & post-order traversal
+    children = [Int[] for _ in 1:ntot]
+    parent_of = zeros(Int, ntot)
+    for e in 1:size(tree.edge, 1)
+        p = tree.edge[e, 1]
+        c = tree.edge[e, 2]
+        push!(children[p], c)
+        parent_of[c] = p
+    end
+    r = root_node(tree)
+    order = Int[]
+    stack = [r]
+    while !isempty(stack)
+        u = pop!(stack)
+        push!(order, u)
+        for c in children[u]
+            push!(stack, c)
+        end
+    end
+    post = reverse(order)
+
+    # Post-order pass with log-scaling
+    D_node = zeros(Float64, m, ntot)
+    D_top = zeros(Float64, m, ntot)
+    P_edge = Vector{Matrix{Float64}}(undef, ntot)
+    log_scale = 0.0
+
+    for u in post
+        if isempty(children[u])
+            st = tip_s[u]
+            hu = heights[u]
+            samp_wt = (hu <= contemporaneous_tol && params.rho[st] > 0.0) ? params.rho[st] : params.psi[st]
+            D_node[st, u] = samp_wt
+        else
+            length(children[u]) == 2 || throw(ArgumentError("mtbd_ace requires a bifurcating tree"))
+            c1, c2 = children[u][1], children[u][2]
+            d1 = view(D_top, :, c1)
+            d2 = view(D_top, :, c2)
+            for i in 1:m
+                acc = 2.0 * params.lambda[i, i] * d1[i] * d2[i]
+                for j in 1:m
+                    j == i && continue
+                    lij = params.lambda[i, j]
+                    if lij > 0.0
+                        acc += lij * (d1[i] * d2[j] + d1[j] * d2[i])
+                    end
+                end
+                D_node[i, u] = acc
+            end
+        end
+        sc = sum(view(D_node, :, u))
+        if sc > 0.0 && isfinite(sc)
+            D_node[:, u] ./= sc
+            log_scale += log(sc)
+        end
+        p = parent_of[u]
+        if p != 0
+            Pe, ls_e = _mtbd_branch_propagator(sol_E, heights[u], heights[p],
+                                               params.lambda, params.Q, params.mu, params.psi)
+            P_edge[u] = Pe
+            log_scale += ls_e
+            v = Pe * view(D_node, :, u)
+            sc_e = sum(v)
+            if sc_e > 0.0 && isfinite(sc_e)
+                v ./= sc_e
+                log_scale += log(sc_e)
+            end
+            D_top[:, u] = v
+        end
+    end
+
+    root_wt = dot(params.root_prior, view(D_node, :, r))
+    loglik = log_scale + (root_wt > 0.0 ? log(root_wt) : -Inf)
+
+    # Exact adjoint pre-order downward pass
+    U_node = zeros(Float64, m, ntot)
+    U_node[:, r] = params.root_prior ./ max(sum(params.root_prior), 1e-300)
+    for u in order
+        isempty(children[u]) && continue
+        c1, c2 = children[u][1], children[u][2]
+        uu = view(U_node, :, u)
+        d1 = view(D_top, :, c1)
+        d2 = view(D_top, :, c2)
+        # Exact derivative of merge D_node[i, u] wrt D_top[:, c1] and D_top[:, c2]
+        v_to_c1 = zeros(Float64, m)
+        v_to_c2 = zeros(Float64, m)
+        for i in 1:m
+            ui = uu[i]
+            ui == 0.0 && continue
+            v_to_c1[i] += ui * 2.0 * params.lambda[i, i] * d2[i]
+            v_to_c2[i] += ui * 2.0 * params.lambda[i, i] * d1[i]
+            for j in 1:m
+                j == i && continue
+                lij = params.lambda[i, j]
+                lij == 0.0 && continue
+                v_to_c1[i] += ui * lij * d2[j]
+                v_to_c1[j] += ui * lij * d2[i]
+                v_to_c2[j] += ui * lij * d1[i]
+                v_to_c2[i] += ui * lij * d1[j]
+            end
+        end
+        u1 = transpose(P_edge[c1]) * v_to_c1
+        s1 = sum(u1)
+        U_node[:, c1] = s1 > 0.0 ? (u1 ./ s1) : fill(1.0 / m, m)
+        u2 = transpose(P_edge[c2]) * v_to_c2
+        s2 = sum(u2)
+        U_node[:, c2] = s2 > 0.0 ? (u2 ./ s2) : fill(1.0 / m, m)
+    end
+
+    node_probs = zeros(Float64, ntot, m)
+    for u in 1:ntot
+        post_u = view(U_node, :, u) .* view(D_node, :, u)
+        su = sum(post_u)
+        node_probs[u, :] = su > 0.0 ? (post_u ./ su) : fill(1.0 / m, m)
+    end
+
+    return (
+        loglik = loglik,
+        node_probs = node_probs,
+        root_probs = vec(node_probs[r, :]),
+        heights = heights,
+        sol_E = sol_E,
+        D_node = D_node,
+        P_edge = P_edge,
+    )
+end
+
+"""
+    verify_volz_mtbd_duality(tree::PhyloTree, tip_states::AbstractVector{<:AbstractString},
+                             params::MTBDParams, y0::AbstractVector{<:Real};
+                             origin_pad=0.5, contemporaneous_tol=1e-9) -> NamedTuple
+
+Numerically verify the exact algebraic Volz (2012) Structured Coalescent <-> SAASI/MTBD
+Duality Theorem on `tree` for any linear multi-type birth-death-migration-sampling model:
+
+1. **LTT Identity:** `Y_i(s) * (1 - E_i(s)) == A_i^MF(s)`, where `A^MF(s)` solves Volz's
+   deterministic lineage-through-time ODE with continuous sampling flux `+psi_i * Y_i(s)`.
+2. **Branch & Node Tilting Identity:** Tilting `p_tilde_u(s) = Y(s) .* D_u(s)` satisfies
+   Volz's marginal structured coalescent branch ODE (with `1 - E_k(s)` replacing `A_k/Y_k`)
+   and Volz's exact coalescent merge `sum_j (F_{ij}/(Y_i Y_j)) (p_{u,i} p_{v,j} + p_{u,j} p_{v,i})`.
+3. **Exact Log-Likelihood Decomposition:** `ll_MTBD == ll_tilted_SC` to ODE tolerance,
+   explicitly breaking out Volz node factors, mean-field survival integral, tip sampling
+   terms `log(psi_k Y_k(s_v))`, and root prevalence weighting `pi_k / Y_k(s_root)`.
+4. **Comparison to Empirical Volz `:SC`:** Evaluates `colik_pik_fgy` and `ace(..., likelihood=:SC)`
+   on the exact deterministic `TFGY` of the same process to quantify the finite-tree coupling
+   difference between `A_k(s)/Y_k(s)` and `1 - E_k(s)`.
+"""
+function verify_volz_mtbd_duality(
+    tree::PhyloTree,
+    tip_states::AbstractVector{<:AbstractString},
+    params::MTBDParams,
+    y0::AbstractVector{<:Real};
+    origin_pad::Float64 = 0.5,
+    contemporaneous_tol::Float64 = 1e-9,
+    tfgy_res::Int = 400
+)
+    m = length(params.states)
+    length(y0) == m || throw(DimensionMismatch("length(y0) != $m"))
+    ntip = ntips(tree)
+    ntot = ntotal_nodes(tree)
+    state_idx = Dict(s => i for (i, s) in enumerate(params.states))
+    tip_s = [state_idx[String(s)] for s in tip_states]
+
+    # Run exact MTBD reference
+    mtbd_res = mtbd_ace(tree, tip_states, params; contemporaneous_tol = contemporaneous_tol)
+    heights = mtbd_res.heights
+    r = root_node(tree)
+    t_root = heights[r]
+    T_horizon = t_root + origin_pad
+
+    # 1. Forward deterministic prevalence Y(t) on [0, T_horizon]
+    function y_rhs!(dY, Y, _, _)
+        @inbounds for i in 1:m
+            acc = (params.lambda[i, i] - params.mu[i] - params.psi[i]) * Y[i]
+            for j in 1:m
+                j == i && continue
+                acc += params.lambda[j, i] * Y[j] + params.Q[j, i] * Y[j] - params.Q[i, j] * Y[i]
+            end
+            dY[i] = acc
+        end
+        return nothing
+    end
+    sol_Y = solve(ODEProblem(y_rhs!, Float64.(collect(y0)), (0.0, T_horizon)), Tsit5();
+                  reltol = 1e-12, abstol = 1e-13)
+    Y_at_s(s::Float64) = sol_Y(T_horizon - s)
+
+    # 2. Volz deterministic LTT ODE A^MF(s) backward on [0, t_root]
+    Y_present = Y_at_s(0.0)
+    A0 = [params.rho[i] * Y_present[i] for i in 1:m]
+    function volz_ltt_rhs!(dA, A, _, s)
+        Ys = Y_at_s(s)
+        p = [A[i] / max(Ys[i], 1e-30) for i in 1:m]
+        @inbounds for i in 1:m
+            acc = params.psi[i] * Ys[i]
+            for j in 1:m
+                Fji = params.lambda[j, i] * Ys[j]
+                acc -= Fji * p[i] * p[j]
+            end
+            for j in 1:m
+                j == i && continue
+                Fij = params.lambda[i, j] * Ys[i]
+                Fji = params.lambda[j, i] * Ys[j]
+                Gij = params.Q[i, j] * Ys[i]
+                Gji = params.Q[j, i] * Ys[j]
+                acc += (Fij * (1.0 - p[i]) + Gij) * p[j] - (Fji * (1.0 - p[j]) + Gji) * p[i]
+            end
+            dA[i] = acc
+        end
+        return nothing
+    end
+    sol_AMF = solve(ODEProblem(volz_ltt_rhs!, A0, (0.0, max(t_root, 1e-9))), Tsit5();
+                    reltol = 1e-12, abstol = 1e-13)
+
+    # Check exact LTT identity: Y_i(s)*(1 - E_i(s)) == A_i^MF(s)
+    s_grid = collect(range(0.0, t_root; length = 201))
+    ltt_max_abs = 0.0
+    ltt_max_rel = 0.0
+    for s in s_grid
+        Ys = Y_at_s(s)
+        Es = mtbd_res.sol_E(s)
+        As = sol_AMF(s)
+        for i in 1:m
+            lhs = Ys[i] * (1.0 - Es[i])
+            err = abs(lhs - As[i])
+            ltt_max_abs = max(ltt_max_abs, err)
+            ltt_max_rel = max(ltt_max_rel, err / max(abs(lhs), 1.0))
+        end
+    end
+
+    # 3. Direct Bayes-tilted Volz SC peeling:
+    #    d(p_tilde_i)/ds = sum_{j!=i} [ ((F_{ij} E_i + G_{ij})/Y_j) p_tilde_j - ((F_{ji} E_j + G_{ji})/Y_i) p_tilde_i ]
+    #                      - [ sum_j ((F_{ij} + F_{ji})/Y_i) (1 - E_j) ] p_tilde_i
+    children = [Int[] for _ in 1:ntot]
+    parent_of = zeros(Int, ntot)
+    for e in 1:size(tree.edge, 1)
+        p_n = tree.edge[e, 1]; c_n = tree.edge[e, 2]
+        push!(children[p_n], c_n); parent_of[c_n] = p_n
+    end
+    order = Int[]; stack = [r]
+    while !isempty(stack)
+        u = pop!(stack); push!(order, u)
+        for c in children[u]; push!(stack, c); end
+    end
+    post = reverse(order)
+
+    p_node = zeros(Float64, m, ntot)
+    p_top = zeros(Float64, m, ntot)
+    node_merge_sum = 0.0
+    survival_sum = 0.0
+    tip_sampling_sum = 0.0
+
+    function propagate_tilted_branch(p_start::Vector{Float64}, hc::Float64, hp::Float64)
+        hp <= hc && return copy(p_start), 0.0
+        function rhs_pt!(dp, p, _, s)
+            Ys = Y_at_s(s)
+            Es = mtbd_res.sol_E(s)
+            @inbounds for i in 1:m
+                Yi = Ys[i]
+                Ei = Es[i]
+                acc = 0.0
+                haz = 0.0
+                for j in 1:m
+                    Yj = Ys[j]
+                    Ej = Es[j]
+                    Fij = params.lambda[i, j] * Yi
+                    Fji = params.lambda[j, i] * Yj
+                    haz += ((Fij + Fji) / Yi) * (1.0 - Ej)
+                    if j != i
+                        Gij = params.Q[i, j] * Yi
+                        Gji = params.Q[j, i] * Yj
+                        acc += ((Fij * Ei + Gij) / Yj) * p[j] - ((Fji * Ej + Gji) / Yi) * p[i]
+                    end
+                end
+                dp[i] = acc - haz * p[i]
+            end
+            return nothing
+        end
+        sol_b = solve(ODEProblem(rhs_pt!, p_start, (hc, hp)), Tsit5();
+                      reltol = 1e-12, abstol = 1e-13)
+        v = sol_b(hp)
+        sc = sum(v)
+        return (sc > 0.0 ? v ./ sc : fill(1.0 / m, m)), (sc > 0.0 ? log(sc) : -Inf)
+    end
+
+    for u in post
+        hu = heights[u]
+        Yu = Y_at_s(hu)
+        if isempty(children[u])
+            st = tip_s[u]
+            samp_wt = (hu <= contemporaneous_tol && params.rho[st] > 0.0) ? params.rho[st] : params.psi[st]
+            p_node[st, u] = 1.0
+            tip_sampling_sum += log(samp_wt * Yu[st])
+        else
+            c1, c2 = children[u][1], children[u][2]
+            pu = view(p_top, :, c1)
+            pv = view(p_top, :, c2)
+            # Exact Volz (2012) coalescent node merge!
+            pa = zeros(Float64, m)
+            for i in 1:m
+                Yi = Yu[i]
+                acc = 0.0
+                for j in 1:m
+                    Fij = params.lambda[i, j] * Yi
+                    Fij == 0.0 && continue
+                    acc += (Fij / (Yi * Yu[j])) * (pu[i] * pv[j] + pu[j] * pv[i])
+                end
+                pa[i] = acc
+            end
+            corate = sum(pa)
+            p_node[:, u] = pa ./ corate
+            node_merge_sum += log(corate)
+        end
+        pn = parent_of[u]
+        if pn != 0
+            v_top, l_surv = propagate_tilted_branch(p_node[:, u], hu, heights[pn])
+            p_top[:, u] = v_top
+            survival_sum += l_surv
+        end
+    end
+
+    Y_root = Y_at_s(t_root)
+    root_term = log(sum(params.root_prior[k] * p_node[k, r] / Y_root[k] for k in 1:m))
+    ll_tilted_sc = node_merge_sum + survival_sum + tip_sampling_sum + root_term
+
+    # Compare tilted-SC vs MTBD normalized post-order probabilities at every node:
+    # p_node[:, u] should equal (Y(h_u) .* D_node[:, u]) / sum(Y(h_u) .* D_node[:, u])
+    post_tilted_max_err = 0.0
+    for u in 1:ntot
+        Yu = Y_at_s(heights[u])
+        ref = Yu .* view(mtbd_res.D_node, :, u)
+        ref ./= sum(ref)
+        post_tilted_max_err = max(post_tilted_max_err, maximum(abs.(ref .- view(p_node, :, u))))
+    end
+
+    # 4. Also evaluate empirical Volz :SC on the exact same deterministic TFGY
+    t_grid_dec = collect(range(T_horizon, 0.0; length = tfgy_res))
+    Fs_vec = Vector{Matrix{Float64}}(undef, tfgy_res)
+    Gs_vec = Vector{Matrix{Float64}}(undef, tfgy_res)
+    Ys_vec = Vector{Vector{Float64}}(undef, tfgy_res)
+    Ds_vec = Vector{Vector{Float64}}(undef, tfgy_res)
+    for idx in 1:tfgy_res
+        Yt = sol_Y(t_grid_dec[idx])
+        F_m = zeros(Float64, m, m)
+        G_m = zeros(Float64, m, m)
+        for i in 1:m, j in 1:m
+            F_m[i, j] = params.lambda[i, j] * Yt[i]
+            if j != i
+                G_m[i, j] = params.Q[i, j] * Yt[i]
+            end
+        end
+        Fs_vec[idx] = F_m
+        Gs_vec[idx] = G_m
+        Ys_vec[idx] = collect(Yt)
+        Ds_vec[idx] = [params.mu[i] * Yt[i] for i in 1:m]
+    end
+    tfgy = TFGY(t_grid_dec, Fs_vec, Gs_vec, Ys_vec, Ds_vec, copy(params.states))
+    ssts = zeros(Float64, ntip, m)
+    for i in 1:ntip
+        ssts[i, tip_s[i]] = 1.0
+    end
+    stimes = [T_horizon - heights[i] for i in 1:ntip]
+    bdt = DatedTree(tree; sampleTimes = stimes, sampleStates = ssts, demes = params.states)
+    ll_volz_sc = colik_pik_fgy(bdt, tfgy; likelihood = :SC, finite_sample_F = true,
+                               forgiveAgtY = 1.0, AgtY_penalty = 0.0)
+    bdt_ace_sc = ace(bdt, tfgy; likelihood = :SC, conditioned = true,
+                     forgiveAgtY = 1.0, AgtY_penalty = 0.0)
+
+    return (
+        ltt_max_abs_err = ltt_max_abs,
+        ltt_max_rel_err = ltt_max_rel,
+        post_tilted_max_err = post_tilted_max_err,
+        ll_mtbd = mtbd_res.loglik,
+        ll_tilted_sc = ll_tilted_sc,
+        loglik_duality_err = abs(mtbd_res.loglik - ll_tilted_sc),
+        decomposition = (
+            node_merge_sum = node_merge_sum,
+            mtbd_survival_sum = survival_sum,
+            tip_sampling_sum = tip_sampling_sum,
+            root_prevalence_term = root_term,
+        ),
+        ll_volz_sc = ll_volz_sc,
+        mtbd_node_probs = mtbd_res.node_probs,
+        volz_sc_node_probs = Matrix(transpose(bdt_ace_sc.acestates)),
+        tfgy = tfgy,
+    )
+end
+
+"""
+    nonlinear_mtbd_ace(tree::PhyloTree, tip_states::AbstractVector{<:AbstractString},
+                       tfgy::TFGY, mu::AbstractVector{<:Real}, psi::AbstractVector{<:Real};
+                       rho=zeros(length(mu)), root_prior=nothing, min_y=1e-6,
+                       contemporaneous_tol=1e-9) -> NamedTuple
+
+Nonlinear reaction-network generalization of SAASI / MTBD derived from the Volz–MTBD
+Bayes-tilting duality. Extracts time-varying per-lineage transmission rates
+`lambda_{ij}(s) = F_{ij}(s)/Y_i(s)` and migration rates `q_{ij}(s) = G_{ij}(s)/Y_i(s)`
+from any nonlinear compartmental `TFGY`, solves the non-autonomous Riccati extinction ODE
+`E(s)`, propagates branches with 4th-order Gauss-Legendre Magnus integration, and returns
+exact adjoint marginal ancestral posteriors and tree log-likelihood.
+"""
+function nonlinear_mtbd_ace(
+    tree::PhyloTree,
+    tip_states::AbstractVector{<:AbstractString},
+    tfgy::TFGY,
+    mu::AbstractVector{<:Real},
+    psi::AbstractVector{<:Real};
+    rho::AbstractVector{<:Real} = zeros(Float64, length(mu)),
+    root_prior::Union{Nothing,AbstractVector{<:Real}} = nothing,
+    min_y::Float64 = 1e-6,
+    contemporaneous_tol::Float64 = 1e-9,
+    n_sub::Int = 8
+)
+    m = length(tfgy.demes)
+    state_idx = Dict(s => i for (i, s) in enumerate(tfgy.demes))
+    ntip = ntips(tree)
+    ntot = ntotal_nodes(tree)
+    tip_s = [state_idx[String(s)] for s in tip_states]
+    rp = root_prior === nothing ? fill(1.0 / m, m) : Float64.(collect(root_prior))
+    mu_v = Float64.(collect(mu))
+    psi_v = Float64.(collect(psi))
+    rho_v = Float64.(collect(rho))
+
+    n_times_root = compute_node_times_from_root(tree.edge, tree.edge_length, ntip, tree.nnode)
+    max_t = maximum(n_times_root[1:ntip])
+    heights = max_t .- n_times_root
+    r = root_node(tree)
+    t_root = heights[r]
+
+    function rates_at_s(s::Float64)
+        F, G, Y = _fgy_at_height_linear(tfgy, s)
+        lam = zeros(Float64, m, m)
+        Qm = zeros(Float64, m, m)
+        @inbounds for i in 1:m
+            Yi = max(Float64(Y[i]), min_y)
+            qsum = 0.0
+            for j in 1:m
+                lam[i, j] = max(0.0, Float64(F[i, j]) / Yi)
+                if j != i
+                    qij = max(0.0, Float64(G[i, j]) / Yi)
+                    Qm[i, j] = qij
+                    qsum += qij
+                end
+            end
+            Qm[i, i] = -qsum
+        end
+        return lam, Qm
+    end
+
+    # Non-autonomous Riccati extinction ODE E(s)
+    E0 = [1.0 - rho_v[i] for i in 1:m]
+    function e_rhs!(dE, E, _, s)
+        lam, Qm = rates_at_s(s)
+        @inbounds for i in 1:m
+            Ei = E[i]
+            ls = 0.0; lp = 0.0; qm = 0.0
+            for j in 1:m
+                lij = lam[i, j]
+                ls += lij
+                lp += lij * Ei * E[j]
+                if j != i
+                    qm += Qm[i, j] * (E[j] - Ei)
+                end
+            end
+            dE[i] = mu_v[i] - (ls + mu_v[i] + psi_v[i]) * Ei + lp + qm
+        end
+        return nothing
+    end
+    sol_E = solve(ODEProblem(e_rhs!, E0, (0.0, max(t_root, 1e-9))), Tsit5();
+                  reltol = 1e-10, abstol = 1e-11)
+
+    gl_c1 = 0.5 - sqrt(3.0) / 6.0
+    gl_c2 = 0.5 + sqrt(3.0) / 6.0
+    a_comm = sqrt(3.0) / 12.0
+    function branch_prop(hc::Float64, hp::Float64)
+        hp <= hc && return Matrix{Float64}(I, m, m), 0.0
+        K = max(1, n_sub)
+        h = (hp - hc) / K
+        M1 = zeros(Float64, m, m)
+        M2 = zeros(Float64, m, m)
+        P_tot = Matrix{Float64}(I, m, m)
+        log_shift = 0.0
+        for k in 1:K
+            ta = hc + (k - 1) * h
+            t1 = ta + gl_c1 * h
+            t2 = ta + gl_c2 * h
+            lam1, Q1 = rates_at_s(t1)
+            lam2, Q2 = rates_at_s(t2)
+            _mtbd_branch_M!(M1, sol_E(t1), lam1, Q1, mu_v, psi_v)
+            _mtbd_branch_M!(M2, sol_E(t2), lam2, Q2, mu_v, psi_v)
+            Omega = (0.5 * h) .* (M1 .+ M2) .+ (a_comm * h * h) .* (M2 * M1 - M1 * M2)
+            Ek, ls_k = _saasi_expm_scaled(Omega, 1.0)
+            P_tot = Ek * P_tot
+            log_shift += ls_k
+        end
+        return P_tot, log_shift
+    end
+
+    children = [Int[] for _ in 1:ntot]
+    parent_of = zeros(Int, ntot)
+    for e in 1:size(tree.edge, 1)
+        p_n = tree.edge[e, 1]; c_n = tree.edge[e, 2]
+        push!(children[p_n], c_n); parent_of[c_n] = p_n
+    end
+    order = Int[]; stack = [r]
+    while !isempty(stack)
+        u = pop!(stack); push!(order, u)
+        for c in children[u]; push!(stack, c); end
+    end
+    post = reverse(order)
+
+    D_node = zeros(Float64, m, ntot)
+    D_top = zeros(Float64, m, ntot)
+    P_edge = Vector{Matrix{Float64}}(undef, ntot)
+    lam_at_node = Vector{Matrix{Float64}}(undef, ntot)
+    log_scale = 0.0
+
+    for u in post
+        hu = heights[u]
+        if isempty(children[u])
+            st = tip_s[u]
+            samp_wt = (hu <= contemporaneous_tol && rho_v[st] > 0.0) ? rho_v[st] : psi_v[st]
+            D_node[st, u] = samp_wt
+        else
+            lam_u, _ = rates_at_s(hu)
+            lam_at_node[u] = lam_u
+            c1, c2 = children[u][1], children[u][2]
+            d1 = view(D_top, :, c1)
+            d2 = view(D_top, :, c2)
+            for i in 1:m
+                acc = 2.0 * lam_u[i, i] * d1[i] * d2[i]
+                for j in 1:m
+                    j == i && continue
+                    lij = lam_u[i, j]
+                    lij > 0.0 && (acc += lij * (d1[i] * d2[j] + d1[j] * d2[i]))
+                end
+                D_node[i, u] = acc
+            end
+        end
+        sc = sum(view(D_node, :, u))
+        if sc > 0.0 && isfinite(sc)
+            D_node[:, u] ./= sc
+            log_scale += log(sc)
+        end
+        pn = parent_of[u]
+        if pn != 0
+            Pe, ls_e = branch_prop(hu, heights[pn])
+            P_edge[u] = Pe
+            log_scale += ls_e
+            v = Pe * view(D_node, :, u)
+            sc_e = sum(v)
+            if sc_e > 0.0 && isfinite(sc_e)
+                v ./= sc_e
+                log_scale += log(sc_e)
+            end
+            D_top[:, u] = v
+        end
+    end
+
+    root_wt = dot(rp, view(D_node, :, r))
+    loglik = log_scale + (root_wt > 0.0 ? log(root_wt) : -Inf)
+
+    # Exact adjoint pre-order downward pass
+    U_node = zeros(Float64, m, ntot)
+    U_node[:, r] = rp ./ max(sum(rp), 1e-300)
+    for u in order
+        isempty(children[u]) && continue
+        lam_u = lam_at_node[u]
+        c1, c2 = children[u][1], children[u][2]
+        uu = view(U_node, :, u)
+        d1 = view(D_top, :, c1)
+        d2 = view(D_top, :, c2)
+        v1 = zeros(Float64, m); v2 = zeros(Float64, m)
+        for i in 1:m
+            ui = uu[i]; ui == 0.0 && continue
+            v1[i] += ui * 2.0 * lam_u[i, i] * d2[i]
+            v2[i] += ui * 2.0 * lam_u[i, i] * d1[i]
+            for j in 1:m
+                j == i && continue
+                lij = lam_u[i, j]; lij == 0.0 && continue
+                v1[i] += ui * lij * d2[j]
+                v1[j] += ui * lij * d2[i]
+                v2[j] += ui * lij * d1[i]
+                v2[i] += ui * lij * d1[j]
+            end
+        end
+        u1 = transpose(P_edge[c1]) * v1; s1 = sum(u1)
+        U_node[:, c1] = s1 > 0.0 ? (u1 ./ s1) : fill(1.0 / m, m)
+        u2 = transpose(P_edge[c2]) * v2; s2 = sum(u2)
+        U_node[:, c2] = s2 > 0.0 ? (u2 ./ s2) : fill(1.0 / m, m)
+    end
+
+    node_probs = zeros(Float64, ntot, m)
+    for u in 1:ntot
+        post_u = view(U_node, :, u) .* view(D_node, :, u)
+        su = sum(post_u)
+        node_probs[u, :] = su > 0.0 ? (post_u ./ su) : fill(1.0 / m, m)
+    end
+
+    return (
+        loglik = loglik,
+        node_probs = node_probs,
+        root_probs = vec(node_probs[r, :]),
+        heights = heights,
+        sol_E = sol_E,
+    )
+end

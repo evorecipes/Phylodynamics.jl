@@ -1100,7 +1100,7 @@ function _treedater_fit_rooted(
     minblen::Float64 = 1.0 / 365.25,
     rate_min::Float64 = 1e-8,
     rate_max::Float64 = 1.0,
-    maxit::Int = 50,
+    maxit::Int = 100,
     abstol::Float64 = 1e-4
 )
     n = ntips(rooted)
@@ -1117,30 +1117,57 @@ function _treedater_fit_rooted(
         minblen = max(1e-9, minblen), rate_min = rate_min, rate_max = rate_max, variance = :lsd2)
     dt = [max(delta[e], t_cur[edge[e, 2]] - t_cur[edge[e, 1]]) for e in 1:nedges]
     strict_ll = _poisson_clock_ll(b, dt, omega, seq_len)
+    tree_span = max(1.0, maximum(t_cur) - minimum(t_cur))
+    dt_tol = max(abstol, abstol * 0.01 * tree_span)
 
     if strict_clock
-        # Polish strict Poisson clock via IRLS matching treedater(strictClock=TRUE)
+        # Polish strict Poisson clock via damped IRLS matching treedater(strictClock=TRUE)
         prev_ll = strict_ll
+        best_ll = strict_ll
+        best_t = copy(t_cur)
+        best_om = omega
         n_it = 0
         conv = false
         for it in 1:maxit
             n_it = it
             w = [seq_len / max(omega * dt[e], 1.0 / seq_len) for e in 1:nedges]
-            t_new = _solve_tree_qp_active_set(edge, n, ntot, w .* (omega * omega), b ./ omega, delta, t_lo, t_hi;
+            t_prop = _solve_tree_qp_active_set(edge, n, ntot, w .* (omega * omega), b ./ omega, delta, t_lo, t_hi;
                 t_init = t_cur, active_edge_ws = ae_ws, tip_act_ws = ta_ws)
-            dt_new = [max(delta[e], t_new[edge[e, 2]] - t_new[edge[e, 1]]) for e in 1:nedges]
-            # Exact Poisson MLE for omega given dt_new: sum(b) / sum(dt)
-            om_new = clamp(sum(b) / max(sum(dt_new), 1e-12), rate_min, rate_max)
-            ll_new = _poisson_clock_ll(b, dt_new, om_new, seq_len)
+            dt_prop = [max(delta[e], t_prop[edge[e, 2]] - t_prop[edge[e, 1]]) for e in 1:nedges]
+            om_prop = clamp(sum(b) / max(sum(dt_prop), 1e-12), rate_min, rate_max)
+            ll_prop = _poisson_clock_ll(b, dt_prop, om_prop, seq_len)
+            # Backtracking damping if IRLS overshoots the Poisson log-likelihood
+            t_new = t_prop; dt_new = dt_prop; om_new = om_prop; ll_new = ll_prop
+            if ll_new < prev_ll - 1e-9
+                step = 0.5
+                for _ in 1:10
+                    t_try = (1.0 - step) .* t_cur .+ step .* t_prop
+                    dt_try = [max(delta[e], t_try[edge[e, 2]] - t_try[edge[e, 1]]) for e in 1:nedges]
+                    om_try = clamp(sum(b) / max(sum(dt_try), 1e-12), rate_min, rate_max)
+                    ll_try = _poisson_clock_ll(b, dt_try, om_try, seq_len)
+                    if ll_try >= ll_new
+                        t_new = t_try; dt_new = dt_try; om_new = om_try; ll_new = ll_try
+                    end
+                    ll_try >= prev_ll - 1e-9 && break
+                    step *= 0.5
+                end
+                if ll_new < prev_ll - 1e-9
+                    t_new = t_cur; dt_new = dt; om_new = omega; ll_new = prev_ll
+                end
+            end
             max_dt = maximum(abs.(t_new .- t_cur))
+            rel_om = abs(om_new - omega) / max(omega, 1e-12)
             t_cur = t_new; dt = dt_new; omega = om_new
-            if abs(ll_new - prev_ll) < abstol && max_dt < abstol
+            if ll_new > best_ll
+                best_ll = ll_new; best_t = copy(t_cur); best_om = omega
+            end
+            if abs(ll_new - prev_ll) < abstol && (max_dt < dt_tol || rel_om < 1e-4)
                 prev_ll = ll_new; conv = true; break
             end
             prev_ll = ll_new
         end
-        return (omega = omega, alpha = Inf, r_hat = fill(omega, nedges), t = t_cur,
-                ll = prev_ll, strict_ll = prev_ll, n_iter = n_it, converged = conv)
+        return (omega = best_om, alpha = Inf, r_hat = fill(best_om, nedges), t = best_t,
+                ll = best_ll, strict_ll = best_ll, n_iter = n_it, converged = conv)
     end
 
     # Relaxed Uncorrelated Gamma-Poisson Clock (Volz & Frost 2017):
@@ -1152,6 +1179,7 @@ function _treedater_fit_rooted(
     best_state = (omega = omega, alpha = alpha, r_hat = copy(r_hat), t = copy(t_cur))
     n_it = 0
     conv = false
+    stall_count = 0
 
     for it in 1:maxit
         n_it = it
@@ -1169,6 +1197,7 @@ function _treedater_fit_rooted(
             NelderMead(),
             Optim.Options(iterations = 150, f_abstol = 1e-7)
         )
+        om_prev = omega
         omega = exp(clamp(Optim.minimizer(opt_nb)[1], lo_om, hi_om))
         alpha = exp(clamp(Optim.minimizer(opt_nb)[2], lo_al, hi_al))
         ll_cur = _negbin_clock_ll(b, dt, omega, alpha, seq_len)
@@ -1193,19 +1222,43 @@ function _treedater_fit_rooted(
         # Step C: Update node times via exact O(n) active-set constrained QP with posterior branch rates r_hat
         a_e = [w[e] * r_hat[e] * r_hat[e] for e in 1:nedges]
         d_e = [b[e] / r_hat[e] for e in 1:nedges]
-        t_new = _solve_tree_qp_active_set(edge, n, ntot, a_e, d_e, delta, t_lo, t_hi;
+        t_prop = _solve_tree_qp_active_set(edge, n, ntot, a_e, d_e, delta, t_lo, t_hi;
             t_init = t_cur, active_edge_ws = ae_ws, tip_act_ws = ta_ws)
-        dt_new = [max(delta[e], t_new[edge[e, 2]] - t_new[edge[e, 1]]) for e in 1:nedges]
-        ll_after = _negbin_clock_ll(b, dt_new, omega, alpha, seq_len)
+        dt_prop = [max(delta[e], t_prop[edge[e, 2]] - t_prop[edge[e, 1]]) for e in 1:nedges]
+        ll_prop = _negbin_clock_ll(b, dt_prop, omega, alpha, seq_len)
+        # Damped backtracking if QP step overshoots marginal NegBin log-likelihood
+        t_new = t_prop; dt_new = dt_prop; ll_after = ll_prop
+        if ll_after < ll_cur - 1e-9
+            step = 0.5
+            for _ in 1:10
+                t_try = (1.0 - step) .* t_cur .+ step .* t_prop
+                dt_try = [max(delta[e], t_try[edge[e, 2]] - t_try[edge[e, 1]]) for e in 1:nedges]
+                ll_try = _negbin_clock_ll(b, dt_try, omega, alpha, seq_len)
+                if ll_try >= ll_after
+                    t_new = t_try; dt_new = dt_try; ll_after = ll_try
+                end
+                ll_try >= ll_cur - 1e-9 && break
+                step *= 0.5
+            end
+            # Preserve monotone ascent if even tiny damped QP step lowers marginal log-likelihood
+            if ll_after < ll_cur - 1e-9
+                t_new = t_cur; dt_new = dt; ll_after = ll_cur
+            end
+        end
         max_dt = maximum(abs.(t_new .- t_cur))
+        rel_om = abs(omega - om_prev) / max(om_prev, 1e-12)
 
         t_cur = t_new
         dt = dt_new
-        if ll_after > best_ll
+        if ll_after > best_ll + 1e-9
             best_ll = ll_after
             best_state = (omega = omega, alpha = alpha, r_hat = copy(r_hat), t = copy(t_cur))
+            stall_count = 0
+        else
+            stall_count += 1
         end
-        if it >= 3 && abs(ll_after - prev_ll) < abstol && max_dt < abstol
+        if it >= 3 && ((abs(ll_after - prev_ll) < abstol && (max_dt < dt_tol || rel_om < 1e-4)) ||
+                       (stall_count >= 5 && abs(ll_after - best_ll) < abstol))
             conv = true
             break
         end
@@ -1242,7 +1295,7 @@ function treedater_date(
     minblen::Real = 1.0 / 365.25,
     rate_min::Real = 1e-8,
     rate_max::Real = 1.0,
-    maxit::Int = 50,
+    maxit::Int = 100,
     abstol::Real = 1e-4,
     n_boot::Int = 0,
     rng::AbstractRNG = Random.default_rng()

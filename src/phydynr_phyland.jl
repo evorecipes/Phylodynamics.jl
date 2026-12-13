@@ -1353,6 +1353,7 @@ function ace(
     step_size_res::Real = 10,
     likelihood::Symbol = :PL2,
     conditioned::Bool = true,
+    finite_sample_F::Bool = false,
     rtol::Float64 = 1e-4,
     atol::Float64 = 1e-6,
     min_y::Float64 = 1e-6
@@ -1369,6 +1370,7 @@ function ace(
         returnTree=true,
         step_size_res=step_size_res,
         likelihood=likelihood,
+        finite_sample_F=finite_sample_F,
         rtol=rtol,
         atol=atol,
         min_y=min_y,
@@ -1805,7 +1807,12 @@ struct PhylandFit
     ace::DataFrame
     bdt::DatedTree
     expected_jumps::Matrix{Float64}
+    rate_mode::Symbol
+    converged::Bool
 end
+
+PhylandFit(coef, logcoef, param_names, loglik, demes, design, ace, bdt, expected_jumps) =
+    PhylandFit(coef, logcoef, param_names, loglik, demes, design, ace, bdt, expected_jumps, :backward, true)
 
 """
     PhylandProfile
@@ -2003,7 +2010,7 @@ function _phyland_optimize_stage(
 
     if optimizer === :neldermead
         opt = optimize(x -> Float64(neg_lpost(x)), x0_in, NelderMead(), Optim.Options(iterations=maxiters))
-        return (best_log = copy(Optim.minimizer(opt)), best_val = -Optim.minimum(opt))
+        return (best_log = copy(Optim.minimizer(opt)), best_val = -Optim.minimum(opt), converged = Optim.converged(opt))
     elseif optimizer !== :lbfgs
         throw(ArgumentError("Unsupported optimizer: $optimizer (expected :lbfgs or :neldermead)"))
     end
@@ -2072,6 +2079,7 @@ function _phyland_optimize_stage(
 
     best_log = copy(x0)
     best_neg = f0
+    conv = false
     try
         opt = optimize(
             Optim.NLSolversBase.only_fg!(fg!),
@@ -2091,6 +2099,7 @@ function _phyland_optimize_stage(
         if isfinite(cand_neg) && cand_neg <= best_neg
             best_log = cand_log
             best_neg = cand_neg
+            conv = Optim.converged(opt)
         end
     catch
         opt_fb = optimize(x -> Float64(neg_lpost(x)), x0, NelderMead(), Optim.Options(iterations=maxiters))
@@ -2099,9 +2108,10 @@ function _phyland_optimize_stage(
         if isfinite(cand_neg) && cand_neg <= best_neg
             best_log = cand_log
             best_neg = cand_neg
+            conv = Optim.converged(opt_fb)
         end
     end
-    return (best_log = best_log, best_val = -best_neg)
+    return (best_log = best_log, best_val = -best_neg, converged = conv)
 end
 
 """
@@ -2141,7 +2151,8 @@ function phylandml(
     hierarchical_init::Bool = true,
     use_autodiff::Bool = true,
     conditioned_ace::Bool = true,
-    jump_method::Symbol = :vanloan
+    jump_method::Symbol = :vanloan,
+    n_restarts::Int = 1
 )::PhylandFit
     jump_method in (:vanloan, :endpoint) ||
         throw(ArgumentError("jump_method must be :vanloan or :endpoint, got :$jump_method"))
@@ -2256,18 +2267,40 @@ function phylandml(
         optimizer=optimizer, use_autodiff=use_autodiff, maxiters=maxiters
     )
     # Guard against equal/symmetric warm-start trapping asymmetric models in a distorted-Ne basin
-    if used_asym_warmstart && optimizer === :lbfgs
-        res_direct = _phyland_optimize_stage(
-            bdt, dm, design, mig_ids, theta0_log, t0, t1, precomp;
-            likelihood=likelihood, rate_mode=rate_mode, prior=prior,
-            optimizer=optimizer, use_autodiff=use_autodiff, maxiters=maxiters
-        )
-        if isfinite(res_direct.best_val) && res_direct.best_val > res_full.best_val
-            res_full = res_direct
+    if (used_asym_warmstart || n_restarts > 1) && optimizer === :lbfgs
+        candidates = Vector{Vector{Float64}}()
+        used_asym_warmstart && push!(candidates, theta0_log)
+        if n_restarts > 1 && m == 2 && length(mig_ids) == 2
+            # Complementary asymmetric Ne & directional rate starts
+            push!(candidates, [log(Ne0) + 1.5, log(Ne0) - 1.5, log(mig0) + 1.0, log(mig0) - 2.0])
+            push!(candidates, [log(Ne0) - 1.5, log(Ne0) + 1.5, log(mig0) - 2.0, log(mig0) + 1.0])
+            if n_restarts > 3
+                for k_r in 4:n_restarts
+                    shift = 0.75 * (k_r - 3)
+                    push!(candidates, vcat(fill(log(Ne0) + (isodd(k_r) ? shift : -shift), m),
+                                           fill(log(mig0) - shift, length(mig_ids))))
+                end
+            end
+        elseif n_restarts > 1
+            for k_r in 2:n_restarts
+                shift = 0.7 * (k_r - 1) * (isodd(k_r) ? 1.0 : -1.0)
+                push!(candidates, vcat(fill(log(Ne0) + shift, m), fill(log(mig0) - abs(shift), length(mig_ids))))
+            end
+        end
+        for cand_x0 in candidates
+            res_cand = _phyland_optimize_stage(
+                bdt, dm, design, mig_ids, cand_x0, t0, t1, precomp;
+                likelihood=likelihood, rate_mode=rate_mode, prior=prior,
+                optimizer=optimizer, use_autodiff=use_autodiff, maxiters=maxiters
+            )
+            if isfinite(res_cand.best_val) && res_cand.best_val > res_full.best_val
+                res_full = res_cand
+            end
         end
     end
     best_log = res_full.best_log
     best_ll = res_full.best_val
+    best_conv = res_full.converged
     best_theta = _phyland_unpack_theta(best_log, m, design, id_to_pos, rate_mode)
 
     # Ancestral state reconstruction via phydynR::ace (coalescent-conditioned by default)
@@ -2315,7 +2348,7 @@ function phylandml(
         end
     end
 
-    return PhylandFit(nice_coef, best_log, pnames, best_ll, demes, design, ace_df, bdt_ace, exp_jumps)
+    return PhylandFit(nice_coef, best_log, pnames, best_ll, demes, design, ace_df, bdt_ace, exp_jumps, rate_mode, best_conv)
 end
 
 """
@@ -2331,7 +2364,7 @@ function confint_phylandml(
     whichparm::Int;
     guess_se::Float64 = 1.5,
     np::Int = 13,
-    rate_mode::Symbol = :backward,
+    rate_mode::Symbol = fit.rate_mode,
     prior::Union{Nothing,NamedTuple} = nothing,
     likelihood::Symbol = :PL2
 )::PhylandProfile
@@ -2386,7 +2419,7 @@ Returns a `NamedTuple` with fields:
 function laplace_confint_phylandml(
     fit::PhylandFit;
     prior::Union{Nothing,NamedTuple} = nothing,
-    rate_mode::Symbol = :backward,
+    rate_mode::Symbol = fit.rate_mode,
     likelihood::Symbol = :PL2,
     step_size_res::Real = 10,
     level::Float64 = 0.95,

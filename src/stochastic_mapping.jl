@@ -73,21 +73,50 @@ function expected_ctmc_jumps(
     return jumps
 end
 
-# Extract per-branch CTMC generator R (columns sum to 0) from TFGY at branch midpoint height
-function _branch_ctmc_generator(
+# Linearly interpolate (F, G, Y) at tree height h_eval on decreasing tfgy.times,
+# matching sc_ode.jl::_load_sc_rates_at_height! (no floor(hres*h/T) offset).
+function _fgy_at_height_linear(tfgy::TFGY, h_eval::Float64)
+    hres = length(tfgy.times)
+    if hres <= 1
+        return tfgy.Fs[1], tfgy.Gs[1], tfgy.Ys[1]
+    end
+    t_eval = tfgy.times[1] - h_eval
+    if t_eval >= tfgy.times[1]
+        return tfgy.Fs[1], tfgy.Gs[1], tfgy.Ys[1]
+    elseif t_eval <= tfgy.times[hres]
+        return tfgy.Fs[hres], tfgy.Gs[hres], tfgy.Ys[hres]
+    end
+    # Binary search on decreasing tfgy.times
+    lo = 1
+    hi = hres
+    while hi - lo > 1
+        mid = (lo + hi) >>> 1
+        if tfgy.times[mid] >= t_eval
+            lo = mid
+        else
+            hi = mid
+        end
+    end
+    t0 = tfgy.times[lo]
+    t1 = tfgy.times[hi]
+    denom = t0 - t1
+    w = denom > 0.0 ? clamp((t0 - t_eval) / denom, 0.0, 1.0) : 0.0
+    w0 = 1.0 - w
+    F = w0 .* tfgy.Fs[lo] .+ w .* tfgy.Fs[hi]
+    G = w0 .* tfgy.Gs[lo] .+ w .* tfgy.Gs[hi]
+    Y = w0 .* tfgy.Ys[lo] .+ w .* tfgy.Ys[hi]
+    return F, G, Y
+end
+
+# Extract CTMC generator R (columns sum to 0) from linearly interpolated TFGY at height h_eval
+function _branch_ctmc_generator_at_height(
     tfgy::TFGY,
-    h_child::Float64,
-    h_parent::Float64;
+    h_eval::Float64;
     direction::Symbol = :backward,
     min_y::Float64 = 1e-6
 )::Matrix{Float64}
     m = length(tfgy.demes)
-    hres = length(tfgy.times)
-    treeT = abs(tfgy.times[1] - tfgy.times[end])
-    idx = _fgy_index_at_height(0.5 * (h_child + h_parent), hres, treeT)
-    F = tfgy.Fs[idx]
-    G = tfgy.Gs[idx]
-    Y = tfgy.Ys[idx]
+    F, G, Y = _fgy_at_height_linear(tfgy, h_eval)
     R = zeros(Float64, m, m)
     if direction === :backward
         # Backward-in-time lineage generator: R[k, l] = rate l -> k backward (forward jump k -> l)
@@ -110,7 +139,7 @@ function _branch_ctmc_generator(
             out_s = 0.0
             for l in 1:m
                 if l != k
-                    r = max(0.0, (0.5 * Float64(F[k, l]) + Float64(G[k, l])) / Yk)
+                    r = max(0.0, (Float64(F[k, l]) + Float64(G[k, l])) / Yk)
                     R[l, k] = r
                     out_s += r
                 end
@@ -123,28 +152,142 @@ function _branch_ctmc_generator(
     return R
 end
 
+# Backward-compatible midpoint wrapper
+function _branch_ctmc_generator(
+    tfgy::TFGY,
+    h_child::Float64,
+    h_parent::Float64;
+    direction::Symbol = :backward,
+    min_y::Float64 = 1e-6
+)::Matrix{Float64}
+    return _branch_ctmc_generator_at_height(tfgy, 0.5 * (h_child + h_parent); direction=direction, min_y=min_y)
+end
+
+# Time-ordered piecewise-homogeneous Van Loan block-matrix product over K subintervals
+function _expected_ctmc_jumps_subdivided(
+    Rs::Vector{Matrix{Float64}},
+    dts::Vector{Float64},
+    joint_pc::AbstractMatrix{Float64}
+)::Matrix{Float64}
+    K = length(Rs)
+    if K == 1
+        return expected_ctmc_jumps(Rs[1], dts[1], joint_pc)
+    end
+    m = size(Rs[1], 1)
+    jumps = zeros(Float64, m, m)
+    # Total transition matrix P_tot = P_K * ... * P_1
+    Ps = [exp(dts[r] .* Rs[r]) for r in 1:K]
+    P_tot = Matrix{Float64}(I, m, m)
+    for r in 1:K
+        P_tot = Ps[r] * P_tot
+    end
+    W_ratio = zeros(Float64, m, m)
+    has_active = false
+    @inbounds for a in 1:m, b in 1:m
+        w = joint_pc[a, b]
+        w <= 0.0 && continue
+        pba = P_tot[b, a]
+        if pba > 1e-300
+            W_ratio[b, a] = w / pba
+            has_active = true
+        elseif a != b
+            jumps[a, b] += w
+        end
+    end
+    !has_active && return jumps
+
+    # Precompute prefix (P_{r-1}...P_1) and suffix (P_K...P_{r+1}) products
+    P_pre = Vector{Matrix{Float64}}(undef, K)
+    P_pre[1] = Matrix{Float64}(I, m, m)
+    for r in 2:K
+        P_pre[r] = Ps[r - 1] * P_pre[r - 1]
+    end
+    P_suf = Vector{Matrix{Float64}}(undef, K)
+    P_suf[K] = Matrix{Float64}(I, m, m)
+    for r in (K - 1):-1:1
+        P_suf[r] = P_suf[r + 1] * Ps[r + 1]
+    end
+
+    block = zeros(Float64, 2 * m, 2 * m)
+    N_tot = zeros(Float64, m, m)
+    @inbounds for u in 1:m, v in 1:m
+        u == v && continue
+        any_pos = false
+        for r in 1:K
+            if Rs[r][v, u] > 0.0
+                any_pos = true
+                break
+            end
+        end
+        !any_pos && continue
+        fill!(N_tot, 0.0)
+        for r in 1:K
+            ruv = Rs[r][v, u]
+            ruv <= 0.0 && continue
+            dt_r = dts[r]
+            fill!(block, 0.0)
+            for j in 1:m, i in 1:m
+                val = dt_r * Rs[r][i, j]
+                block[i, j] = val
+                block[m + i, m + j] = val
+            end
+            block[v, m + u] = dt_r * ruv
+            Er = exp(block)
+            Nr = view(Er, 1:m, (m + 1):(2 * m))
+            N_tot .+= P_suf[r] * Nr * P_pre[r]
+        end
+        acc = 0.0
+        for a in 1:m, b in 1:m
+            wr = W_ratio[b, a]
+            wr <= 0.0 && continue
+            mba = N_tot[b, a]
+            if mba > 0.0
+                acc += wr * mba
+            end
+        end
+        jumps[u, v] += acc
+    end
+    return jumps
+end
+
+function _tfgy_is_constant(tfgy::TFGY)::Bool
+    hres = length(tfgy.times)
+    hres <= 1 && return true
+    mid = clamp(hres >>> 1, 1, hres)
+    return tfgy.Fs[1] == tfgy.Fs[hres] && tfgy.Fs[1] == tfgy.Fs[mid] &&
+           tfgy.Gs[1] == tfgy.Gs[hres] && tfgy.Gs[1] == tfgy.Gs[mid] &&
+           tfgy.Ys[1] == tfgy.Ys[hres] && tfgy.Ys[1] == tfgy.Ys[mid]
+end
+
 """
-    expected_branch_jumps(bdt_ace::DatedTree, tfgy::TFGY; direction=:backward, min_y=1e-6) -> Matrix{Float64}
+    expected_branch_jumps(bdt_ace::DatedTree, tfgy::TFGY; direction=:backward, min_y=1e-6, n_sub=:auto) -> Matrix{Float64}
 
-Compute the exact branch-integrated expected forward-in-time migration jump count matrix
-`J` (`m × m`, where `J[u, v]` is the expected number of `u -> v` forward transitions across
-the entire tree) using the Van Loan block-matrix exponential ([`expected_ctmc_jumps`](@ref))
-weighted by the coalescent-conditioned joint branch endpoint posteriors `bdt_ace.edge_joints`.
+Compute branch-integrated expected forward-in-time transition jump counts `J` (`m × m`,
+where `J[u, v]` is the expected number of `u -> v` forward transitions along branches across
+the tree) using time-ordered piecewise-homogeneous Van Loan block-matrix exponentials
+weighted by the coalescent-conditioned pairwise branch endpoint posteriors `bdt_ace.edge_joints`.
 
-`direction = :backward` (default) uses the structured coalescent backward-in-time lineage
-generator `R_back` (consistent with `solvePikL1`, `solvePikSC`, and Volz 2012);
-`direction = :forward` uses the forward-in-time generator `R_fwd`.
+- `direction = :backward` (default) uses the structured coalescent backward-in-time lineage
+  generator `R_back[k, l] = (F[k,l] + G[k,l]) / Y[l]`.
+- `n_sub = :auto` (default) uses `1` step for constant-rate `TFGY`s (exact) and adaptively
+  subdivides time-varying epidemic branches into up to `16` linearly interpolated subintervals.
+  Pass an integer `n_sub >= 1` to force a specific subdivision count.
 """
 function expected_branch_jumps(
     bdt_ace::DatedTree,
     tfgy::TFGY;
     direction::Symbol = :backward,
-    min_y::Float64 = 1e-6
+    min_y::Float64 = 1e-6,
+    n_sub::Union{Int,Symbol} = :auto
 )::Matrix{Float64}
     m = bdt_ace.m
     nedges = size(bdt_ace.tree.edge, 1)
     total_jumps = zeros(Float64, m, m)
     has_joints = length(bdt_ace.edge_joints) == nedges
+    is_const = _tfgy_is_constant(tfgy)
+    hres = max(1, length(tfgy.times) - 1)
+    treeT = max(abs(tfgy.times[1] - tfgy.times[end]), 1e-9)
+    dh_ref = treeT / max(hres, 1)
     for e in 1:nedges
         p = bdt_ace.tree.edge[e, 1]
         c = bdt_ace.tree.edge[e, 2]
@@ -159,13 +302,39 @@ function expected_branch_jumps(
             (any(isnan, pp) || any(isnan, pc)) && continue
             joint_pc = pp * transpose(pc)
         end
-        R = _branch_ctmc_generator(tfgy, hc, hp; direction=direction, min_y=min_y)
-        if direction === :backward
-            # Backward jump v -> u equals forward jump u -> v; start=child, end=parent
-            J_back = expected_ctmc_jumps(R, dt, transpose(joint_pc))
-            total_jumps .+= transpose(J_back)
+        K = if n_sub isa Int
+            max(1, n_sub)
+        elseif is_const || dt <= 0.0
+            1
         else
-            total_jumps .+= expected_ctmc_jumps(R, dt, joint_pc)
+            clamp(ceil(Int, dt / max(dh_ref, 1e-6)), 1, 16)
+        end
+        if K == 1
+            R = _branch_ctmc_generator_at_height(tfgy, 0.5 * (hc + hp); direction=direction, min_y=min_y)
+            if direction === :backward
+                J_back = expected_ctmc_jumps(R, dt, transpose(joint_pc))
+                total_jumps .+= transpose(J_back)
+            else
+                total_jumps .+= expected_ctmc_jumps(R, dt, joint_pc)
+            end
+        else
+            dt_sub = dt / K
+            dts = fill(dt_sub, K)
+            Rs = Vector{Matrix{Float64}}(undef, K)
+            if direction === :backward
+                for r in 1:K
+                    h_mid = hc + (r - 0.5) * dt_sub
+                    Rs[r] = _branch_ctmc_generator_at_height(tfgy, h_mid; direction=:backward, min_y=min_y)
+                end
+                J_back = _expected_ctmc_jumps_subdivided(Rs, dts, transpose(joint_pc))
+                total_jumps .+= transpose(J_back)
+            else
+                for r in 1:K
+                    h_mid = hp - (r - 0.5) * dt_sub
+                    Rs[r] = _branch_ctmc_generator_at_height(tfgy, h_mid; direction=:forward, min_y=min_y)
+                end
+                total_jumps .+= _expected_ctmc_jumps_subdivided(Rs, dts, joint_pc)
+            end
         end
     end
     return total_jumps
