@@ -33,6 +33,33 @@ using OrdinaryDiffEqCore
 using OrdinaryDiffEqRosenbrock
 using OrdinaryDiffEqTsit5
 using OrdinaryDiffEqVerner
+using PhyloInterfaces
+import PhyloInterfaces: ntips,
+                        ninternal,
+                        ntotal_nodes,
+                        root_node,
+                        is_tip,
+                        is_root,
+                        tip_labels,
+                        edge_matrix,
+                        branch_lengths,
+                        tree_length,
+                        tip_dates,
+                        tip_states,
+                        node_heights,
+                        node_times,
+                        root_distances,
+                        root_height,
+                        read_newick,
+                        write_newick,
+                        trees,
+                        demes,
+                        ndemes,
+                        trajectory_heights,
+                        trajectory_times,
+                        birth_matrices,
+                        migration_matrices,
+                        population_vectors
 using Printf
 using Random
 using SciMLBase
@@ -41,11 +68,25 @@ using Statistics
 using StatsBase
 using Symbolics
 
-# Export core types and tree utilities
-export PhyloTree,
+# Export core types and tree utilities (re-exporting shared PhyloInterfaces verbs)
+export AbstractPhyloTree,
+       AbstractUnrootedTree,
+       AbstractRootedTree,
+       AbstractTimeTree,
+       AbstractDemographicTrajectory,
+       PhyloTree,
        ntips,
+       ninternal,
        ntotal_nodes,
        root_node,
+       is_tip,
+       is_root,
+       tip_labels,
+       edge_matrix,
+       branch_lengths,
+       tree_length,
+       tip_dates,
+       tip_states,
        read_newick,
        read_newick_file,
        write_newick,
@@ -53,7 +94,18 @@ export PhyloTree,
        collapse_singletons,
        postorder_edges,
        node_heights,
+       node_times,
+       root_distances,
+       root_height,
        node_depths,
+       trees,
+       demes,
+       ndemes,
+       trajectory_heights,
+       trajectory_times,
+       birth_matrices,
+       migration_matrices,
+       population_vectors,
        cherry_assortativity,
        sackin_index,
 
@@ -320,6 +372,11 @@ include("stochastic_pf/rb_guided_pf.jl")
 include("stochastic_pf/sc_da_proposal.jl")
 include("stochastic_pf/cpm_pmmh.jl")
 include("stochastic_pf/mif2.jl")
+include("phylo_interfaces.jl")
 include("zoonosis/Zoonosis.jl")
+
+function __init__()
+    PhyloInterfaces.register_newick_reader!(PhyloTree; priority = 5, kwarg_hint = :T_sample)
+end
 
 end # module Phylodynamics

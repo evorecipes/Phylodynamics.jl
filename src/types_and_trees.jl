@@ -18,7 +18,7 @@ Conventions match APE `phylo`:
 - Other internal (and optional singleton) nodes are `ntips + 2 : ntips + nnode`.
 - `edge` is an `nedges × 2` matrix where `edge[e, 1]` is parent and `edge[e, 2]` is child.
 """
-mutable struct PhyloTree
+mutable struct PhyloTree <: AbstractPhyloTree
     edge::Matrix{Int}
     edge_length::Vector{Float64}
     tip_label::Vector{String}
@@ -62,10 +62,18 @@ end
 
 """Return the number of sampled tips in a `PhyloTree`."""
 ntips(tree::PhyloTree) = length(tree.tip_label)
+"""Return the number of internal nodes in a `PhyloTree`."""
+ninternal(tree::PhyloTree) = tree.nnode
 """Return the number of tips plus internal nodes in a `PhyloTree`."""
 ntotal_nodes(tree::PhyloTree) = length(tree.tip_label) + tree.nnode
 """Return the root index (`ntips(tree) + 1`) under the package's APE numbering."""
 root_node(tree::PhyloTree) = length(tree.tip_label) + 1
+tip_labels(tree::PhyloTree) = tree.tip_label
+edge_matrix(tree::PhyloTree) = (tree.edge, tree.edge_length)
+branch_lengths(tree::PhyloTree) = tree.edge_length
+tip_states(tree::PhyloTree) = tree.tip_state
+tip_dates(tree::PhyloTree) = tree.node_time[1:ntips(tree)]
+node_times(tree::PhyloTree) = tree.node_time
 
 function compute_node_times_from_root(edge::Matrix{Int}, edge_length::Vector{Float64}, ntips::Int, nnode::Int)
     ntotal = ntips + nnode
@@ -126,13 +134,14 @@ mutable struct _NewickAST
 end
 
 """
+    read_newick(::Type{PhyloTree}, newick_str::AbstractString; T_sample::Float64=12.85) -> PhyloTree
     read_newick(newick_str::AbstractString; T_sample::Float64=12.85) -> PhyloTree
 
 Parse a standard Newick or ReMASTER extended Newick (`[&type="Y1",time=...]`) string
 into a `PhyloTree`. If internal/singleton nodes carry `[&type=...]` annotations,
 computes exact ground-truth directional jumps (`true_jumps_12`, `true_jumps_21`).
 """
-function read_newick(newick_str::AbstractString; T_sample::Float64=12.85)
+function read_newick(::Type{PhyloTree}, newick_str::AbstractString; T_sample::Float64=12.85)
     s = strip(String(newick_str))
     isempty(s) && error("Empty Newick string")
     if startswith(lowercase(s), "tree ")
@@ -348,7 +357,7 @@ function read_newick_file(path::AbstractString; T_sample::Float64=12.85)
             s = strip(s[(eq_idx+1):end])
         end
         if startswith(s, "(")
-            push!(trees, read_newick(s; T_sample=T_sample))
+            push!(trees, read_newick(PhyloTree, s; T_sample=T_sample))
         end
     end
     return trees
@@ -531,12 +540,26 @@ function postorder_edges(tree::PhyloTree)
 end
 
 """
+    root_distances(tree::PhyloTree) -> Vector{Float64}
+
+Compute forward branch-length distances from the root (`dist[root] == 0.0`).
+"""
+function root_distances(tree::PhyloTree)
+    return compute_node_times_from_root(tree.edge, tree.edge_length, ntips(tree), tree.nnode)
+end
+
+"""
     node_heights(tree::PhyloTree) -> Vector{Float64}
 
-Compute node distances from the root (`height[root] == 0.0`).
+Compute **backward** node heights from the most recent tip (`height[latest_tip] == 0.0`,
+`height[root] == root_height(tree)`), matching `DatedTree.heights` and `PhyloInterfaces`.
+Use [`root_distances`](@ref) for forward distances from the root.
 """
 function node_heights(tree::PhyloTree)
-    return compute_node_times_from_root(tree.edge, tree.edge_length, ntips(tree), tree.nnode)
+    d = root_distances(tree)
+    nt = ntips(tree)
+    max_d = maximum(d[1:nt])
+    return [max(0.0, max_d - d[u]) for u in eachindex(d)]
 end
 
 """

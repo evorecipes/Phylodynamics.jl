@@ -9,7 +9,7 @@ function _tree_layout_coords(tree_in::PhyloTree)
         push!(children_map[bt.edge[e, 1]], bt.edge[e, 2])
     end
 
-    x = node_heights(bt)
+    x = root_distances(bt)
     y = zeros(Float64, n_tot)
     leaf_counter = Ref(0)
     function assign_y(u::Int)

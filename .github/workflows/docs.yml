@@ -26,7 +26,7 @@ jobs:
           version: "1.12"
       - uses: julia-actions/cache@v2
       - name: Install documentation dependencies
-        run: julia --project=docs -e 'using Pkg; Pkg.develop(PackageSpec(path=pwd())); Pkg.instantiate()'
+        run: julia --project=docs -e 'using Pkg; Pkg.add(url="https://github.com/evorecipes/PhyloInterfaces.jl"); Pkg.develop(PackageSpec(path=pwd())); Pkg.instantiate()'
       - name: Check generic framework and study namespace
         run: julia --project=docs test/generic_framework.jl
       - name: Execute tutorials and build complete documentation

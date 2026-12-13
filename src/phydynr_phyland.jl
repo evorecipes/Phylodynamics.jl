@@ -19,7 +19,7 @@ used by `phydynR` (`colik_pik_fgy` and `ace`).
 Parameterised by element type `T <: Real` to support automatic differentiation
 (e.g., `ForwardDiff.Dual`).
 """
-struct TFGY{T<:Real}
+struct TFGY{T<:Real} <: AbstractDemographicTrajectory
     times::Vector{Float64}
     Fs::Vector{Matrix{T}}
     Gs::Vector{Matrix{T}}
@@ -87,7 +87,7 @@ end
 
 Dated phylogenetic tree with tip sample times and tip deme state probabilities (`phydynR::DatedTree`).
 """
-mutable struct DatedTree
+mutable struct DatedTree <: AbstractTimeTree
     tree::PhyloTree
     n::Int
     m::Int
@@ -135,7 +135,7 @@ function DatedTree(
     Nnode = bt.nnode
     ntot = n + Nnode
 
-    dists_from_root = node_heights(bt)
+    dists_from_root = root_distances(bt)
     if sampleTimes === nothing
         if !isempty(bt.node_time) && all(!isnan, bt.node_time[1:n]) && maximum(bt.node_time[1:n]) > 0.0
             sts = Float64.(bt.node_time[1:n])
