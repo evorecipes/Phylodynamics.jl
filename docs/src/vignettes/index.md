@@ -21,7 +21,7 @@ text appear together in the documentation; errors fail the build.
 | [10. Stochastic particle filtering](10-stochastic-particle-filtering/index.md) | Marginal-lineage hybrid CLE filtering, Volz (2012) SC-Bridge, skylines, CPM-PMMH, exact-on-target DA-PMMH, and `mif2` |
 
 The authoritative tutorial sources are the Quarto documents in
-[`vignettes/`](https://github.com/epirecipes/Phylodynamics.jl/tree/main/vignettes).
+[`vignettes/`](https://github.com/evorecipes/Phylodynamics.jl/tree/main/vignettes).
 The build converts their Julia cells to `@example` blocks and executes them
 against the checked-out package; it does not publish pre-rendered HTML outputs.
 Each tutorial shares state between its cells but has its own execution namespace.

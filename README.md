@@ -2,9 +2,9 @@
 
 A Julia package for compartmental epidemiological phylodynamics—linking **ModelingToolkit.jl** and **Catalyst.jl** reaction networks to forward and backward tree simulation, structured coalescent likelihoods (Volz 2012), non-exponential infectious-period models, higher-order coalescent moment closures, molecular clock dating, and forward-in-time stochastic particle filtering.
 
-**Documentation:** [Vignettes and API reference](https://epirecip.es/Phylodynamics.jl/).
+**Documentation:** [Vignettes and API reference](https://evorecipes.github.io/Phylodynamics.jl/).
 
-The core API is model-independent: supply any `ReactionSystem`, its infected species, initial conditions, parameter map, and samples, or a `TFGY` demographic history. The original two-host zoonosis study is packaged separately under **`using Phylodynamics.Zoonosis`**; see the [migration guide](https://epirecip.es/Phylodynamics.jl/zoonosis/).
+The core API is model-independent: supply any `ReactionSystem`, its infected species, initial conditions, parameter map, and samples, or a `TFGY` demographic history. The original two-host zoonosis study is packaged separately under **`using Phylodynamics.Zoonosis`**; see the [migration guide](https://evorecipes.github.io/Phylodynamics.jl/zoonosis/).
 
 ---
 

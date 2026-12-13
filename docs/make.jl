@@ -13,7 +13,7 @@ makedocs(
     doctest = true,
     checkdocs = :exports,
     format = Documenter.HTML(
-        canonical = "https://epirecip.es/Phylodynamics.jl/",
+        canonical = "https://evorecipes.github.io/Phylodynamics.jl/",
         prettyurls = true,
     ),
     pages = [

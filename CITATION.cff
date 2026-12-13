@@ -5,7 +5,7 @@ authors:
   - family-names: Frost
     given-names: Simon D. W.
     email: sdwfrost@gmail.com
-repository-code: "https://github.com/epirecipes/Phylodynamics.jl"
+repository-code: "https://github.com/evorecipes/Phylodynamics.jl"
 license: MIT
 version: 0.1.0
 date-released: 2026-10-28

@@ -18,7 +18,7 @@ stochastic marginal-lineage hybrid particle filtering (`run_rb_pf`,
 Install from Julia's package prompt:
 
 ```julia-repl
-pkg> add https://github.com/epirecipes/Phylodynamics.jl
+pkg> add https://github.com/evorecipes/Phylodynamics.jl
 ```
 
 The examples throughout this site run during every documentation build:
@@ -48,5 +48,5 @@ The [zoonosis study](zoonosis.md) is a separate, explicitly imported submodule,
 `Phylodynamics.Zoonosis`. Its parameter types, study sweeps, and publication
 figures are not part of the generic namespace.
 
-The [source repository](https://github.com/epirecipes/Phylodynamics.jl) includes
+The [source repository](https://github.com/evorecipes/Phylodynamics.jl) includes
 installation instructions, tests, and scripts to reproduce the study figures.
