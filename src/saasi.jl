@@ -373,9 +373,75 @@ end
     return M
 end
 
+# Build an adaptive boundary-layer partition of [tc, tp] driven solely by the
+# primal variation and curvature of 2 * lambda .* E(t). Flat regions (where
+# E(t) has already relaxed to its equilibrium E*) collapse to a single exact
+# matrix exponential, while steep boundary layers near t = 0 refine automatically
+# up to 2^max_depth subintervals without any hard global K cap.
+function _saasi_adaptive_intervals(
+    sol_E,
+    lambda::AbstractVector{<:Real},
+    tc::Float64,
+    tp::Float64,
+    bds_scale::Float64;
+    dM_tol::Float64 = 0.04,
+    hdM_tol::Float64 = 0.01,
+    curv_tol::Float64 = 2e-4,
+    max_depth::Int = 16
+)
+    m = length(lambda)
+    lam_p = Float64[_primal_val(lambda[i]) for i in 1:m]
+    # Each accepted interval is (a, b, is_flat)
+    intervals = Tuple{Float64,Float64,Bool}[]
+    # Explicit LIFO stack of (a, b, depth)
+    stack = Tuple{Float64,Float64,Int}[(tc, tp, 0)]
+    while !isempty(stack)
+        a, b, depth = pop!(stack)
+        h = b - a
+        mid = 0.5 * (a + b)
+        Ea = sol_E(a)
+        Em = sol_E(mid)
+        Eb = sol_E(b)
+        dM = 0.0
+        curv = 0.0
+        @inbounds for i in 1:m
+            ea = _primal_val(Ea[i])
+            em = _primal_val(Em[i])
+            eb = _primal_val(Eb[i])
+            s2l = 2.0 * lam_p[i]
+            dm_i = s2l * max(abs(em - ea), abs(eb - em), abs(eb - ea))
+            dm_i > dM && (dM = dm_i)
+            cv_i = s2l * abs(ea - 2.0 * em + eb)
+            cv_i > curv && (curv = cv_i)
+        end
+        # On a long root-level interval near t = 0, also check quarter points before declaring flat
+        if dM < 1e-11 && depth == 0 && h * bds_scale > 1.0
+            Eq1 = sol_E(a + 0.25 * h)
+            Eq3 = sol_E(a + 0.75 * h)
+            @inbounds for i in 1:m
+                em = _primal_val(Em[i])
+                s2l = 2.0 * lam_p[i]
+                dm_q = s2l * max(abs(_primal_val(Eq1[i]) - em), abs(_primal_val(Eq3[i]) - em))
+                dm_q > dM && (dM = dm_q)
+            end
+        end
+        if dM < 1e-11
+            push!(intervals, (a, b, true))
+        elseif depth >= max_depth || (dM <= dM_tol && h * dM <= hdM_tol && curv <= curv_tol)
+            push!(intervals, (a, b, false))
+        else
+            # Push right half first so left half [a, mid] is processed first (tc -> tp order)
+            push!(stack, (mid, b, depth + 1))
+            push!(stack, (a, mid, depth + 1))
+        end
+    end
+    return intervals
+end
+
 # Compute exact fundamental transition matrix P(t_p, t_c) for dD/dt = M(t) D
-# on [t_c, t_p] using 4th-order Gauss-Legendre Magnus (with Metzler safety fallback)
-# and overflow-free scaling: P_exact = exp(log_scale) * P_scaled.
+# on [t_c, t_p] using adaptive boundary-layer 4th-order Gauss-Legendre Magnus
+# (with exact single-step expm on constant-E(t) subintervals and Metzler safety
+# fallback) and overflow-free scaling: P_exact = exp(log_scale) * P_scaled.
 function _saasi_branch_propagator(
     sol_E,
     Q::AbstractMatrix{T},
@@ -385,44 +451,24 @@ function _saasi_branch_propagator(
     tc::Float64,
     tp::Float64,
     rate_scale::Float64;
-    min_steps::Int = 4,
-    max_h_scale::Float64 = 0.15
+    dM_tol::Float64 = 0.04,
+    hdM_tol::Float64 = 0.01,
+    curv_tol::Float64 = 2e-4,
+    max_depth::Int = 16
 ) where {T<:Real}
     m = length(lambda)
     dt_tot = tp - tc
     if dt_tot <= 0.0
         return Matrix{T}(I, m, m), zero(T), 0
     end
-    # Fast path: if E(t) is effectively constant across [tc, tp] (typical on deep
-    # branches where E(t) has already reached its equilibrium E*), M(t) is constant
-    # and a single exact matrix exponential is exact to machine precision.
-    E_c = sol_E(tc)
-    E_m = sol_E(0.5 * (tc + tp))
-    E_p = sol_E(tp)
-    dE_max = 0.0
-    @inbounds for i in 1:m
-        d1 = abs(_primal_val(E_m[i]) - _primal_val(E_c[i]))
-        d2 = abs(_primal_val(E_p[i]) - _primal_val(E_m[i]))
-        dm = d1 > d2 ? d1 : d2
-        dm > dE_max && (dE_max = dm)
-    end
-    if dE_max < 1e-9
-        M_const = Matrix{T}(undef, m, m)
-        _saasi_branch_M!(M_const, Q, lambda, mu, psi, E_m)
-        Pk, ls_k = _saasi_expm_scaled(M_const, dt_tot)
-        return Pk, ls_k, 1
-    end
-
-    # Bucket rate_scale to a power of 2 so K is piecewise-constant during L-BFGS line searches
-    rs_eff = ldexp(1.0, ceil(Int, log2(max(1.0, rate_scale))))
-    h_max = max_h_scale / rs_eff
-    K = max(min_steps, min(64, ceil(Int, dt_tot / h_max)))
-    h = dt_tot / K
+    intervals = _saasi_adaptive_intervals(
+        sol_E, lambda, tc, tp, rate_scale;
+        dM_tol = dM_tol, hdM_tol = hdM_tol, curv_tol = curv_tol, max_depth = max_depth
+    )
+    K = length(intervals)
 
     c1 = 0.5 - sqrt(3.0) / 6.0
     c2 = 0.5 + sqrt(3.0) / 6.0
-    c_comm = -sqrt(3.0) / 12.0 * h
-
     M1 = Matrix{T}(undef, m, m)
     M2 = Matrix{T}(undef, m, m)
     Om = Matrix{T}(undef, m, m)
@@ -430,28 +476,33 @@ function _saasi_branch_propagator(
     P = Matrix{T}(I, m, m)
     log_s = zero(T)
 
-    for k in 1:K
-        t0 = tc + (k - 1) * h
-        E1 = sol_E(t0 + c1 * h)
-        E2 = sol_E(t0 + c2 * h)
-        _saasi_branch_M!(M1, Q, lambda, mu, psi, E1)
-        _saasi_branch_M!(M2, Q, lambda, mu, psi, E2)
-        # Magnus 4th-order generator divided by h: 0.5*(M1 + M2) - (sqrt(3)/12)*h*[M1, M2]
-        comm = M1 * M2 - M2 * M1
-        metzler_ok = true
-        @inbounds for j in 1:m, i in 1:m
-            v = T(0.5) * (M1[i, j] + M2[i, j]) + T(c_comm) * comm[i, j]
-            Om[i, j] = v
-            if i != j && _primal_val(v) < -1e-12
-                metzler_ok = false
-            end
-        end
-        if !metzler_ok
+    for (a, b, is_flat) in intervals
+        h = b - a
+        if is_flat
+            _saasi_branch_M!(M1, Q, lambda, mu, psi, sol_E(0.5 * (a + b)))
+            Pk, ls_k = _saasi_expm_scaled(M1, h)
+        else
+            E1 = sol_E(a + c1 * h)
+            E2 = sol_E(a + c2 * h)
+            _saasi_branch_M!(M1, Q, lambda, mu, psi, E1)
+            _saasi_branch_M!(M2, Q, lambda, mu, psi, E2)
+            c_comm = -sqrt(3.0) / 12.0 * h
+            comm = M1 * M2 - M2 * M1
+            metzler_ok = true
             @inbounds for j in 1:m, i in 1:m
-                Om[i, j] = T(0.5) * (M1[i, j] + M2[i, j])
+                v = T(0.5) * (M1[i, j] + M2[i, j]) + T(c_comm) * comm[i, j]
+                Om[i, j] = v
+                if i != j && _primal_val(v) < -1e-12
+                    metzler_ok = false
+                end
             end
+            if !metzler_ok
+                @inbounds for j in 1:m, i in 1:m
+                    Om[i, j] = T(0.5) * (M1[i, j] + M2[i, j])
+                end
+            end
+            Pk, ls_k = _saasi_expm_scaled(Om, h)
         end
-        Pk, ls_k = _saasi_expm_scaled(Om, h)
         P = Pk * P
         log_s += ls_k
         # Periodic renormalization to prevent underflow/overflow
@@ -640,21 +691,60 @@ function _saasi_branch_expected_jumps(
     tp::Float64,
     D_bot_c::Vector{Float64},
     V_top_c::Vector{Float64},
-    rate_scale::Float64;
-    min_steps::Int = 8
+    rate_scale::Float64
 )
     m = length(lambda)
     J_e = zeros(Float64, m, m)
     dt_tot = tp - tc
-    if dt_tot <= 0.0
+    if dt_tot <= 0.0 || sum(V_top_c) <= 0.0 || sum(D_bot_c) <= 0.0
         return J_e
     end
-    h_max = 0.12 / ldexp(1.0, ceil(Int, log2(max(1.0, rate_scale))))
-    K = max(min_steps, min(64, ceil(Int, dt_tot / h_max)))
-    h = dt_tot / K
-    h_half = 0.5 * h
 
-    # 4th-order Gauss-Legendre Magnus half-step propagators on each substep
+    # Collect nonzero off-diagonal entries of Q
+    pairs = Tuple{Int,Int}[]
+    @inbounds for a in 1:m, b in 1:m
+        if a != b && Q[a, b] > 0.0
+            push!(pairs, (a, b))
+        end
+    end
+    isempty(pairs) && return J_e
+
+    # For small/moderate state spaces (m <= 8), differentiate the exact adaptive
+    # branch propagator directly w.r.t. off-diagonal jump tilts alpha[k] (holding
+    # E(t) and diagonal Q[i,i] fixed). This is exact to machine precision even on
+    # arbitrarily long, stiff branches where E(t) is flat over long segments!
+    if m <= 8
+        function branch_logZ(alpha::AbstractVector{T}) where {T<:Real}
+            QT = Matrix{T}(Q)
+            @inbounds for (idx, (a, b)) in enumerate(pairs)
+                QT[a, b] = alpha[idx] * T(Q[a, b])
+            end
+            lamT = T.(lambda); muT = T.(mu); psiT = T.(psi)
+            P, ls, _ = _saasi_branch_propagator(sol_E, QT, lamT, muT, psiT, tc, tp, rate_scale)
+            z = dot(T.(V_top_c), P * T.(D_bot_c))
+            return (_primal_val(z) > 0.0 && isfinite(_primal_val(z))) ? (ls + log(z)) : zero(T)
+        end
+        g = ForwardDiff.gradient(branch_logZ, ones(Float64, length(pairs)))
+        @inbounds for (idx, (a, b)) in enumerate(pairs)
+            J_e[a, b] = max(0.0, g[idx])
+        end
+        return J_e
+    end
+
+    # For large state spaces (m > 8): O(m^2) composite Simpson quadrature on the
+    # adaptive boundary-layer grid further refined so h * q_max <= 0.25 (no hard K cap).
+    base_intervals = _saasi_adaptive_intervals(sol_E, lambda, tc, tp, rate_scale)
+    q_max = maximum(-Q[i, i] for i in 1:m)
+    grid_iv = Tuple{Float64,Float64}[]
+    for (a, b, _) in base_intervals
+        h = b - a
+        n_sub = max(1, ceil(Int, h * max(1.0, q_max) / 0.25))
+        hs = h / n_sub
+        for j in 1:n_sub
+            push!(grid_iv, (a + (j - 1) * hs, a + j * hs))
+        end
+    end
+    K = length(grid_iv)
     P_half1 = Vector{Matrix{Float64}}(undef, K)
     P_half2 = Vector{Matrix{Float64}}(undef, K)
     ls_half1 = Vector{Float64}(undef, K)
@@ -664,21 +754,20 @@ function _saasi_branch_expected_jumps(
     Om = Matrix{Float64}(undef, m, m)
     gl1 = 0.5 - sqrt(3.0) / 6.0
     gl2 = 0.5 + sqrt(3.0) / 6.0
-    c_comm_h = -sqrt(3.0) / 12.0 * h_half
 
     for k in 1:K
-        t0 = tc + (k - 1) * h
-        # First half [t0, t0 + h_half]
-        _saasi_branch_M!(M1, Q, lambda, mu, psi, sol_E(t0 + gl1 * h_half))
-        _saasi_branch_M!(M2, Q, lambda, mu, psi, sol_E(t0 + gl2 * h_half))
+        a, b = grid_iv[k]
+        h_half = 0.5 * (b - a)
+        c_comm_h = -sqrt(3.0) / 12.0 * h_half
+        _saasi_branch_M!(M1, Q, lambda, mu, psi, sol_E(a + gl1 * h_half))
+        _saasi_branch_M!(M2, Q, lambda, mu, psi, sol_E(a + gl2 * h_half))
         comm = M1 * M2 - M2 * M1
         @inbounds for j in 1:m, i in 1:m
             Om[i, j] = 0.5 * (M1[i, j] + M2[i, j]) + c_comm_h * comm[i, j]
         end
         P_half1[k], ls_half1[k] = _saasi_expm_scaled(Om, h_half)
 
-        # Second half [t0 + h_half, t0 + h]
-        tm = t0 + h_half
+        tm = a + h_half
         _saasi_branch_M!(M1, Q, lambda, mu, psi, sol_E(tm + gl1 * h_half))
         _saasi_branch_M!(M2, Q, lambda, mu, psi, sol_E(tm + gl2 * h_half))
         comm = M1 * M2 - M2 * M1
@@ -688,93 +777,55 @@ function _saasi_branch_expected_jumps(
         P_half2[k], ls_half2[k] = _saasi_expm_scaled(Om, h_half)
     end
 
-    # Upward pass (t_c -> t_p) for D(t), tracking cumulative log-scale so Z_e cancels cleanly
     D_grid = Vector{Vector{Float64}}(undef, K + 1)
     D_mid  = Vector{Vector{Float64}}(undef, K)
     logD_grid = Vector{Float64}(undef, K + 1)
     logD_mid  = Vector{Float64}(undef, K)
-
     d0_s = sum(D_bot_c)
     D_grid[1] = D_bot_c ./ d0_s
     logD_grid[1] = log(d0_s)
     for k in 1:K
-        dm = P_half1[k] * D_grid[k]
-        sm = sum(abs, dm)
-        if sm > 0.0
-            D_mid[k] = dm ./ sm
-            logD_mid[k] = logD_grid[k] + ls_half1[k] + log(sm)
-        else
-            D_mid[k] = dm
-            logD_mid[k] = -Inf
-        end
-        dn = P_half2[k] * D_mid[k]
-        sn = sum(abs, dn)
-        if sn > 0.0
-            D_grid[k + 1] = dn ./ sn
-            logD_grid[k + 1] = logD_mid[k] + ls_half2[k] + log(sn)
-        else
-            D_grid[k + 1] = dn
-            logD_grid[k + 1] = -Inf
-        end
+        dm = P_half1[k] * D_grid[k]; sm = sum(abs, dm)
+        D_mid[k] = sm > 0.0 ? (dm ./ sm) : dm
+        logD_mid[k] = sm > 0.0 ? (logD_grid[k] + ls_half1[k] + log(sm)) : -Inf
+        dn = P_half2[k] * D_mid[k]; sn = sum(abs, dn)
+        D_grid[k + 1] = sn > 0.0 ? (dn ./ sn) : dn
+        logD_grid[k + 1] = sn > 0.0 ? (logD_mid[k] + ls_half2[k] + log(sn)) : -Inf
     end
 
-    # Downward pass (t_p -> t_c) for U(t)
     U_grid = Vector{Vector{Float64}}(undef, K + 1)
     U_mid  = Vector{Vector{Float64}}(undef, K)
     logU_grid = Vector{Float64}(undef, K + 1)
     logU_mid  = Vector{Float64}(undef, K)
-
     uK_s = sum(V_top_c)
-    if uK_s <= 0.0
-        return J_e
-    end
     U_grid[K + 1] = V_top_c ./ uK_s
     logU_grid[K + 1] = log(uK_s)
     for k in K:-1:1
-        um = P_half2[k]' * U_grid[k + 1]
-        sm = sum(abs, um)
-        if sm > 0.0
-            U_mid[k] = um ./ sm
-            logU_mid[k] = logU_grid[k + 1] + ls_half2[k] + log(sm)
-        else
-            U_mid[k] = um
-            logU_mid[k] = -Inf
-        end
-        un = P_half1[k]' * U_mid[k]
-        sn = sum(abs, un)
-        if sn > 0.0
-            U_grid[k] = un ./ sn
-            logU_grid[k] = logU_mid[k] + ls_half1[k] + log(sn)
-        else
-            U_grid[k] = un
-            logU_grid[k] = -Inf
-        end
+        um = P_half2[k]' * U_grid[k + 1]; sm = sum(abs, um)
+        U_mid[k] = sm > 0.0 ? (um ./ sm) : um
+        logU_mid[k] = sm > 0.0 ? (logU_grid[k + 1] + ls_half2[k] + log(sm)) : -Inf
+        un = P_half1[k]' * U_mid[k]; sn = sum(abs, un)
+        U_grid[k] = sn > 0.0 ? (un ./ sn) : un
+        logU_grid[k] = sn > 0.0 ? (logU_mid[k] + ls_half1[k] + log(sn)) : -Inf
     end
 
-    # Exact branch normalizing constant Z_e = U(t_p)' * D(t_p) (in log-space)
     z_top = dot(U_grid[K + 1], D_grid[K + 1])
-    if z_top <= 0.0 || !isfinite(z_top)
-        return J_e
-    end
+    (z_top <= 0.0 || !isfinite(z_top)) && return J_e
     log_Z = logU_grid[K + 1] + logD_grid[K + 1] + log(z_top)
 
-    # Composite Simpson integral of U_a(t) * D_b(t) / Z_e along [t_c, t_p]
-    w_end = h / 6.0
-    w_mid = 4.0 * h / 6.0
     for k in 1:K
+        hk = grid_iv[k][2] - grid_iv[k][1]
+        w_end = hk / 6.0; w_mid = 4.0 * hk / 6.0
         f0 = exp(logU_grid[k] + logD_grid[k] - log_Z)
         fm = exp(logU_mid[k]  + logD_mid[k]  - log_Z)
         f1 = exp(logU_grid[k + 1] + logD_grid[k + 1] - log_Z)
         u0 = U_grid[k];     d0 = D_grid[k]
         um = U_mid[k];      dm = D_mid[k]
         u1 = U_grid[k + 1]; d1 = D_grid[k + 1]
-        @inbounds for a in 1:m, b in 1:m
-            if a != b && Q[a, b] > 0.0
-                val = w_end * f0 * u0[a] * d0[b] +
-                      w_mid * fm * um[a] * dm[b] +
-                      w_end * f1 * u1[a] * d1[b]
-                J_e[a, b] += Q[a, b] * val
-            end
+        @inbounds for (a, b) in pairs
+            J_e[a, b] += Q[a, b] * (w_end * f0 * u0[a] * d0[b] +
+                                    w_mid * fm * um[a] * dm[b] +
+                                    w_end * f1 * u1[a] * d1[b])
         end
     end
     return J_e

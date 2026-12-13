@@ -264,4 +264,55 @@ using StableRNGs
         r_sim = saasi(sim.tree, Q_sym, p_un)
         @test size(r_sim.internal_probs) == (sim.tree.nnode, 2)
     end
+
+    @testset "6. Extreme stiffness stress test (dt * rate ~ 5,000; adaptive boundary-layer Magnus)" begin
+        # Long 50-year branches with huge birth/death/sampling rates (dt * rate ~ 5,000!)
+        # A fixed K <= 64 uniform grid would fail here; adaptive boundary-layer subdivision stays exact.
+        bl_stiff = [20.0, 15.0, 25.0, 10.0, 12.0, 18.0, 22.0, 35.0]
+        tr_stiff_1 = PhyloTree(edges, bl_stiff, labels, ones(Int, 5))
+        lam_s, mu_s, psi_s = 50.0, 10.0, 40.0  # rate_scale = 100 -> max dt * rate = 3,500
+        ll_ge_stiff = bds_single_type_loglik(tr_stiff_1, lam_s, mu_s, psi_s; include_root_q = true)
+        ll_mtbd_stiff = saasi_loglik(tr_stiff_1, zeros(1, 1), [lam_s], [mu_s], [psi_s]; root_prior = [1.0])
+        @test isapprox(ll_mtbd_stiff, ll_ge_stiff; atol = 1e-7, rtol = 1e-9)
+
+        # Asymmetric 2-state ultra-stiff tree: verify marginal ASR & exact expected jumps vs ForwardDiff
+        tr_stiff_2 = PhyloTree(edges, bl_stiff, labels, tip_states)
+        Q_s = [-0.8 0.8; 0.3 -0.3]
+        lam_2 = [50.0, 25.0]
+        mu_2  = [10.0, 8.0]
+        psi_2 = [2.0, 40.0]
+        rp_2  = [0.4, 0.6]
+        p_s2 = SAASIParams(["S1", "S2"], lam_2, mu_2, psi_2; root_prior = rp_2)
+        res_s2 = saasi(tr_stiff_2, Q_s, p_s2; mode = :exact, compute_jumps = true)
+        @test isfinite(res_s2.loglik)
+        @test all(isfinite, res_s2.internal_probs)
+        @test all(x -> abs(x - 1.0) < 1e-12, sum(res_s2.internal_probs; dims = 2))
+
+        # Verify expected jumps on ultra-stiff tree against global ForwardDiff jump-tilting derivative
+        st_s = Phylodynamics._build_saasi_tree(tr_stiff_2, 2)
+        sol_Es = Phylodynamics._solve_saasi_E(Q_s, lam_2, mu_2, psi_2, maximum(st_s.t_back))
+        rs_s = maximum(lam_2 .+ mu_2 .+ psi_2)
+        function ll_tilt_stiff(alpha::AbstractVector{T}) where {T<:Real}
+            QT = [T(Q_s[1, 1])  alpha[1] * T(Q_s[1, 2]);
+                  alpha[2] * T(Q_s[2, 1])  T(Q_s[2, 2])]
+            lT = T.(lam_2); mT = T.(mu_2); pT = T.(psi_2)
+            Db = [zeros(T, 2) for _ in 1:st_s.ntotal]
+            ls = zero(T)
+            for i in 1:st_s.ntips
+                w = T.(st_s.tip_state_lik[i, :]) .* pT; s = sum(w)
+                Db[i] = w ./ s; ls += log(s)
+            end
+            for u in st_s.postorder_internal
+                c1, c2 = st_s.children[u][1], st_s.children[u][2]
+                P1, ls1, _ = Phylodynamics._saasi_branch_propagator(sol_Es, QT, lT, mT, pT, st_s.t_back[c1], st_s.t_back[u], rs_s)
+                P2, ls2, _ = Phylodynamics._saasi_branch_propagator(sol_Es, QT, lT, mT, pT, st_s.t_back[c2], st_s.t_back[u], rs_s)
+                v = lT .* (P1 * Db[c1]) .* (P2 * Db[c2]); s = sum(v)
+                Db[u] = v ./ s; ls += ls1 + ls2 + log(s)
+            end
+            return ls + log(dot(T.(rp_2), Db[st_s.root]))
+        end
+        g_s = ForwardDiff.gradient(ll_tilt_stiff, [1.0, 1.0])
+        @test isapprox(res_s2.expected_jumps[1, 2], g_s[1]; atol = 1e-10, rtol = 1e-10)
+        @test isapprox(res_s2.expected_jumps[2, 1], g_s[2]; atol = 1e-10, rtol = 1e-10)
+    end
 end
