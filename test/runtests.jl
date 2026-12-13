@@ -376,7 +376,7 @@ include("coalescent_symbolics.jl")
         @test isapprox(sum(values(ens_sc.root_probs)), 1.0; atol=1e-9)
 
         # Stiff-migration SC Strang-splitting fast path: zero DOPRI5 warnings and exact ForwardDiff gradient
-        bdt_stiff = trees_ens[1]
+        bdt_stiff = bdt2
         ll_stiff = @test_logs sc_colik(bdt_stiff, [50.0, 5.0], [0.0 1e7; 1e-3 0.0])
         @test isfinite(ll_stiff)
         f_stiff_ad(v) = sc_colik(bdt_stiff, [exp(v[1]), exp(v[2])], [0.0 exp(v[3]); exp(v[4]) 0.0])

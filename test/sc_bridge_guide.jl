@@ -1,4 +1,6 @@
 using Random: AbstractRNG
+using Statistics: mean, std, median
+using Distributions: Normal, LogNormal, logpdf
 
 @testset "SCBridgeGuide (SC Lineage + HJB Riccati Diffusion Bridge)" begin
 
