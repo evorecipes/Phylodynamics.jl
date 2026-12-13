@@ -234,5 +234,34 @@ using StableRNGs
         fit = fit_saasi_ml(tr5, p_un; model = :ARD, maxiters = 60)
         @test fit.loglik >= r_un.loglik - 1e-4
         @test size(fit.Q) == (2, 2)
+
+        # Equal-parameter MTBD collapses to exact CTMC ACE to machine precision (< 1e-14)
+        p_same = SAASIParams(["S1", "S2"], [1.5, 1.5], [0.3, 0.3], [0.5, 0.5]; root_prior = [0.5, 0.5])
+        r_same = saasi(tr5, Q_sym, p_same; mode = :exact, reltol = 1e-13, abstol = 1e-15)
+        st5 = Phylodynamics._build_saasi_tree(tr5, 2)
+        P_c(dt) = exp(Q_sym .* dt)
+        L_c = [zeros(2) for _ in 1:9]
+        for i in 1:5; L_c[i][tr5.tip_state[i]] = 1.0; end
+        for u in st5.postorder_internal
+            c1, c2 = st5.children[u][1], st5.children[u][2]
+            L_c[u] = (P_c(st5.t_back[u] - st5.t_back[c1]) * L_c[c1]) .* (P_c(st5.t_back[u] - st5.t_back[c2]) * L_c[c2])
+        end
+        U_c = [zeros(2) for _ in 1:9]; U_c[6] = [0.5, 0.5]
+        for u in st5.preorder_internal
+            c1, c2 = st5.children[u][1], st5.children[u][2]
+            for (c, sib) in ((c1, c2), (c2, c1))
+                V = U_c[u] .* (P_c(st5.t_back[u] - st5.t_back[sib]) * L_c[sib])
+                U_c[c] = P_c(st5.t_back[u] - st5.t_back[c])' * V
+            end
+        end
+        ace_probs = reduce(vcat, [(U_c[u] .* L_c[u] ./ sum(U_c[u] .* L_c[u]))' for u in 6:9])
+        @test maximum(abs.(r_same.internal_probs .- ace_probs)) < 1e-14
+
+        # sim_bds_tree produces valid binary sampled trees with ground-truth internal states
+        sim = sim_bds_tree(p_un, Q_sym; x0 = 1, max_taxa = 40, max_t = 8.0, min_tips = 12, rng = StableRNG(7))
+        @test ntips(sim.tree) >= 12
+        @test length(sim.internal_states) == sim.tree.nnode
+        r_sim = saasi(sim.tree, Q_sym, p_un)
+        @test size(r_sim.internal_probs) == (sim.tree.nnode, 2)
     end
 end

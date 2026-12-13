@@ -286,7 +286,8 @@ export PhyloTree,
        estimate_transition_rates,
        saasi_loglik,
        saasi,
-       fit_saasi_ml
+       fit_saasi_ml,
+       sim_bds_tree
 
 include("types_and_trees.jl")
 include("coalescent_base.jl")

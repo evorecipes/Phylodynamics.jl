@@ -1456,3 +1456,242 @@ function fit_saasi_ml(
     res = saasi(tree, Q_hat, pars_hat; mode = :exact, compute_jumps = true)
     return SAASIFit(Q_hat, pars_hat, res, res.loglik, model, conv)
 end
+
+# ------------------------------------------------------------------------------
+# Exact Multi-Type Birth-Death-Sampling Tree Simulator (sim_bds_tree)
+# Matches MAGPIE-SFU/saasi & yexuansong/saasi_manuscript simulation process
+# ------------------------------------------------------------------------------
+
+"""
+    sim_bds_tree(pars::SAASIParams, Q::AbstractMatrix{<:Real};
+                 x0=1, max_taxa=200, max_t=10.0, min_tips=10,
+                 sampled_only=true, max_attempts=200, rng=StableRNG(42))
+
+Simulate a rooted binary tree under the Multi-Type Birth-Death-Sampling (MTBD)
+process with per-state birth (`lambda`), death (`mu`), sampling (`psi`), and
+anagenetic state transition matrix `Q` (matching `MAGPIE-SFU/saasi::sim_bds_tree`).
+
+When `sampled_only=true` (default), only continuously sampled (`psi`) lineages
+are retained in the pruned phylogeny (matching `E(0) = 1`, `rho = 0` in SAASI).
+Returns a named tuple `(tree, internal_states, tip_states, node_states, t_end)`.
+"""
+function sim_bds_tree(
+    pars::SAASIParams,
+    Q::AbstractMatrix{<:Real};
+    x0::Int = 1,
+    max_taxa::Int = 200,
+    max_t::Real = 10.0,
+    min_tips::Int = 10,
+    sampled_only::Bool = true,
+    max_attempts::Int = 200,
+    rng::AbstractRNG = StableRNG(42)
+)
+    m = length(pars.states)
+    QF = Float64.(Matrix(Q))
+    _validate_saasi_Q(QF, m)
+    (1 <= x0 <= m) || throw(ArgumentError("x0 must be in 1:$m, got $x0"))
+    max_tF = Float64(max_t)
+
+    # Precompute per-state total event rates: lambda + mu + psi + sum_{j!=i} Q[i,j]
+    r_state = [pars.lambda[i] + pars.mu[i] + pars.psi[i] - QF[i, i] for i in 1:m]
+
+    for _ in 1:max_attempts
+        # Edge/lineage table (1-based lineage IDs)
+        parent_id = Int[0]
+        left_id   = Int[0]
+        right_id  = Int[0]
+        t_start   = Float64[0.0]
+        t_end_lin = Float64[0.0]
+        cur_state = Int[x0]
+        end_state = Int[x0]
+        is_split  = Bool[false]
+        is_ext    = Bool[false]
+        is_samp   = Bool[false]
+
+        active_by_state = [Int[] for _ in 1:m]
+        push!(active_by_state[x0], 1)
+        n_active = 1
+        n_sampled = 0
+        t = 0.0
+
+        while n_active > 0 && n_active <= max_taxa
+            # Total hazard across active lineages
+            r_tot = 0.0
+            @inbounds for s in 1:m
+                r_tot += length(active_by_state[s]) * r_state[s]
+            end
+            r_tot <= 0.0 && break
+            dt = -log(rand(rng)) / r_tot
+            if t + dt > max_tF
+                t = max_tF
+                break
+            end
+            t += dt
+
+            # Choose state proportional to n_s * r_state[s]
+            u = rand(rng) * r_tot
+            acc = 0.0
+            s_pick = m
+            @inbounds for s in 1:m
+                acc += length(active_by_state[s]) * r_state[s]
+                if u <= acc
+                    s_pick = s
+                    break
+                end
+            end
+
+            # Choose a random active lineage in state s_pick
+            pool = active_by_state[s_pick]
+            pos = rand(rng, 1:length(pool))
+            lin = pool[pos]
+
+            # Choose event type
+            ev_u = rand(rng) * r_state[s_pick]
+            if ev_u < pars.lambda[s_pick]
+                # Speciation
+                if n_active >= max_taxa
+                    break
+                end
+                # Remove lin from active pool
+                pool[pos] = pool[end]; pop!(pool)
+                is_split[lin] = true
+                t_end_lin[lin] = t
+                end_state[lin] = s_pick
+
+                c1 = length(parent_id) + 1
+                c2 = c1 + 1
+                left_id[lin] = c1; right_id[lin] = c2
+                for _ in 1:2
+                    push!(parent_id, lin); push!(left_id, 0); push!(right_id, 0)
+                    push!(t_start, t); push!(t_end_lin, t)
+                    push!(cur_state, s_pick); push!(end_state, s_pick)
+                    push!(is_split, false); push!(is_ext, false); push!(is_samp, false)
+                end
+                push!(pool, c1); push!(pool, c2)
+                n_active += 1
+            elseif ev_u < pars.lambda[s_pick] + pars.mu[s_pick]
+                # Extinction
+                pool[pos] = pool[end]; pop!(pool)
+                is_ext[lin] = true
+                t_end_lin[lin] = t
+                end_state[lin] = s_pick
+                n_active -= 1
+            elseif ev_u < pars.lambda[s_pick] + pars.mu[s_pick] + pars.psi[s_pick]
+                # Continuous sampling (removes lineage and creates a sampled tip)
+                pool[pos] = pool[end]; pop!(pool)
+                is_samp[lin] = true
+                t_end_lin[lin] = t
+                end_state[lin] = s_pick
+                n_active -= 1
+                n_sampled += 1
+            else
+                # Anagenetic state transition s_pick -> s_new
+                rem_u = ev_u - (pars.lambda[s_pick] + pars.mu[s_pick] + pars.psi[s_pick])
+                acc_q = 0.0
+                s_new = s_pick
+                @inbounds for j in 1:m
+                    j == s_pick && continue
+                    acc_q += QF[s_pick, j]
+                    if rem_u <= acc_q
+                        s_new = j
+                        break
+                    end
+                end
+                if s_new != s_pick
+                    pool[pos] = pool[end]; pop!(pool)
+                    push!(active_by_state[s_new], lin)
+                    cur_state[lin] = s_new
+                end
+            end
+        end
+
+        # Finalize any surviving extant lineages at time t
+        for s in 1:m
+            for lin in active_by_state[s]
+                t_end_lin[lin] = t
+                end_state[lin] = s
+            end
+        end
+
+        # Prune tree to retained tips (sampled_only -> is_samp; else is_samp || (!is_ext && !is_split))
+        n_lin = length(parent_id)
+        keep_tip = [sampled_only ? is_samp[i] : (is_samp[i] || (!is_ext[i] && !is_split[i])) for i in 1:n_lin]
+        count(keep_tip) < min_tips && continue
+
+        # Recursively prune and collapse degree-2 nodes; each returned node is
+        # (is_leaf::Bool, lin_id::Int, t_node::Float64, state::Int, left_child, right_child)
+        function prune_lin(id::Int)
+            if !is_split[id]
+                return keep_tip[id] ? (true, id, t_end_lin[id], end_state[id], nothing, nothing) : nothing
+            end
+            L = prune_lin(left_id[id])
+            R = prune_lin(right_id[id])
+            L === nothing && return R
+            R === nothing && return L
+            return (false, id, t_end_lin[id], end_state[id], L, R)
+        end
+
+        root_rec = prune_lin(1)
+        (root_rec === nothing || root_rec[1]) && continue
+
+        # Assign standard PhyloTree node IDs: 1:ntips tips, (ntips+1):(2*ntips-1) internal (root = ntips+1)
+        leaves = Any[]
+        internals = Any[]
+        function collect_nodes(rec)
+            if rec[1]
+                push!(leaves, rec)
+            else
+                push!(internals, rec)
+                collect_nodes(rec[5])
+                collect_nodes(rec[6])
+            end
+        end
+        collect_nodes(root_rec)
+        nt = length(leaves)
+        nt < min_tips && continue
+        nn = length(internals)
+        ntotal = nt + nn
+
+        # Map original lineage id -> PhyloTree node id
+        id_map = Dict{Int,Int}()
+        tip_labels = Vector{String}(undef, nt)
+        tip_states = Vector{Int}(undef, nt)
+        node_states = Vector{Int}(undef, ntotal)
+        for (i, rec) in enumerate(leaves)
+            id_map[rec[2]] = i
+            tip_labels[i] = "sp$(i)_$(pars.states[rec[4]])"
+            tip_states[i] = rec[4]
+            node_states[i] = rec[4]
+        end
+        internal_states = Vector{Int}(undef, nn)
+        for (j, rec) in enumerate(internals)
+            nid = nt + j
+            id_map[rec[2]] = nid
+            internal_states[j] = rec[4]
+            node_states[nid] = rec[4]
+        end
+
+        edges = Matrix{Int}(undef, ntotal - 1, 2)
+        bl = Vector{Float64}(undef, ntotal - 1)
+        ecount = 0
+        function build_edges!(rec)
+            rec[1] && return
+            p_nid = id_map[rec[2]]
+            t_p = rec[3]
+            for ch in (rec[5], rec[6])
+                c_nid = id_map[ch[2]]
+                ecount += 1
+                edges[ecount, 1] = p_nid
+                edges[ecount, 2] = c_nid
+                bl[ecount] = max(1e-7, ch[3] - t_p)
+                build_edges!(ch)
+            end
+        end
+        build_edges!(root_rec)
+
+        tr = PhyloTree(edges, bl, tip_labels, tip_states)
+        return (tree = tr, internal_states = internal_states, tip_states = tip_states,
+                node_states = node_states, t_end = t)
+    end
+    error("sim_bds_tree failed to generate a tree with at least $min_tips tips in $max_attempts attempts")
+end
