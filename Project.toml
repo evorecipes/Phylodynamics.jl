@@ -34,7 +34,7 @@ StatsBase = "2913bbd2-ae8a-5f71-8c99-4fb6c76f3a91"
 Symbolics = "0c5d862f-8b57-4792-8d23-62f2024744c7"
 
 [sources]
-PhyloInterfaces = {path = "/Users/sdwfrost/Projects/evorecipes/PhyloInterfaces.jl"}
+PhyloInterfaces = {url = "https://github.com/evorecipes/PhyloInterfaces.jl"}
 
 [compat]
 CSV = "0.10"
