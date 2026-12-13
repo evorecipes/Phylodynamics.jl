@@ -448,5 +448,6 @@ include("coalescent_symbolics.jl")
     include("sc_bridge_guide.jl")
     include("sc_da_proposal.jl")
     include("tree_dating_and_zoonosis.jl")
+    include("test_saasi.jl")
 
 end

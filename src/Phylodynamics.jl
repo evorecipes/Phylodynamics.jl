@@ -274,7 +274,19 @@ export PhyloTree,
        SCSurrogateWorkspace,
        sc_mgp_surrogate_loglik,
        build_sc_da_surrogate,
-       sc_mgp_laplace_fit
+       sc_mgp_laplace_fit,
+
+       # Sampling-Aware Ancestral State Inference (SAASI / MTBD)
+       SAASIParams,
+       SAASIResult,
+       SAASIFit,
+       BDSParamsEstimate,
+       bds_single_type_loglik,
+       estimate_bds_parameters,
+       estimate_transition_rates,
+       saasi_loglik,
+       saasi,
+       fit_saasi_ml
 
 include("types_and_trees.jl")
 include("coalescent_base.jl")
@@ -293,6 +305,7 @@ include("moments/structured_closures.jl")
 include("inference.jl")
 include("tree_dating.jl")
 include("tree_layout.jl")
+include("saasi.jl")
 include("stochastic_pf/mgp_tree.jl")
 include("stochastic_pf/catalyst_stochastic_model.jl")
 include("stochastic_pf/fsmarkov_guide.jl")
