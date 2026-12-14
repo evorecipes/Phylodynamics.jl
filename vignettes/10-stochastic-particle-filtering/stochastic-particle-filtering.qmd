@@ -346,7 +346,47 @@ axislegend(ax_sc; position = :lt, framevisible = false, labelsize = 9.5)
 fig_mc
 ```
 
-For production analyses, run multiple independent chains (`parallel = true` for multi-threaded particles) and monitor convergence with `split_rhat` and `integrated_autocorrelation_time`.
+For production analyses, run multiple independent chains (`parallel = true` for multi-threaded particles) and monitor convergence with `split_rhat`, `integrated_autocorrelation_time`, or the optional `MCMCChains.jl` extension below.
+
+### Multi-chain diagnostics and corner plots with `MCMCChains.jl`
+
+Loading `MCMCChains.jl` activates `PhylodynamicsMCMCChainsExt`, converting `PMMHResult` and `ExactDAPMMHResult` (single chains or multi-chain vectors) directly into `MCMCChains.Chains` objects with `burnin`, `thin`, and `log_scale` support. This unlocks standard Turing-ecosystem convergence tables (`summarize`, `hpd`, `autocor`), `:internals` inspection (`loglik`, `logpost`, `ll_exact`, `accepted`), and one-line joint posterior corner plots via `PairPlots.jl` (or `StatsPlots.plot(chn)`):
+
+```{julia}
+using MCMCChains
+using PairPlots
+
+# Run a second independent hybrid-CLE chain to demonstrate multi-chain R̂ and bulk/tail ESS
+res_cle2 = run_cpm_pmmh(
+    model_sir, tree_sir, u0_sir, fixed_sir, infer_syms,
+    [1.3, 0.25], log_prior;
+    n_iter = 240, burnin = 60, Np = 32, ρ = 0.0,
+    mode = :hybrid, hybrid_threshold = 15.0, dt_max = 0.25,
+    proposal_sd = 0.12, rng = StableRNG(403)
+)
+
+chn_cle = Chains([res_cle, res_cle2]; burnin = 60)
+chn_da  = Chains(res_da; burnin = 30)
+
+println("=== 2-Chain Hybrid-CLE PMMH Summary ===")
+show(stdout, MIME("text/plain"), summarize(chn_cle))
+println("\n\n95% HPD intervals (Hybrid-CLE):")
+show(stdout, MIME("text/plain"), hpd(chn_cle; alpha = 0.05))
+println("\n\nAutocorrelation (lags 1, 5, 10, 20):")
+show(stdout, MIME("text/plain"), autocor(chn_cle; lags = [1, 5, 10, 20]))
+@printf("\n\nExact DA-PMMH metadata: K = %d | stage1_move_rate = %.2f | stage2_accept_rate = %.2f\n",
+        chn_da.info.K, chn_da.info.stage1_move_rate, chn_da.info.stage2_accept_rate)
+```
+
+```{julia}
+# Overlay Hybrid-CLE (2 chains) vs Exact-on-Target DA-PMMH joint posteriors directly from Chains
+fig_pp = pairplot(
+    PairPlots.Series(chn_cle; label = "Hybrid-CLE PMMH (2 chains)", color = :royalblue),
+    PairPlots.Series(chn_da;  label = "Exact DA-PMMH (K=3)",        color = :crimson),
+    PairPlots.Truth((; β = p_sir_true.β, γ = p_sir_true.γ); label = "Truth (β=1.1, γ=0.3)", color = :black, linewidth = 1.6),
+)
+fig_pp
+```
 
 ## Fast maximum likelihood estimation via iterated filtering (`mif2`)
 
