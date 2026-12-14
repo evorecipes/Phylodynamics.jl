@@ -4,6 +4,14 @@ A Julia package for compartmental epidemiological phylodynamics—linking **Mode
 
 **Documentation:** [Vignettes and API reference](https://evorecipes.github.io/Phylodynamics.jl/).
 
+## Installation
+
+```julia
+using Pkg
+Pkg.Registry.add(url = "https://github.com/evorecipes/EvorecipesRegistry.git")
+Pkg.add("Phylodynamics")
+```
+
 The core API is model-independent: supply any `ReactionSystem`, its infected species, initial conditions, parameter map, and samples, or a `TFGY` demographic history. The original two-host zoonosis study is packaged separately under **`using Phylodynamics.Zoonosis`**; see the [migration guide](https://evorecipes.github.io/Phylodynamics.jl/zoonosis/).
 
 ---
