@@ -46,7 +46,7 @@ The core API is model-independent: supply any `ReactionSystem`, its infected spe
 7. **Forward-in-Time Stochastic Epidemic Phylodynamics (Markov Genealogy Processes)**
    - Automatic compilation of `Catalyst.jl` reaction networks (`compile_catalyst_model`, `make_lbdp_model`, `make_sir_model`, `make_seir_model`) and tree conversion (`mgp_tree`, `parse_mgp_newick`, `lbdp_exact`).
    - Marginal-lineage exact-jump and $O(1)$-in-$N$ hybrid Chemical Langevin particle filtering (`run_rb_pf`), Volz (2012) structured-coalescent bridge guiding (`SCBridgeGuide`, `build_sc_bridge_guide`), piecewise-constant transmission skylines (`SkylineSchedule`), contemporaneous sampling pulses (`RhoSamplePulse`), and epidemiological case-count fusion (`CaseCountData`).
-   - Full Bayesian inference via adaptive/correlated pseudo-marginal MCMC (`StochasticPhyloLogLik`, `run_cpm_pmmh`, `split_rhat`, `integrated_autocorrelation_time`), exact-on-target $K$-step surrogate-transition delayed-acceptance PMMH (`run_exact_da_pmmh`), and fast multi-start maximum likelihood estimation via iterated filtering (`run_mif2`, `run_mif2_multistart` with automatic $1/\sqrt{N_{\text{events}}}$ perturbation scaling).
+   - Full Bayesian inference via adaptive/correlated pseudo-marginal MCMC (`StochasticPhyloLogLik`, `run_cpm_pmmh`, `split_rhat`, `integrated_autocorrelation_time`), exact-on-target $K$-step surrogate-transition delayed-acceptance PMMH (`run_exact_da_pmmh`), and fast multi-start maximum likelihood estimation via iterated filtering (`run_mif2`, `run_mif2_multistart` with automatic $1/\sqrt{N_{\text{events}}}$ perturbation scaling), with an optional `MCMCChains.jl` extension (`Chains(::PMMHResult)`, `Chains(::ExactDAPMMHResult)`).
 
 ---
 

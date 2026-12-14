@@ -1,6 +1,6 @@
 name = "Phylodynamics"
 uuid = "7a4e8c92-3b1f-4d8a-9c56-1e8f0a2b3c4d"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["Simon D. W. Frost <sdwfrost@gmail.com>"]
 
 [deps]
@@ -33,6 +33,12 @@ Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 StatsBase = "2913bbd2-ae8a-5f71-8c99-4fb6c76f3a91"
 Symbolics = "0c5d862f-8b57-4792-8d23-62f2024744c7"
 
+[weakdeps]
+MCMCChains = "c7f686f2-ff18-58e9-bc7b-31028e88f75d"
+
+[extensions]
+PhylodynamicsMCMCChainsExt = "MCMCChains"
+
 [sources]
 PhyloInterfaces = {url = "https://github.com/evorecipes/PhyloInterfaces.jl"}
 
@@ -44,6 +50,7 @@ DataFrames = "1"
 Distributions = "0.25"
 Interpolations = "0.15, 0.16"
 JumpProcesses = "9"
+MCMCChains = "6, 7, 8"
 MacroTools = "0.5"
 ModelingToolkit = "9, 10, 11"
 Optim = "1, 2"
