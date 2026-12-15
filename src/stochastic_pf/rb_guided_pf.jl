@@ -1487,6 +1487,184 @@ end
 # Core Exact Marginal Lineage Operators (operating on contiguous views)
 # ---------------------------------------------------------------------------
 
+"""
+    _discrete_apply_jump!(Q, rx, X, inf_idx, alllins, m, prng, targ_mat) -> Float64
+
+Exact discrete-lineage multi-deme MGP off-tree jump operator (King, Lin & Ionides /
+PhyloPOMP exact discrete-lineage tracking — zero Boyen-Koller assumed-density
+approximation for `m > 1, ℓ > 1`).
+
+Every active lineage slot `sl in alllins` maintains a one-hot column `Q[:, sl] = e_d`
+encoding its exact discrete deme `d ∈ 1..m`. Returns the exact log importance weight
+(or `-Inf` on capacity violation) and updates `Q` in place to remain strictly one-hot.
+"""
+function _discrete_apply_jump!(
+    Q::AbstractMatrix{Float64},
+    rx::CompiledReaction,
+    X::AbstractVector{Float64},
+    inf_idx::Vector{Int},
+    alllins::Vector{Int},
+    m::Int,
+    prng::AbstractRNG,
+    targ_mat::Union{Nothing, Matrix{Float64}}=nothing,
+)::Float64
+    n_act = length(alllins)
+    n_act == 0 && return 0.0
+
+    if rx.role == ROLE_DEMOGRAPHIC
+        return 0.0
+    elseif rx.role == ROLE_REMOVAL
+        k = rx.src_deme
+        nk = X[inf_idx[k]]
+        ℓk = 0
+        @inbounds for j in 1:n_act
+            Q[k, alllins[j]] > 0.5 && (ℓk += 1)
+        end
+        return nk >= Float64(ℓk) - 1e-9 ? 0.0 : -Inf
+
+    elseif rx.role == ROLE_TRANSMISSION && rx.same_deme
+        k = rx.src_deme
+        nk = X[inf_idx[k]]
+        ℓk = 0
+        @inbounds for j in 1:n_act
+            Q[k, alllins[j]] > 0.5 && (ℓk += 1)
+        end
+        nk >= Float64(ℓk) - 1e-9 || return -Inf
+        nk >= 1.0 - 1e-9 || return -Inf
+        if ℓk <= 1
+            return 0.0
+        end
+        nk > 1.0 + 1e-9 || return -Inf
+        w_surv = 1.0 - (Float64(ℓk) * Float64(ℓk - 1)) / (nk * (nk - 1.0))
+        return w_surv > 0.0 ? log(w_surv) : -Inf
+
+    elseif rx.role == ROLE_TRANSMISSION && !rx.same_deme
+        ks = rx.src_deme
+        kd = rx.dst_deme
+        ns = X[inf_idx[ks]]
+        nd = X[inf_idx[kd]]
+        (nd >= 1.0 - 1e-9 && ns >= 1.0 - 1e-9) || return -Inf
+
+        ℓs = 0
+        ℓd = 0
+        @inbounds for j in 1:n_act
+            sl = alllins[j]
+            Q[ks, sl] > 0.5 && (ℓs += 1)
+            Q[kd, sl] > 0.5 && (ℓd += 1)
+        end
+
+        # Outcome 0: stay (no lineage switches ks -> kd)
+        w_stay = (ns >= Float64(ℓs) - 1e-9 && nd > Float64(ℓd) + 1e-9) ? ((nd - Float64(ℓd)) / nd) : 0.0
+        # Outcomes j (for each active lineage j currently in ks): switch j from ks -> kd
+        can_sw = (ℓs >= 1) && (nd >= Float64(ℓd + 1) - 1e-9) && (ns > Float64(ℓs - 1) + 1e-9)
+        w_sw = can_sw ? ((1.0 / nd) * ((ns - Float64(ℓs - 1)) / ns)) : 0.0
+
+        use_guide = !isnothing(targ_mat) && size(targ_mat, 1) >= m && size(targ_mat, 2) >= n_act
+        p_stay = w_stay
+        Z_prop = p_stay
+        if w_sw > 0.0
+            if use_guide
+                @inbounds for j in 1:n_act
+                    if Q[ks, alllins[j]] > 0.5
+                        g_j = clamp((targ_mat[kd, j] + 1e-3) / (targ_mat[ks, j] + 1e-3), 0.05, 20.0)
+                        Z_prop += w_sw * g_j
+                    end
+                end
+            else
+                Z_prop += Float64(ℓs) * w_sw
+            end
+        end
+        Z_prop > 0.0 || return -Inf
+
+        u = rand(prng) * Z_prop
+        if u <= p_stay
+            # Chose stay: p_ch = p_stay / Z_prop, w_ch = w_stay = p_stay => w_ch / p_ch = Z_prop
+            return log(Z_prop)
+        end
+        u -= p_stay
+        chosen_sl = 0
+        chosen_g = 1.0
+        @inbounds for j in 1:n_act
+            sl = alllins[j]
+            if Q[ks, sl] > 0.5
+                g_j = use_guide ? clamp((targ_mat[kd, j] + 1e-3) / (targ_mat[ks, j] + 1e-3), 0.05, 20.0) : 1.0
+                chosen_sl = sl
+                chosen_g = g_j
+                u -= w_sw * g_j
+                u <= 0.0 && break
+            end
+        end
+        chosen_sl > 0 || return -Inf
+        @inbounds begin
+            Q[ks, chosen_sl] = 0.0
+            Q[kd, chosen_sl] = 1.0
+        end
+        # p_ch = (w_sw * chosen_g) / Z_prop => w_ch / p_ch = Z_prop / chosen_g
+        return log(Z_prop / chosen_g)
+
+    elseif rx.role == ROLE_MIGRATION
+        ks = rx.src_deme
+        kd = rx.dst_deme
+        ns = X[inf_idx[ks]]
+        nd = X[inf_idx[kd]]
+        nd >= 1.0 - 1e-9 || return -Inf
+
+        ℓs = 0
+        ℓd = 0
+        @inbounds for j in 1:n_act
+            sl = alllins[j]
+            Q[ks, sl] > 0.5 && (ℓs += 1)
+            Q[kd, sl] > 0.5 && (ℓd += 1)
+        end
+
+        w_stay = (ns >= Float64(ℓs) - 1e-9 && nd > Float64(ℓd) + 1e-9) ? ((nd - Float64(ℓd)) / nd) : 0.0
+        can_sw = (ℓs >= 1) && (ns >= Float64(ℓs - 1) - 1e-9) && (nd >= Float64(ℓd + 1) - 1e-9)
+        w_sw = can_sw ? (1.0 / nd) : 0.0
+
+        use_guide = !isnothing(targ_mat) && size(targ_mat, 1) >= m && size(targ_mat, 2) >= n_act
+        p_stay = w_stay
+        Z_prop = p_stay
+        if w_sw > 0.0
+            if use_guide
+                @inbounds for j in 1:n_act
+                    if Q[ks, alllins[j]] > 0.5
+                        g_j = clamp((targ_mat[kd, j] + 1e-3) / (targ_mat[ks, j] + 1e-3), 0.05, 20.0)
+                        Z_prop += w_sw * g_j
+                    end
+                end
+            else
+                Z_prop += Float64(ℓs) * w_sw
+            end
+        end
+        Z_prop > 0.0 || return -Inf
+
+        u = rand(prng) * Z_prop
+        if u <= p_stay
+            return log(Z_prop)
+        end
+        u -= p_stay
+        chosen_sl = 0
+        chosen_g = 1.0
+        @inbounds for j in 1:n_act
+            sl = alllins[j]
+            if Q[ks, sl] > 0.5
+                g_j = use_guide ? clamp((targ_mat[kd, j] + 1e-3) / (targ_mat[ks, j] + 1e-3), 0.05, 20.0) : 1.0
+                chosen_sl = sl
+                chosen_g = g_j
+                u -= w_sw * g_j
+                u <= 0.0 && break
+            end
+        end
+        chosen_sl > 0 || return -Inf
+        @inbounds begin
+            Q[ks, chosen_sl] = 0.0
+            Q[kd, chosen_sl] = 1.0
+        end
+        return log(Z_prop / chosen_g)
+    end
+    return 0.0
+end
+
 function _rb_apply_discrete_jump!(
     Q::AbstractMatrix{Float64},
     rx::CompiledReaction,
@@ -2355,19 +2533,29 @@ end
 
 """
     run_rb_pf(model::StochasticPhyloModel, tree::MGPTree, u0, params;
-              Np=128, mode=:hybrid, hybrid_threshold=25.0, twist_strength=0.0,
-              dt_max=0.1, n_cle_substeps=0, resample_threshold=0.5,
+              Np=128, mode=:hybrid, lineage_mode=:marginal, hybrid_threshold=25.0,
+              twist_strength=0.0, dt_max=0.1, n_cle_substeps=0, resample_threshold=0.5,
               sort_resample=false, parallel=false, skyline=nothing,
               rho_pulses=nothing, case_data=nothing, sc_guide=nothing,
               workspace=nothing, noise=nothing, rng=Random.default_rng()) -> PFResult
 
-Run the marginal-lineage (Rao–Blackwellized) forward-in-time stochastic phylodynamic
-particle filter on `tree` under compiled `model`. Supports `:exact_jump`, `:cle`,
-and `:hybrid` (exact discrete Gillespie jumps below `hybrid_threshold`, Esscher-tilted
-Chemical Langevin diffusion above), optional Volz (2012) structured-coalescent bridge
-guiding (`sc_guide::SCBridgeGuide`), piecewise-constant `skyline`, contemporaneous
-`rho_pulses`, epidemiological `case_data`, correlated noise (`noise::PFNoise`), and
-multi-threaded particle chunks (`parallel=true`).
+Run the forward-in-time stochastic phylodynamic particle filter on `tree` under compiled
+`model`. Supports `:exact_jump`, `:cle`, and `:hybrid` (exact discrete Gillespie jumps
+below `hybrid_threshold`, Esscher-tilted Chemical Langevin diffusion above), optional
+Volz (2012) structured-coalescent bridge guiding (`sc_guide::SCBridgeGuide`),
+piecewise-constant `skyline`, contemporaneous `rho_pulses`, epidemiological `case_data`,
+correlated noise (`noise::PFNoise`), and multi-threaded particle chunks (`parallel=true`).
+
+For multi-deme models (`model.n_demes > 1`), `lineage_mode` selects lineage-state tracking:
+- `:marginal` (default): Rao–Blackwellizes each active lineage's deme distribution as an
+  independent marginal column in `Q` (Boyen–Koller assumed-density marginalization with
+  exact Poisson-binomial capacity conditioning) for lower particle variance; strictly exact
+  for `n_demes == 1` or `ℓ ≤ 1`, with small finite-`N` correlation bias when `n_demes > 1`
+  and `ℓ > 1`.
+- `:discrete` (requires `mode = :exact_jump`): samples exact discrete one-hot deme
+  assignments per lineage (King–Lin–Ionides MGP particle filter) with zero factorization
+  across concurrent lineages, yielding a strictly unbiased likelihood estimator for all
+  `n_demes ≥ 1` and `ℓ ≥ 1`.
 """
 function run_rb_pf(
     model::StochasticPhyloModel,
@@ -2376,6 +2564,7 @@ function run_rb_pf(
     params=nothing;
     Np::Int=256,
     mode::Symbol=:hybrid,
+    lineage_mode::Symbol=:marginal,
     hybrid_threshold::Float64=25.0,
     twist_strength::Float64=0.0,
     dt_max::Float64=0.1,
@@ -2403,6 +2592,11 @@ function run_rb_pf(
     _restore_snap::Union{Nothing, PFEventSnapshot}=nothing,
     _save_ckpt::Union{Nothing, PFPrefixCheckpoint}=nothing,
 )
+    lineage_mode in (:marginal, :discrete) ||
+        throw(ArgumentError("lineage_mode must be :marginal or :discrete, got :$lineage_mode"))
+    if lineage_mode === :discrete && mode !== :exact_jump
+        throw(ArgumentError("lineage_mode = :discrete requires mode = :exact_jump (got mode = :$mode)"))
+    end
     t_start = time_ns()
     pvec = if isnothing(params)
         isnothing(skyline) && throw(ArgumentError("Either `params` or `skyline` must be provided to run_rb_pf"))
@@ -2492,7 +2686,7 @@ function run_rb_pf(
         n_cle_substeps, resample_threshold, resample_events,
         sort_resample, sort_mode, sort_scale, parallel, record_ess,
         skyline, rho_pulses, case_data, allow_extra_substeps, t_start,
-        ssa_crn, _event_seeds, _restore_snap, _save_ckpt,
+        ssa_crn, _event_seeds, _restore_snap, _save_ckpt, lineage_mode,
     )
 end
 
@@ -2535,6 +2729,7 @@ function _propagate_particle_chunk!(
     case_bin_end::Int,
     allow_extra_substeps::Bool,
     ssa_crn::CRN=nothing,
+    lineage_mode::Symbol=:marginal,
 ) where {PV<:Union{Vector{Float64}, Matrix{Float64}}, DG, LG, MG, NZ, RP, CD, PR, RNG<:AbstractRNG, CRN}
     n_sp = model.n_species
     m = model.n_demes
@@ -2653,10 +2848,39 @@ function _propagate_particle_chunk!(
                     tot_r += feas
                 end
                 if tot_r > 0.0
-                    ll_inc += log(tot_r)
-                    inv_r = 1.0 / tot_r
-                    for k in 1:m
-                        Q[k, ch] = u_buf[k] * inv_r
+                    if lineage_mode === :discrete && m > 1
+                        # Sample exact discrete root deme (guided by lg.present if available)
+                        pres_r = (lg isa FSMarkovGuide) ? lg.present[ev_i] : nothing
+                        Z_r = 0.0
+                        for k in 1:m
+                            if u_buf[k] > 0.0
+                                gk = (!isnothing(pres_r) && size(pres_r, 2) >= 1) ? max(1e-3, pres_r[k, 1]) : 1.0
+                                log_g_buf[k] = u_buf[k] * gk
+                                Z_r += log_g_buf[k]
+                            else
+                                log_g_buf[k] = 0.0
+                            end
+                        end
+                        u_r = rand(prng) * Z_r
+                        chosen_d = 0
+                        for k in 1:m
+                            if log_g_buf[k] > 0.0
+                                chosen_d = k
+                                u_r -= log_g_buf[k]
+                                u_r <= 0.0 && break
+                            end
+                        end
+                        p_d = log_g_buf[chosen_d] / Z_r
+                        ll_inc += log(u_buf[chosen_d] / p_d)
+                        for k in 1:m
+                            Q[k, ch] = (k == chosen_d ? 1.0 : 0.0)
+                        end
+                    else
+                        ll_inc += log(tot_r)
+                        inv_r = 1.0 / tot_r
+                        for k in 1:m
+                            Q[k, ch] = u_buf[k] * inv_r
+                        end
                     end
                 else
                     live = false
@@ -2690,7 +2914,14 @@ function _propagate_particle_chunk!(
                             end
                             if tr_rx.same_deme
                                 ns = X[inf_idx[ks]]
-                                if ns >= 2.0 && (m > 1 || ns >= n_act - 1e-6)
+                                ℓ_other_ks = 0
+                                if lineage_mode === :discrete && m > 1
+                                    for sl in active_slots
+                                        (sl == c1 || sl == c2) && continue
+                                        Q[ks, sl] > 0.5 && (ℓ_other_ks += 1)
+                                    end
+                                end
+                                if ns >= 2.0 && (m == 1 ? (ns >= n_act - 1e-6) : (lineage_mode !== :discrete || ns >= Float64(ℓ_other_ks + 2) - 1e-6))
                                     boost = 2.0 / (ns * (ns - 1.0))
                                     ll_inc += log(q_par * rate * boost)
                                     for d in 1:m
@@ -2704,15 +2935,24 @@ function _propagate_particle_chunk!(
                             else
                                 nd = X[inf_idx[kd]]
                                 ns = X[inf_idx[ks]]
-                                if nd >= 1.0 && ns >= 1.0
+                                ℓ_other_ks = 0
+                                ℓ_other_kd = 0
+                                if lineage_mode === :discrete && m > 1
+                                    for sl in active_slots
+                                        (sl == c1 || sl == c2) && continue
+                                        Q[ks, sl] > 0.5 && (ℓ_other_ks += 1)
+                                        Q[kd, sl] > 0.5 && (ℓ_other_kd += 1)
+                                    end
+                                end
+                                if nd >= 1.0 && ns >= 1.0 && (lineage_mode !== :discrete || (ns >= Float64(ℓ_other_ks + 1) - 1e-6 && nd >= Float64(ℓ_other_kd + 1) - 1e-6))
                                     pres = lg.present[ev_i]
                                     if !isnothing(mg)
                                         fl_p = mg.min_prob_floor
                                         w1 = max(fl_p, pres[kd, 1]) * max(fl_p, pres[ks, 2])
                                         w2 = max(fl_p, pres[ks, 1]) * max(fl_p, pres[kd, 2])
                                     else
-                                        w1 = pres[kd, 1] * pres[ks, 2]
-                                        w2 = pres[ks, 1] * pres[kd, 2]
+                                        w1 = max(1e-12, pres[kd, 1] * pres[ks, 2])
+                                        w2 = max(1e-12, pres[ks, 1] * pres[kd, 2])
                                     end
                                     sw = w1 + w2
                                     p_opt1 = sw > 0.0 ? (w1 / sw) : 0.5
@@ -2763,7 +3003,16 @@ function _propagate_particle_chunk!(
                         ns_post = X[inf_idx[ks]] + rx_t.net_stoich[inf_idx[ks]]
                         nd_post = X[inf_idx[kd]] + rx_t.net_stoich[inf_idx[kd]]
                         if rx_t.same_deme
-                            (ns_post >= 2.0 && (m > 1 || ns_post >= n_act - 1e-6)) || continue
+                            if lineage_mode === :discrete && m > 1
+                                ℓ_oks = 0
+                                for sl in active_slots
+                                    (sl == c1 || sl == c2) && continue
+                                    Q[ks, sl] > 0.5 && (ℓ_oks += 1)
+                                end
+                                (ns_post >= 2.0 && ns_post >= Float64(ℓ_oks + 2) - 1e-6) || continue
+                            else
+                                (ns_post >= 2.0 && (m > 1 || ns_post >= n_act - 1e-6)) || continue
+                            end
                             w_t = q_par * rate * (2.0 / (ns_post * (ns_post - 1.0)))
                             g_t = isnothing(pres) ? 1.0 : max(1e-12, pres[ks, 1] * pres[ks, 2])
                             n_opts += 1
@@ -2774,7 +3023,17 @@ function _propagate_particle_chunk!(
                             br_prop[n_opts] = w_t * g_t
                             sum_prop_br += w_t * g_t
                         else
-                            (nd_post >= 1.0 && ns_post >= 1.0) || continue
+                            if lineage_mode === :discrete && m > 1
+                                ℓ_oks = 0; ℓ_okd = 0
+                                for sl in active_slots
+                                    (sl == c1 || sl == c2) && continue
+                                    Q[ks, sl] > 0.5 && (ℓ_oks += 1)
+                                    Q[kd, sl] > 0.5 && (ℓ_okd += 1)
+                                end
+                                (nd_post >= Float64(ℓ_okd + 1) - 1e-6 && ns_post >= Float64(ℓ_oks + 1) - 1e-6) || continue
+                            else
+                                (nd_post >= 1.0 && ns_post >= 1.0) || continue
+                            end
                             w_t = q_par * rate * (1.0 / (nd_post * ns_post))
                             g1 = isnothing(pres) ? 0.5 : max(1e-12, pres[kd, 1] * pres[ks, 2])
                             g2 = isnothing(pres) ? 0.5 : max(1e-12, pres[ks, 1] * pres[kd, 2])
@@ -3366,7 +3625,12 @@ function _propagate_particle_chunk!(
                                 if in_case && !isnothing(case_data) && rx.role == case_data.count_role
                                     flux_arr[p] += 1.0
                                 end
-                                j_ll = _rb_apply_discrete_jump!(Q, rx, X, inf_idx, active_slots, m, pb_dp, pb_tmp, pb_q, pb_pref, pb_suf_cdf, pb_suf_w2)
+                                j_ll = if lineage_mode === :discrete && m > 1
+                                    targ_ev = (lg isa FSMarkovGuide) ? lg.target[ev_i] : nothing
+                                    _discrete_apply_jump!(Q, rx, X, inf_idx, active_slots, m, prng, targ_ev)
+                                else
+                                    _rb_apply_discrete_jump!(Q, rx, X, inf_idx, active_slots, m, pb_dp, pb_tmp, pb_q, pb_pref, pb_suf_cdf, pb_suf_w2)
+                                end
                                 if isfinite(j_ll)
                                     ll_inc += j_ll
                                     if m > 1 && rx.role != ROLE_DEMOGRAPHIC
@@ -3443,7 +3707,12 @@ function _propagate_particle_chunk!(
                                     if in_case && !isnothing(case_data) && rx.role == case_data.count_role
                                         flux_arr[p] += 1.0
                                     end
-                                    j_ll = _rb_apply_discrete_jump!(Q, rx, X, inf_idx, active_slots, m, pb_dp, pb_tmp, pb_q, pb_pref, pb_suf_cdf, pb_suf_w2)
+                                    j_ll = if lineage_mode === :discrete && m > 1
+                                    targ_ev = (lg isa FSMarkovGuide) ? lg.target[ev_i] : nothing
+                                    _discrete_apply_jump!(Q, rx, X, inf_idx, active_slots, m, prng, targ_ev)
+                                else
+                                    _rb_apply_discrete_jump!(Q, rx, X, inf_idx, active_slots, m, pb_dp, pb_tmp, pb_q, pb_pref, pb_suf_cdf, pb_suf_w2)
+                                end
                                     if isfinite(j_ll)
                                         ll_inc += j_ll
                                         if m > 1 && rx.role != ROLE_DEMOGRAPHIC
@@ -3753,6 +4022,7 @@ function _dispatch_particle_chunks!(
     c_end::Int,
     allow_extra_substeps::Bool,
     ssa_crn::CRN=nothing,
+    lineage_mode::Symbol=:marginal,
 ) where {PV<:Union{Vector{Float64}, Matrix{Float64}}, DG, LG, MG, NZ, PR, RP, CD, RNG<:AbstractRNG, CRN}
     base_sz, rem_sz = divrem(Np, n_chunks)
     Threads.@threads :dynamic for ci in 1:n_chunks
@@ -3764,7 +4034,7 @@ function _dispatch_particle_chunks!(
             tr_rx_indices, uninf_idx, dg, lg, mg, noise, has_z_branch,
             chunk_scratches[ci], rng, part_rngs,
             mode, hybrid_threshold, twist_strength, dt_max, n_cle_substeps,
-            rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end, allow_extra_substeps, ssa_crn,
+            rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end, allow_extra_substeps, ssa_crn, lineage_mode,
         )
     end
     return nothing
@@ -3803,6 +4073,7 @@ function _run_rb_pf_core(
     event_seeds::Union{Nothing, Vector{UInt64}}=nothing,
     restore_snap::Union{Nothing, PFEventSnapshot}=nothing,
     save_ckpt::Union{Nothing, PFPrefixCheckpoint}=nothing,
+    lineage_mode::Symbol=:marginal,
 ) where {DG, LG, MG, NZ, RE, SK, RP, CD, RNG<:AbstractRNG, CRN}
     n_sp = model.n_species
     m = model.n_demes
@@ -3980,7 +4251,7 @@ function _run_rb_pf_core(
                 tr_rx_indices, uninf_idx, dg, lg, mg, noise, has_z_branch,
                 ev_rng, ev_part_rngs,
                 mode, hybrid_threshold, twist_strength, dt_max, n_cle_substeps,
-                rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end, allow_extra_substeps, ssa_crn,
+                rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end, allow_extra_substeps, ssa_crn, lineage_mode,
             )
             for ci in 1:n_chunks
                 d_t, d_r, d_b, d_s, d_i, n_ho, n_cl = chunk_stats[ci]
@@ -3999,7 +4270,7 @@ function _run_rb_pf_core(
                 tr_rx_indices, uninf_idx, dg, lg, mg, noise, has_z_branch,
                 ws.serial_scratch, ev_rng, ev_part_rngs,
                 mode, hybrid_threshold, twist_strength, dt_max, n_cle_substeps,
-                rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end, allow_extra_substeps, ssa_crn,
+                rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end, allow_extra_substeps, ssa_crn, lineage_mode,
             )
             total_deaths += d_t
             n_deaths_root += d_r
@@ -4169,7 +4440,7 @@ function _run_rb_pf_core(
 
     rt = (time_ns() - t_start) / 1e6
     surv = 1.0 - total_deaths / (Np * max(1, n_ev))
-    mname = "Catalyst_RBPF_$(mode)" * (!isnothing(mg) ? "_sc_$(mg.bridge_mode)" : (twist_strength > 0.0 ? "_twisted" : "_untwisted"))
+    mname = "Catalyst_RBPF_$(mode)_$(lineage_mode)" * (!isnothing(mg) ? "_sc_$(mg.bridge_mode)" : (twist_strength > 0.0 ? "_twisted" : "_untwisted"))
     min_e = Inf
     sum_e = 0.0
     @inbounds for i in 1:n_ess_recorded

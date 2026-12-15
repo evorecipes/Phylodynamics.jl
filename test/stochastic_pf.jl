@@ -217,6 +217,14 @@ end
         @test isapprox(st_u.lme, st_t.lme; atol=0.04)
         @test abs(st_u.lme - ll_ex_br) < 0.12
 
+        # Strictly exact discrete-lineage mode (King-Lin-Ionides, zero Boyen-Koller bias)
+        @test_throws ArgumentError run_rb_pf(seir_m, t_br, u0_br, par_br; Np=32, mode=:hybrid, lineage_mode=:discrete)
+        @test_throws ArgumentError run_rb_pf(seir_m, t_br, u0_br, par_br; Np=32, mode=:exact_jump, lineage_mode=:invalid)
+        st_disc_u = _spf_ratio_stats([run_rb_pf(seir_m, t_br, u0_br, par_br; Np=1024, mode=:exact_jump, lineage_mode=:discrete, twist_strength=0.0, rng=StableRNG(8250+r)).loglik for r in 1:48], ll_ex_br)
+        st_disc_t = _spf_ratio_stats([run_rb_pf(seir_m, t_br, u0_br, par_br; Np=1024, mode=:exact_jump, lineage_mode=:discrete, twist_strength=1.0, rng=StableRNG(8300+r)).loglik for r in 1:48], ll_ex_br)
+        @test isapprox(st_disc_u.mean_ratio, 1.0; atol=max(0.04, 3.5 * st_disc_u.se_ratio))
+        @test isapprox(st_disc_t.mean_ratio, 1.0; atol=max(0.04, 3.5 * st_disc_t.se_ratio))
+
         # Multi-transmission-channel MGP_BRANCH
         rn_2ch = @reaction_network TwoStagePFTest begin
             β1 / pop, S + I1 --> 2I1
@@ -309,6 +317,8 @@ end
         ll_2ch_exact = log(sum(v_s2[j] * p_or.χ * (st1[j][4] == 1 ? st1[j][2] : st1[j][3]) for j in 1:n1))
         st_2ch = _spf_ratio_stats([run_rb_pf(m_2ch, t_2ch_or, u0_or, p_or; Np=512, mode=:exact_jump, twist_strength=0.0, rng=StableRNG(8350+r)).loglik for r in 1:24], ll_2ch_exact)
         @test isapprox(st_2ch.mean_ratio, 1.0; atol=max(0.05, 3.5 * st_2ch.se_ratio))
+        st_2ch_disc = _spf_ratio_stats([run_rb_pf(m_2ch, t_2ch_or, u0_or, p_or; Np=512, mode=:exact_jump, lineage_mode=:discrete, twist_strength=0.0, rng=StableRNG(8400+r)).loglik for r in 1:32], ll_2ch_exact)
+        @test isapprox(st_2ch_disc.mean_ratio, 1.0; atol=max(0.05, 3.5 * st_2ch_disc.se_ratio))
 
         # Numeric rate-coefficient parsing check (`2*β/pop` and `0.5*γ`)
         rn_coef = @reaction_network CoefPkgTest begin
