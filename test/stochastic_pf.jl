@@ -1584,4 +1584,52 @@ end
         @test sc_mgp_surrogate_tree_pass(sc_ws, seir, t_bal, pv, Λ) === sc_mgp_surrogate_loglik(seir, t_bal, u0, pv; workspace=sc_ws)
     end
 
+
+    @testset "12. Phase 3: Prefix-Checkpointed PF, Exact-Jump MNRM CRN & Case/Rho SC Surrogate" begin
+        lbdp = make_lbdp_model()
+        u0 = pack_state(lbdp, (I=1.0,))
+        pv = pack_params(lbdp, (λ=0.9, μ=0.3, ψ=0.2, χ=0.1))
+        t1 = mgp_tree_from_arrays([6, 6, 7, 7, 0, 5, 5], [Int[], Int[], Int[], Int[], [6, 7], [1, 2], [3, 4]], [2.0, 2.5, 3.2, 4.2, 0.8, 1.4, 2.8]; t0=0.0, tf=5.0, n_tips=4)
+        # Move only the shallowest internal node (node 7: 2.8 -> 2.95)
+        t2 = mgp_tree_from_arrays([6, 6, 7, 7, 0, 5, 5], [Int[], Int[], Int[], Int[], [6, 7], [1, 2], [3, 4]], [2.0, 2.5, 3.2, 4.2, 0.8, 1.4, 2.95]; t0=0.0, tf=5.0, n_tips=4)
+
+        ll1, ws, ck1, k0 = pf_loglik_prefix!(nothing, nothing, lbdp, t1, u0, pv, UInt64(101); Np=128, mode=:exact_jump)
+        @test k0 == 0 && isfinite(ll1)
+        ll2_p, ws, ck2, kr = pf_loglik_prefix!(ws, ck1, lbdp, t2, u0, pv, UInt64(202); Np=128, mode=:exact_jump)
+        @test kr >= 2 && isfinite(ll2_p)
+        ll2_f, _, _, kf = pf_loglik_prefix!(ws, nothing, lbdp, t2, u0, pv, UInt64(202); Np=128, mode=:exact_jump, force_full_replay=true, override_event_seeds=ck2.event_seeds)
+        @test kf == 0 && ll2_p === ll2_f
+        @test pf_prefix_match_index(ck1, t2, u0, pv, 128, :exact_jump) == pf_prefix_match_index(ck2, t1, u0, pv, 128, :exact_jump)
+
+        # MNRM exact-jump CRN unbiasedness & positive correlation
+        ll_ex = lbdp_exact_loglik(t1; λ=0.9, μ=0.3, ψ=0.2, χ=0.1, n0=1)
+        pv2 = pack_params(lbdp, (λ=0.93, μ=0.3, ψ=0.2, χ=0.1))
+        rng_c = StableRNG(777)
+        ratios = Float64[]; v1 = Float64[]; v2 = Float64[]
+        for i in 1:60
+            c1 = ExactJumpCRNNoise(96, length(t1.events), length(lbdp.reactions); max_jumps=16, rng=rng_c)
+            c2 = propose_correlated_ssa_noise(c1, 0.98, rng_c)
+            r1 = run_rb_pf(lbdp, t1, u0, pv; Np=96, mode=:exact_jump, ssa_crn=c1, rng=StableRNG(i))
+            r2 = run_rb_pf(lbdp, t1, u0, pv2; Np=96, mode=:exact_jump, ssa_crn=c2, rng=StableRNG(i + 5000))
+            push!(ratios, isfinite(r1.loglik) ? exp(r1.loglik - ll_ex) : 0.0)
+            if isfinite(r1.loglik) && isfinite(r2.loglik)
+                push!(v1, r1.loglik); push!(v2, r2.loglik)
+            end
+        end
+        @test abs(mean(ratios) - 1.0) < 3.5 * (std(ratios) / sqrt(length(ratios))) + 0.06
+        @test cor(v1, v2) > 0.45
+
+        # Case-count & rho-pulse deterministic surrogate terms
+        sir = make_sir_model()
+        u0_s = pack_state(sir, (S=199.0, I=1.0, R=0.0))
+        pv_s = pack_params(sir, (β=1.2, γ=0.3, ψ=0.15, χ=0.05, pop=200.0))
+        cd = CaseCountData([1.0, 2.5, 4.0], [5, 18]; reporting_rate=0.5, obs_model=:poisson, count_role=ROLE_TRANSMISSION)
+        rp = [RhoSamplePulse(4.2, [0.25]; destructive=false)]
+        s0 = sc_mgp_surrogate_loglik(sir, t1, u0_s, pv_s)
+        sc = sc_mgp_surrogate_loglik(sir, t1, u0_s, pv_s; case_data=cd)
+        sr = sc_mgp_surrogate_loglik(sir, t1, u0_s, pv_s; rho_pulses=rp)
+        @test isfinite(s0) && isfinite(sc) && isfinite(sr)
+        @test sc != s0 && sr != s0
+    end
+
 end

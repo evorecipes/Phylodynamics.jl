@@ -667,6 +667,182 @@ end
     return cdf(Normal(), z)
 end
 
+"""
+    ExactJumpCRNNoise
+
+Gaussian Common Random Numbers (CRN) container for Anderson (2007) Modified Next
+Reaction Method (MNRM) exact-jump particle filtering (`mode = :exact_jump`).
+
+Stores i.i.d. standard-normal arrays `Z_ssa` (`n_rxns × max_jumps × n_events × Np`),
+`Z_resamp` (`n_events`), and `Z_branch` (`n_events × Np`) so Gaussian Crank–Nicolson
+updates (`propose_correlated_ssa_noise!`) induce strong positive correlation between
+exact-jump particle-filter log-likelihood estimates at nearby parameter vectors while
+preserving exact unbiasedness for the continuous-time jump process.
+"""
+mutable struct ExactJumpCRNNoise
+    Np::Int
+    n_events::Int
+    n_rxns::Int
+    max_jumps::Int
+    Z_ssa::Array{Float64, 4}    # n_rxns x max_jumps x n_events x Np
+    Z_resamp::Vector{Float64}   # n_events
+    Z_branch::Matrix{Float64}   # n_events x Np
+end
+
+function ExactJumpCRNNoise(
+    Np::Int,
+    n_events::Int,
+    n_rxns::Int;
+    max_jumps::Int=16,
+    rng::AbstractRNG=Random.default_rng(),
+)
+    return ExactJumpCRNNoise(
+        Np, n_events, n_rxns, max_jumps,
+        randn(rng, n_rxns, max_jumps, n_events, Np),
+        randn(rng, n_events),
+        randn(rng, n_events, Np),
+    )
+end
+
+function Base.copy(n::ExactJumpCRNNoise)
+    return ExactJumpCRNNoise(
+        n.Np, n.n_events, n.n_rxns, n.max_jumps,
+        copy(n.Z_ssa), copy(n.Z_resamp), copy(n.Z_branch),
+    )
+end
+
+function propose_correlated_ssa_noise!(
+    dest::ExactJumpCRNNoise,
+    src::ExactJumpCRNNoise,
+    ρ::Float64,
+    rng::AbstractRNG,
+)
+    0.0 <= ρ < 1.0 || throw(ArgumentError("Correlation ρ must lie in [0, 1); got $ρ"))
+    s = sqrt(max(0.0, 1.0 - ρ * ρ))
+    _cn_refresh_array!(dest.Z_ssa, src.Z_ssa, ρ, s, rng)
+    _cn_refresh_array!(dest.Z_resamp, src.Z_resamp, ρ, s, rng)
+    _cn_refresh_array!(dest.Z_branch, src.Z_branch, ρ, s, rng)
+    return dest
+end
+
+function propose_correlated_ssa_noise(noise::ExactJumpCRNNoise, ρ::Float64, rng::AbstractRNG)
+    dest = copy(noise)
+    return propose_correlated_ssa_noise!(dest, noise, ρ, rng)
+end
+
+"""
+    PFEventSnapshot
+
+Immutable particle-system state captured immediately after event `ev_i` (post-resampling),
+enabling exact prefix-checkpointed particle filtering (`pf_loglik_prefix!`).
+"""
+struct PFEventSnapshot
+    ev_i::Int
+    total_ll::Float64
+    X_arr::Matrix{Float64}
+    Q_arr::Array{Float64, 3}
+    logw::Vector{Float64}
+    log_psi::Vector{Float64}
+    was_cle::Vector{Bool}
+    flux_arr::Vector{Float64}
+    rho_sampled_k::Matrix{Float64}
+end
+
+"""
+    PFPrefixCheckpoint
+
+Checkpointed prefix state of a deterministic per-event-seeded particle filter run.
+Stores per-event input hashes (`event_keys`), per-event independent RNG seeds
+(`event_seeds`), and post-event particle snapshots (`snapshots`) at `stride` intervals.
+"""
+mutable struct PFPrefixCheckpoint
+    n_sp::Int
+    m::Int
+    Np::Int
+    mode::Symbol
+    u0_f::Vector{Float64}
+    pvec::Vector{Float64}
+    t0::Float64
+    tf::Float64
+    has_aux_data::Bool
+    aux_key::UInt64
+    event_keys::Vector{UInt64}
+    event_seeds::Vector{UInt64}
+    stride::Int
+    snapshots::Vector{PFEventSnapshot}
+    loglik::Float64
+end
+
+@inline function _mgp_event_key(ev::MGPEvent)::UInt64
+    h = hash(ev.type, hash(ev.tbeg, hash(ev.tend, hash(ev.par_slot, hash(ev.deme_hint)))))
+    h = hash(ev.child_slots, hash(ev.active_slots, h))
+    return h
+end
+
+function _aux_data_key(skyline, rho_pulses, case_data)::Tuple{Bool, UInt64}
+    has_aux = !isnothing(skyline) || (!isnothing(rho_pulses) && !isempty(rho_pulses)) || !isnothing(case_data)
+    has_aux || return (false, UInt64(0))
+    h = UInt64(0)
+    if !isnothing(skyline)
+        h = hash(skyline.change_times, hash(skyline.epoch_params, h))
+    end
+    if !isnothing(rho_pulses)
+        for rp in rho_pulses
+            h = hash(rp.time, hash(rp.rho, hash(rp.destructive, h)))
+        end
+    end
+    if !isnothing(case_data)
+        h = hash(case_data.t_edges, hash(case_data.counts, hash(case_data.reporting_rate, hash(case_data.obs_model, h))))
+    end
+    return (true, h)
+end
+
+"""
+    pf_prefix_match_index(ckpt::PFPrefixCheckpoint, tree::MGPTree, u0_f, pvec, Np, mode;
+                          skyline=nothing, rho_pulses=nothing, case_data=nothing) -> Int
+
+Return the largest checkpointed event index `k` (`0` if none) such that all inputs
+and events `1:k` of `tree` are bit-identical to `ckpt`. Strictly symmetric between
+two trees `(x, y)` sharing `(u0_f, pvec, t0, tf)`.
+"""
+function pf_prefix_match_index(
+    ckpt::Union{Nothing, PFPrefixCheckpoint},
+    tree::MGPTree,
+    u0_f::Vector{Float64},
+    pvec::Vector{Float64},
+    Np::Int,
+    mode::Symbol;
+    skyline=nothing,
+    rho_pulses=nothing,
+    case_data=nothing,
+)::Int
+    isnothing(ckpt) && return 0
+    (ckpt.Np == Np && ckpt.mode === mode && ckpt.t0 == tree.t0 && ckpt.tf == tree.tf) || return 0
+    (ckpt.u0_f == u0_f && ckpt.pvec == pvec) || return 0
+    has_aux, aux_k = _aux_data_key(skyline, rho_pulses, case_data)
+    (ckpt.has_aux_data == has_aux && ckpt.aux_key == aux_k) || return 0
+    # Prefix reuse requires causal event independence (no backward multi-deme lineage guide)
+    ckpt.m == 1 || return 0
+
+    n_cmp = min(length(tree.events), length(ckpt.event_keys))
+    first_diff = n_cmp + 1
+    @inbounds for i in 1:n_cmp
+        if _mgp_event_key(tree.events[i]) != ckpt.event_keys[i]
+            first_diff = i
+            break
+        end
+    end
+    max_ok = first_diff - 1
+    max_ok <= 0 && return 0
+    best_k = 0
+    for snap in ckpt.snapshots
+        if snap.ev_i <= max_ok && snap.ev_i > best_k
+            best_k = snap.ev_i
+        end
+    end
+    return best_k
+end
+
 # ---------------------------------------------------------------------------
 # Pre-Allocated Contiguous Particle Filter Workspace (`RBParticleFilterWorkspace`)
 # ---------------------------------------------------------------------------
@@ -696,6 +872,9 @@ struct _RBParticleScratch
     br_prop::Vector{Float64}
     g_score::Vector{Float64}
     eta_vec::Vector{Float64}
+    mnrm_T::Vector{Float64}
+    mnrm_P::Vector{Float64}
+    mnrm_cnt::Vector{Int}
 end
 
 function _RBParticleScratch(n_sp::Int, m::Int, max_slots::Int, n_rxns::Int, max_br_opts::Int)
@@ -725,6 +904,9 @@ function _RBParticleScratch(n_sp::Int, m::Int, max_slots::Int, n_rxns::Int, max_
         zeros(Float64, max_br_opts),
         zeros(Float64, n_sp),
         zeros(Float64, n_rxns),
+        zeros(Float64, n_rxns),
+        zeros(Float64, n_rxns),
+        zeros(Int, n_rxns),
     )
 end
 
@@ -2215,7 +2397,11 @@ function run_rb_pf(
     doob_guide::Union{Nothing, DoobGuide}=nothing,
     lineage_guide::Union{Nothing, FSMarkovGuide}=nothing,
     sc_guide::Union{Nothing, SCBridgeGuide}=nothing,
+    ssa_crn::Union{Nothing, ExactJumpCRNNoise}=nothing,
     rng::AbstractRNG=Random.default_rng(),
+    _event_seeds::Union{Nothing, Vector{UInt64}}=nothing,
+    _restore_snap::Union{Nothing, PFEventSnapshot}=nothing,
+    _save_ckpt::Union{Nothing, PFPrefixCheckpoint}=nothing,
 )
     t_start = time_ns()
     pvec = if isnothing(params)
@@ -2266,6 +2452,11 @@ function run_rb_pf(
         noise.n_rxns >= length(model.reactions) || throw(DimensionMismatch("PFNoise n_rxns=$(noise.n_rxns) < length(model.reactions)=$(length(model.reactions))"))
         noise.n_substeps >= 1 || throw(DimensionMismatch("PFNoise n_substeps=$(noise.n_substeps) < 1"))
     end
+    if !isnothing(ssa_crn)
+        ssa_crn.Np >= Np || throw(DimensionMismatch("ExactJumpCRNNoise Np=$(ssa_crn.Np) < requested Np=$Np"))
+        ssa_crn.n_events >= length(tree_eff.events) || throw(DimensionMismatch("ExactJumpCRNNoise n_events=$(ssa_crn.n_events) < length(tree.events)=$(length(tree_eff.events))"))
+        ssa_crn.n_rxns >= length(model.reactions) || throw(DimensionMismatch("ExactJumpCRNNoise n_rxns=$(ssa_crn.n_rxns) < length(model.reactions)=$(length(model.reactions))"))
+    end
 
     need_dg = (twist_strength > 0.0) || (sort_resample && sort_scale === :xref)
     dg = if need_dg
@@ -2301,6 +2492,7 @@ function run_rb_pf(
         n_cle_substeps, resample_threshold, resample_events,
         sort_resample, sort_mode, sort_scale, parallel, record_ess,
         skyline, rho_pulses, case_data, allow_extra_substeps, t_start,
+        ssa_crn, _event_seeds, _restore_snap, _save_ckpt,
     )
 end
 
@@ -2342,7 +2534,8 @@ function _propagate_particle_chunk!(
     in_case::Bool,
     case_bin_end::Int,
     allow_extra_substeps::Bool,
-) where {PV<:Union{Vector{Float64}, Matrix{Float64}}, DG, LG, MG, NZ, RP, CD, PR, RNG<:AbstractRNG}
+    ssa_crn::CRN=nothing,
+) where {PV<:Union{Vector{Float64}, Matrix{Float64}}, DG, LG, MG, NZ, RP, CD, PR, RNG<:AbstractRNG, CRN}
     n_sp = model.n_species
     m = model.n_demes
     inf_idx = model.infected_idx
@@ -2523,7 +2716,7 @@ function _propagate_particle_chunk!(
                                     end
                                     sw = w1 + w2
                                     p_opt1 = sw > 0.0 ? (w1 / sw) : 0.5
-                                    u_br = has_z_branch ? min(_pf_normcdf(noise.Z_branch[ev_i, p]), 1.0 - 1e-15) : rand(prng)
+                                    u_br = has_z_branch ? min(_pf_normcdf(noise.Z_branch[ev_i, p]), 1.0 - 1e-15) : (!isnothing(ssa_crn) ? min(_pf_normcdf(ssa_crn.Z_branch[ev_i, p]), 1.0 - 1e-15) : rand(prng))
                                     if p_opt1 >= 1.0 || (p_opt1 > 0.0 && u_br < p_opt1)
                                         d1, d2, p_ch = kd, ks, p_opt1
                                     else
@@ -2596,7 +2789,7 @@ function _propagate_particle_chunk!(
                         end
                     end
                     if n_opts > 0 && sum_prop_br > 0.0
-                        u_br = has_z_branch ? min(_pf_normcdf(noise.Z_branch[ev_i, p]), 1.0 - 1e-15) : rand(prng)
+                        u_br = has_z_branch ? min(_pf_normcdf(noise.Z_branch[ev_i, p]), 1.0 - 1e-15) : (!isnothing(ssa_crn) ? min(_pf_normcdf(ssa_crn.Z_branch[ev_i, p]), 1.0 - 1e-15) : rand(prng))
                         target_u = u_br * sum_prop_br
                         chosen = n_opts
                         for oi in 1:n_opts
@@ -2990,6 +3183,17 @@ function _propagate_particle_chunk!(
                         end
                         was_cle[p] = false
                     end
+                    use_mnrm = !isnothing(ssa_crn) && !has_tv && mode === :exact_jump
+                    mnrm_T = sc.mnrm_T
+                    mnrm_P = sc.mnrm_P
+                    mnrm_cnt = sc.mnrm_cnt
+                    if use_mnrm
+                        @inbounds for r_i in 1:n_rxns
+                            mnrm_T[r_i] = 0.0
+                            mnrm_cnt[r_i] = 1
+                            mnrm_P[r_i] = -log(clamp(_pf_normcdf(ssa_crn.Z_ssa[r_i, 1, ev_i, p]), 1e-15, 1.0 - 1e-15))
+                        end
+                    end
                     while live && t_cur < tf_int
                         if mode == :hybrid
                             all_big = true
@@ -3110,22 +3314,48 @@ function _propagate_particle_chunk!(
                             r_samp += (ψk + χk) * X[inf_idx[k]]
                         end
 
-                        step = sum_prop > 0.0 ? -log(rand(prng)) / sum_prop : Inf
+                        rk = 0
+                        step = Inf
+                        if use_mnrm
+                            @inbounds for r_i in 1:n_rxns
+                                ap = a_prop[r_i]
+                                if ap > 0.0
+                                    dt_r = (mnrm_P[r_i] - mnrm_T[r_i]) / ap
+                                    if dt_r < step
+                                        step = dt_r
+                                        rk = r_i
+                                    end
+                                end
+                            end
+                        else
+                            step = sum_prop > 0.0 ? -log(rand(prng)) / sum_prop : Inf
+                        end
 
                         if !has_tv
                             decay = (sum_raw + r_samp) - sum_prop
                             if t_cur + step < tf_int
                                 ll_inc -= decay * step
-                                u = rand(prng) * sum_prop
-                                rk = 0
-                                for r_i in 1:n_rxns
-                                    ap = a_prop[r_i]
-                                    if ap > 0.0
-                                        rk = r_i
-                                        if u <= ap
-                                            break
+                                if use_mnrm
+                                    @inbounds for r_i in 1:n_rxns
+                                        mnrm_T[r_i] += a_prop[r_i] * step
+                                    end
+                                    cnt_k = mnrm_cnt[rk] + 1
+                                    mnrm_cnt[rk] = cnt_k
+                                    e_next = cnt_k <= ssa_crn.max_jumps ?
+                                        -log(clamp(_pf_normcdf(ssa_crn.Z_ssa[rk, cnt_k, ev_i, p]), 1e-15, 1.0 - 1e-15)) :
+                                        -log(rand(prng))
+                                    mnrm_P[rk] += e_next
+                                else
+                                    u = rand(prng) * sum_prop
+                                    for r_i in 1:n_rxns
+                                        ap = a_prop[r_i]
+                                        if ap > 0.0
+                                            rk = r_i
+                                            if u <= ap
+                                                break
+                                            end
+                                            u -= ap
                                         end
-                                        u -= ap
                                     end
                                 end
                                 rx = rxns[rk]
@@ -3522,7 +3752,8 @@ function _dispatch_particle_chunks!(
     c_in::Bool,
     c_end::Int,
     allow_extra_substeps::Bool,
-) where {PV<:Union{Vector{Float64}, Matrix{Float64}}, DG, LG, MG, NZ, PR, RP, CD, RNG<:AbstractRNG}
+    ssa_crn::CRN=nothing,
+) where {PV<:Union{Vector{Float64}, Matrix{Float64}}, DG, LG, MG, NZ, PR, RP, CD, RNG<:AbstractRNG, CRN}
     base_sz, rem_sz = divrem(Np, n_chunks)
     Threads.@threads :dynamic for ci in 1:n_chunks
         p_lo = (ci - 1) * base_sz + min(ci - 1, rem_sz) + 1
@@ -3533,7 +3764,7 @@ function _dispatch_particle_chunks!(
             tr_rx_indices, uninf_idx, dg, lg, mg, noise, has_z_branch,
             chunk_scratches[ci], rng, part_rngs,
             mode, hybrid_threshold, twist_strength, dt_max, n_cle_substeps,
-            rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end, allow_extra_substeps,
+            rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end, allow_extra_substeps, ssa_crn,
         )
     end
     return nothing
@@ -3568,7 +3799,11 @@ function _run_rb_pf_core(
     case_data::CD,
     allow_extra_substeps::Bool,
     t_start::UInt64,
-) where {DG, LG, MG, NZ, RE, SK, RP, CD, RNG<:AbstractRNG}
+    ssa_crn::CRN=nothing,
+    event_seeds::Union{Nothing, Vector{UInt64}}=nothing,
+    restore_snap::Union{Nothing, PFEventSnapshot}=nothing,
+    save_ckpt::Union{Nothing, PFPrefixCheckpoint}=nothing,
+) where {DG, LG, MG, NZ, RE, SK, RP, CD, RNG<:AbstractRNG, CRN}
     n_sp = model.n_species
     m = model.n_demes
     inf_idx = model.infected_idx
@@ -3605,18 +3840,42 @@ function _run_rb_pf_core(
         end
     end
 
-    @inbounds for p in 1:Np
-        for i in 1:n_sp
-            X_arr[i, p] = u0_f[i]
+    start_ev = 1
+    init_total_ll = 0.0
+    if !isnothing(restore_snap)
+        start_ev = restore_snap.ev_i + 1
+        init_total_ll = restore_snap.total_ll
+        @inbounds for p in 1:Np
+            for i in 1:n_sp
+                X_arr[i, p] = restore_snap.X_arr[i, p]
+            end
+            logw[p] = restore_snap.logw[p]
+            log_psi[p] = restore_snap.log_psi[p]
+            was_cle[p] = restore_snap.was_cle[p]
+            flux_arr[p] = restore_snap.flux_arr[p]
+            for k in 1:m
+                rho_sampled_k[k, p] = restore_snap.rho_sampled_k[k, p]
+            end
         end
-        logw[p] = 0.0
-        log_psi[p] = 0.0
-        was_cle[p] = false
-        flux_arr[p] = 0.0
-    end
-    fill!(Q_arr, m == 1 ? 1.0 : 0.0)
-    if !isnothing(rho_pulses)
-        fill!(rho_sampled_k, 0.0)
+        if m > 1
+            copyto!(view(Q_arr, 1:m, 1:size(restore_snap.Q_arr, 2), 1:Np), restore_snap.Q_arr)
+        else
+            fill!(Q_arr, 1.0)
+        end
+    else
+        @inbounds for p in 1:Np
+            for i in 1:n_sp
+                X_arr[i, p] = u0_f[i]
+            end
+            logw[p] = 0.0
+            log_psi[p] = 0.0
+            was_cle[p] = false
+            flux_arr[p] = 0.0
+        end
+        fill!(Q_arr, m == 1 ? 1.0 : 0.0)
+        if !isnothing(rho_pulses)
+            fill!(rho_sampled_k, 0.0)
+        end
     end
 
     # Precompute event-level rho-pulse and case-count bin indices (zero alloc when unused)
@@ -3688,7 +3947,7 @@ function _run_rb_pf_core(
     chunk_scratches = use_par ? _ensure_thread_scratches!(ws, n_chunks) : nothing
     chunk_stats = use_par ? Vector{NTuple{7, Int}}(undef, n_chunks) : nothing
 
-    total_ll = 0.0
+    total_ll = init_total_ll
     total_deaths = 0
     n_deaths_root = 0
     n_deaths_branch = 0
@@ -3699,7 +3958,10 @@ function _run_rb_pf_core(
     n_resamples = 0
     n_ess_recorded = 0
 
-    for (ev_i, ev) in enumerate(tree.events)
+    for ev_i in start_ev:n_ev
+        ev = tree.events[ev_i]
+        ev_rng = isnothing(event_seeds) ? rng : StableRNGs.StableRNG(event_seeds[ev_i])
+        ev_part_rngs = (use_par && !isnothing(event_seeds)) ? _ensure_particle_rngs!(ws, Np, rand(ev_rng, UInt64)) : part_rngs
         active_slots = ev.active_slots
         n_act = length(active_slots)
         pvec_ev = isnothing(skyline) ? pvec : skyline_params_at(skyline, ev.tbeg)
@@ -3716,9 +3978,9 @@ function _run_rb_pf_core(
                 ev_i, ev, is_last, model, pvec_ev, X_arr, Q_arr, logw, log_psi, was_cle,
                 flux_arr, rho_sampled_k,
                 tr_rx_indices, uninf_idx, dg, lg, mg, noise, has_z_branch,
-                rng, part_rngs,
+                ev_rng, ev_part_rngs,
                 mode, hybrid_threshold, twist_strength, dt_max, n_cle_substeps,
-                rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end, allow_extra_substeps,
+                rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end, allow_extra_substeps, ssa_crn,
             )
             for ci in 1:n_chunks
                 d_t, d_r, d_b, d_s, d_i, n_ho, n_cl = chunk_stats[ci]
@@ -3735,9 +3997,9 @@ function _run_rb_pf_core(
                 1, Np, ev_i, ev, is_last, model, pvec_ev, X_arr, Q_arr, logw, log_psi, was_cle,
                 flux_arr, rho_sampled_k,
                 tr_rx_indices, uninf_idx, dg, lg, mg, noise, has_z_branch,
-                ws.serial_scratch, rng, part_rngs,
+                ws.serial_scratch, ev_rng, ev_part_rngs,
                 mode, hybrid_threshold, twist_strength, dt_max, n_cle_substeps,
-                rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end, allow_extra_substeps,
+                rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end, allow_extra_substeps, ssa_crn,
             )
             total_deaths += d_t
             n_deaths_root += d_r
@@ -3781,7 +4043,7 @@ function _run_rb_pf_core(
         if do_resamp
             total_ll += lse - log(Np)
             if !is_last
-                u0_r = isnothing(noise) ? rand(rng) : _pf_normcdf(noise.Z_resamp[ev_i])
+                u0_r = !isnothing(noise) ? _pf_normcdf(noise.Z_resamp[ev_i]) : (!isnothing(ssa_crn) ? _pf_normcdf(ssa_crn.Z_resamp[ev_i]) : rand(ev_rng))
                 if sort_resample
                     if m == 2 && sort_mode === :hilbert
                         i1, i2 = inf_idx[1], inf_idx[2]
@@ -3889,6 +4151,20 @@ function _run_rb_pf_core(
                 n_resamples += 1
             end
         end
+        if !isnothing(save_ckpt) && ev_i < n_ev && (ev_i % save_ckpt.stride == 0)
+            q_copy = m > 1 ? copy(view(Q_arr, 1:m, 1:tree.max_slots, 1:Np)) : zeros(Float64, 1, 1, 1)
+            push!(save_ckpt.snapshots, PFEventSnapshot(
+                ev_i,
+                total_ll,
+                copy(view(X_arr, 1:n_sp, 1:Np)),
+                q_copy,
+                copy(view(logw, 1:Np)),
+                copy(view(log_psi, 1:Np)),
+                copy(view(was_cle, 1:Np)),
+                copy(view(flux_arr, 1:Np)),
+                copy(view(rho_sampled_k, 1:m, 1:Np)),
+            ))
+        end
     end
 
     rt = (time_ns() - t_start) / 1e6
@@ -3979,4 +4255,123 @@ function pf_loglik_seeded!(
     )
     ll = isfinite(res.loglik) ? res.loglik : -Inf
     return (ll, ws_use)
+end
+
+
+"""
+    pf_loglik_prefix!(ws, prev_ckpt, model::StochasticPhyloModel, tree::MGPTree, u0, params,
+                      seed::UInt64; Np=256, mode=:exact_jump, stride=0,
+                      extra_ev_cap=0, skyline=nothing, rho_pulses=nothing,
+                      case_data=nothing, kwargs...) -> (loglik::Float64, ws, new_ckpt, k_reused::Int)
+
+Exact prefix-checkpointed particle filter evaluation using per-event independent RNG seeds.
+
+Given a previous checkpoint `prev_ckpt` (from the accepted MCMC state `x`) and a proposed
+`(tree, u0, params)` state `y`:
+1. Computes the symmetric longest unchanged prefix `k_reused = pf_prefix_match_index(...)`.
+2. Reuses `prev_ckpt.event_seeds[1:k_reused]` and the saved particle snapshot at `k_reused`,
+   and draws fresh independent per-event seeds (deterministically from `seed`) for events
+   `(k_reused + 1):n_ev` — a strictly reversible partial noise refresh!
+3. Propagates particles ONLY from `ev_i = k_reused + 1` to `n_ev`, returning the bit-identical
+   log-likelihood of a full PF run with the combined seed vector `new_ckpt.event_seeds`.
+"""
+function pf_loglik_prefix!(
+    ws::Union{Nothing, RBParticleFilterWorkspace},
+    prev_ckpt::Union{Nothing, PFPrefixCheckpoint},
+    model::StochasticPhyloModel,
+    tree::MGPTree,
+    u0,
+    params,
+    seed::UInt64;
+    Np::Int=256,
+    mode::Symbol=:exact_jump,
+    stride::Int=0,
+    extra_ev_cap::Int=0,
+    skyline::Union{Nothing, SkylineSchedule}=nothing,
+    rho_pulses::Union{Nothing, Vector{RhoSamplePulse}}=nothing,
+    case_data::Union{Nothing, CaseCountData}=nothing,
+    force_full_replay::Bool=false,
+    override_event_seeds::Union{Nothing, Vector{UInt64}}=nothing,
+    kwargs...,
+)::Tuple{Float64, RBParticleFilterWorkspace, PFPrefixCheckpoint, Int}
+    u0_f = u0 isa Vector{Float64} ? copy(u0) : (u0 isa AbstractVector ? Float64.(u0) : pack_state(model, u0))
+    pv_f = isnothing(params) ? Float64[] : (params isa Vector{Float64} ? copy(params) : (params isa AbstractVector ? Float64.(params) : pack_params(model, params)))
+
+    extra_times = _collect_extra_epoch_times(skyline, rho_pulses, case_data)
+    tree_eff = isempty(extra_times) ? tree : inject_epoch_events(tree, extra_times)
+    n_ev = length(tree_eff.events)
+
+    ws_use = if isnothing(ws) || ws.Np < Np
+        RBParticleFilterWorkspace(
+            model, tree_eff, Np;
+            extra_ev_cap = max(extra_ev_cap, 8),
+            max_slots_cap = max(tree_eff.max_slots, tree_eff.n_terminal + tree_eff.n_roots + 2),
+        )
+    else
+        rebind_tree!(ws, model, tree_eff; extra_ev_cap = extra_ev_cap)
+    end
+
+    k_reused = force_full_replay ? 0 : pf_prefix_match_index(
+        prev_ckpt, tree_eff, u0_f, pv_f, Np, mode;
+        skyline = skyline, rho_pulses = rho_pulses, case_data = case_data,
+    )
+
+    ev_seeds = if !isnothing(override_event_seeds)
+        length(override_event_seeds) == n_ev || throw(DimensionMismatch("override_event_seeds length mismatch"))
+        copy(override_event_seeds)
+    else
+        s_vec = Vector{UInt64}(undef, n_ev)
+        if k_reused > 0
+            @inbounds for i in 1:k_reused
+                s_vec[i] = prev_ckpt.event_seeds[i]
+            end
+        end
+        seed_rng = StableRNGs.StableRNG(seed)
+        @inbounds for i in (k_reused + 1):n_ev
+            s_vec[i] = rand(seed_rng, UInt64)
+        end
+        s_vec
+    end
+
+    ev_keys = UInt64[_mgp_event_key(ev) for ev in tree_eff.events]
+    has_aux, aux_k = _aux_data_key(skyline, rho_pulses, case_data)
+    st_use = stride > 0 ? stride : (model.n_demes == 1 && n_ev <= 160 ? 1 : max(1, ceil(Int, sqrt(n_ev))))
+
+    snaps = PFEventSnapshot[]
+    restore_snap = nothing
+    if k_reused > 0 && !isnothing(prev_ckpt)
+        for sp in prev_ckpt.snapshots
+            if sp.ev_i <= k_reused
+                push!(snaps, sp)
+                if sp.ev_i == k_reused
+                    restore_snap = sp
+                end
+            end
+        end
+    end
+
+    new_ckpt = PFPrefixCheckpoint(
+        model.n_species, model.n_demes, Np, mode,
+        u0_f, pv_f, tree_eff.t0, tree_eff.tf,
+        has_aux, aux_k, ev_keys, ev_seeds, st_use, snaps, -Inf,
+    )
+
+    res = run_rb_pf(
+        model, tree_eff, u0_f, pv_f;
+        Np = Np,
+        mode = mode,
+        skyline = skyline,
+        rho_pulses = rho_pulses,
+        case_data = case_data,
+        workspace = ws_use,
+        rng = StableRNGs.StableRNG(seed),
+        _tree_prepared = true,
+        _event_seeds = ev_seeds,
+        _restore_snap = restore_snap,
+        _save_ckpt = new_ckpt,
+        kwargs...,
+    )
+    ll = isfinite(res.loglik) ? res.loglik : -Inf
+    new_ckpt.loglik = ll
+    return (ll, ws_use, new_ckpt, k_reused)
 end

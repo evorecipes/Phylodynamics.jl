@@ -791,6 +791,94 @@ function sc_prepare_demography!(
 end
 
 """
+    sc_case_data_loglik(ws::SCSurrogateWorkspace, model::StochasticPhyloModel,
+                        pv_f::Vector{Float64}, case_data::CaseCountData;
+                        skyline=nothing, n_sub::Int=8) -> Float64
+
+Evaluate the deterministic mean-field epidemiological case-count observation
+log-likelihood over all bins in `case_data` using the forward ODE trajectory
+stored in `ws.X_ref` (populated by [`sc_prepare_demography!`](@ref)).
+"""
+function sc_case_data_loglik(
+    ws::SCSurrogateWorkspace,
+    model::StochasticPhyloModel,
+    pv_f::Vector{Float64},
+    case_data::CaseCountData;
+    skyline::Union{Nothing, SkylineSchedule}=nothing,
+    n_sub::Int=8,
+)::Float64
+    t_grid = ws.t_grid
+    X_ref = ws.X_ref
+    n_grid = ws.n_grid
+    n_sp = ws.n_sp
+    t0 = t_grid[1]
+    tf = t_grid[n_grid]
+    dt_g = tf > t0 ? (tf - t0) / (n_grid - 1) : 1.0
+    inv_dt_g = 1.0 / dt_g
+    x_buf = ws.u_tmp
+    rxns = model.reactions
+    role = case_data.count_role
+
+    ll_cases = 0.0
+    n_bins = length(case_data.counts)
+    @inbounds for b in 1:n_bins
+        t_lo = case_data.t_edges[b]
+        t_hi = case_data.t_edges[b + 1]
+        h = (t_hi - t_lo) / n_sub
+        flux_b = 0.0
+        for s in 1:n_sub
+            t_mid = t_lo + (s - 0.5) * h
+            pos = clamp((t_mid - t0) * inv_dt_g + 1.0, 1.0, Float64(n_grid))
+            idx0 = min(floor(Int, pos), n_grid - 1)
+            frac = pos - idx0
+            for si in 1:n_sp
+                x_buf[si] = max(0.0, (1.0 - frac) * X_ref[si, idx0] + frac * X_ref[si, idx0 + 1])
+            end
+            pv_t = isnothing(skyline) ? pv_f : skyline_params_at(skyline, t_mid)
+            rate_sum = 0.0
+            for rx in rxns
+                if rx.role == role
+                    ar = eval_propensity(rx, x_buf, pv_t, t_mid)
+                    if ar > 0.0 && isfinite(ar)
+                        rate_sum += ar
+                    end
+                end
+            end
+            flux_b += h * rate_sum
+        end
+        pv_end = isnothing(skyline) ? pv_f : skyline_params_at(skyline, 0.5 * (t_lo + t_hi))
+        p_rep = case_data.reporting_param_idx > 0 ? pv_end[case_data.reporting_param_idx] : case_data.reporting_rate
+        (isfinite(p_rep) && p_rep >= 0.0) || return -Inf
+        μ_c = p_rep * max(0.0, flux_b)
+        y_c = case_data.counts[b]
+        if μ_c <= 0.0
+            y_c > 0 && return -Inf
+        elseif case_data.obs_model === :poisson
+            ll_cases += logpdf(Poisson(μ_c), y_c)
+        else
+            r_nb = case_data.dispersion
+            p_nb = clamp(r_nb / (r_nb + μ_c), 1e-15, 1.0 - 1e-15)
+            ll_cases += logpdf(NegativeBinomial(r_nb, p_nb), y_c)
+        end
+        isfinite(ll_cases) || return -Inf
+    end
+    return ll_cases
+end
+
+@inline function _find_rho_pulse_idx(
+    rho_pulses::Union{Nothing, Vector{RhoSamplePulse}},
+    t_ev::Float64
+)::Int
+    isnothing(rho_pulses) && return 0
+    @inbounds for i in eachindex(rho_pulses)
+        if abs(t_ev - rho_pulses[i].time) <= 1e-9
+            return i
+        end
+    end
+    return 0
+end
+
+"""
     sc_mgp_surrogate_tree_pass(ws::SCSurrogateWorkspace, model::StochasticPhyloModel,
                                tree::MGPTree, pv_f::Vector{Float64}, Λ_samp::Float64;
                                include_sampling=true, finite_sample_F=true,
@@ -809,6 +897,8 @@ function sc_mgp_surrogate_tree_pass(
     finite_sample_F::Bool=true,
     min_y::Float64=1e-6,
     skyline::Union{Nothing, SkylineSchedule}=nothing,
+    rho_pulses::Union{Nothing, Vector{RhoSamplePulse}}=nothing,
+    case_data::Union{Nothing, CaseCountData}=nothing,
 )::Float64
     ws.max_slots >= tree.max_slots ||
         throw(DimensionMismatch("SCSurrogateWorkspace max_slots=$(ws.max_slots) < tree.max_slots=$(tree.max_slots)"))
@@ -820,6 +910,8 @@ function sc_mgp_surrogate_tree_pass(
 
     ll_coal = 0.0
     ll_samp = include_sampling ? -Λ_samp : 0.0
+    has_rho = !isnothing(rho_pulses) && !isempty(rho_pulses)
+    rho_sampled = has_rho ? zeros(Float64, m, length(rho_pulses)) : nothing
 
     n_ev = length(tree.events)
     @inbounds for idx in n_ev:-1:1
@@ -837,6 +929,7 @@ function sc_mgp_surrogate_tree_pass(
         elseif ev_type == MGP_TERMINAL_SAMPLE
             par = ev.par_slot
             t_ev = ev.tbeg
+            r_idx = has_rho ? _find_rho_pulse_idx(rho_pulses, t_ev) : 0
             pv_t = isnothing(skyline) ? pv_f : skyline_params_at(skyline, t_ev)
             _interp_Y_raw!(ws, t_ev)
             hint = ev.deme_hint
@@ -845,7 +938,11 @@ function sc_mgp_surrogate_tree_pass(
                 if hint > 0 && hint <= m && k != hint
                     w[k] = 0.0
                 else
-                    rk = (ψ_idx[k] > 0 ? pv_t[ψ_idx[k]] : 0.0) + (χ_idx[k] > 0 ? pv_t[χ_idx[k]] : 0.0)
+                    rk = if r_idx > 0
+                        _rho_for_deme(rho_pulses[r_idx], k)
+                    else
+                        (ψ_idx[k] > 0 ? pv_t[ψ_idx[k]] : 0.0) + (χ_idx[k] > 0 ? pv_t[χ_idx[k]] : 0.0)
+                    end
                     yk = ws.Y_t[k] > 0.0 ? ws.Y_t[k] : 0.0
                     wk = rk * yk
                     w[k] = wk
@@ -855,7 +952,11 @@ function sc_mgp_surrogate_tree_pass(
             if Z > 0.0 && isfinite(Z)
                 inv_Z = 1.0 / Z
                 for k in 1:m
-                    P[k, par] = w[k] * inv_Z
+                    pk = w[k] * inv_Z
+                    P[k, par] = pk
+                    if r_idx > 0
+                        rho_sampled[k, r_idx] += pk
+                    end
                 end
                 if include_sampling
                     ll_samp += log(Z)
@@ -889,6 +990,10 @@ function sc_mgp_surrogate_tree_pass(
             par = ev.par_slot
             ch = ev.child_slots[1]
             t_ev = ev.tbeg
+            r_idx = has_rho ? _find_rho_pulse_idx(rho_pulses, t_ev) : 0
+            if r_idx > 0 && rho_pulses[r_idx].destructive
+                return -Inf
+            end
             pv_t = isnothing(skyline) ? pv_f : skyline_params_at(skyline, t_ev)
             hint = ev.deme_hint
             Z = 0.0
@@ -897,7 +1002,11 @@ function sc_mgp_surrogate_tree_pass(
                 if hint > 0 && hint <= m && k != hint
                     w[k] = 0.0
                 else
-                    ψk = ψ_idx[k] > 0 ? pv_t[ψ_idx[k]] : 0.0
+                    ψk = if r_idx > 0
+                        _rho_for_deme(rho_pulses[r_idx], k)
+                    else
+                        ψ_idx[k] > 0 ? pv_t[ψ_idx[k]] : 0.0
+                    end
                     sum_ψ += ψk
                     wk = ψk * P[k, ch]
                     w[k] = wk
@@ -907,7 +1016,11 @@ function sc_mgp_surrogate_tree_pass(
             (Z > 0.0 && isfinite(Z)) || return -Inf
             inv_Z = 1.0 / Z
             for k in 1:m
-                P[k, par] = w[k] * inv_Z
+                pk = w[k] * inv_Z
+                P[k, par] = pk
+                if r_idx > 0
+                    rho_sampled[k, r_idx] += pk
+                end
             end
             if include_sampling
                 ll_samp += log(Z)
@@ -934,7 +1047,29 @@ function sc_mgp_surrogate_tree_pass(
         end
     end
 
-    tot = ll_coal + ll_samp
+    # Unsampled infected penalty at contemporaneous rho-sampling pulses
+    if include_sampling && has_rho
+        @inbounds for r_i in eachindex(rho_pulses)
+            rp = rho_pulses[r_i]
+            _interp_Y_raw!(ws, rp.time)
+            for k in 1:m
+                ρk = _rho_for_deme(rp, k)
+                ρk > 0.0 || continue
+                n_unsamp = max(0.0, ws.Y_t[k] - rho_sampled[k, r_i])
+                if ρk >= 1.0
+                    n_unsamp > 1e-6 && return -Inf
+                elseif n_unsamp > 0.0
+                    ll_samp += n_unsamp * log1p(-ρk)
+                end
+            end
+        end
+    end
+
+    # Epidemiological case-count observation log-likelihood
+    ll_cases = isnothing(case_data) ? 0.0 : sc_case_data_loglik(ws, model, pv_f, case_data; skyline = skyline)
+    isfinite(ll_cases) || return -Inf
+
+    tot = ll_coal + ll_samp + ll_cases
     return isfinite(tot) ? tot : -Inf
 end
 
@@ -970,6 +1105,8 @@ function sc_mgp_surrogate_loglik(
     finite_sample_F::Bool=true,
     min_y::Float64=1e-6,
     skyline::Union{Nothing, SkylineSchedule}=nothing,
+    rho_pulses::Union{Nothing, Vector{RhoSamplePulse}}=nothing,
+    case_data::Union{Nothing, CaseCountData}=nothing,
     workspace::Union{Nothing, SCSurrogateWorkspace}=nothing,
 )::Float64
     u0_f = u0 isa Vector{Float64} ? u0 : (u0 isa AbstractVector ? Float64.(u0) : pack_state(model, u0))
@@ -992,6 +1129,8 @@ function sc_mgp_surrogate_loglik(
         finite_sample_F = finite_sample_F,
         min_y = min_y,
         skyline = skyline,
+        rho_pulses = rho_pulses,
+        case_data = case_data,
     )
 end
 
