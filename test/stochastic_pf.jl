@@ -1648,4 +1648,137 @@ end
         @test sc != s0 && sr != s0
     end
 
+
+    @testset "13. Four Holes: Bidirectional CLE, m>=3 Trinomial DP, :adaptive, Doob :discrete & m>1 Causal Prefix" begin
+        # Hole 4: Bidirectional mid-interval CLE <-> exact_jump switching on epidemic fade-out
+        sir = make_sir_model()
+        u0_fade = pack_state(sir, (S=50.0, I=40.0, R=10.0))
+        pv_fade = pack_params(sir, (β=0.1, γ=1.0, ψ=0.05, χ=0.0, pop=100.0))
+        t_fade = parse_mgp_newick("(A:3.0):0.5;"; t0=0.0, time=3.5)
+        r_ex = run_rb_pf(sir, t_fade, u0_fade, pv_fade; Np=256, mode=:exact_jump, rng=StableRNG(401))
+        r_hy = run_rb_pf(sir, t_fade, u0_fade, pv_fade; Np=256, mode=:hybrid, hybrid_threshold=25.0, rng=StableRNG(402))
+        @test isfinite(r_ex.loglik) && isfinite(r_hy.loglik)
+        @test r_hy.diagnostics.n_hybrid_handoffs > 0
+        @test r_hy.diagnostics.n_cle_clips == 0
+        @test abs(r_hy.loglik - r_ex.loglik) < 0.8
+
+        # Hole 2: Exact m=3 trinomial binding-capacity DP vs brute-force 3^ℓ enumeration
+        rng_m3 = StableRNG(2026)
+        max_err_ll = 0.0
+        max_err_q = 0.0
+        for is_trans in (true, false)
+            for trial in 1:40
+                n_act = rand(rng_m3, 2:5)
+                Q0 = rand(rng_m3, 3, n_act)
+                for j in 1:n_act; Q0[:, j] ./= sum(Q0[:, j]); end
+                ns = Float64(rand(rng_m3, is_trans ? (1:3) : (0:2)))
+                nd = Float64(rand(rng_m3, 1:3))
+                alllins = collect(1:n_act)
+                # Brute-force 3^n_act enumeration
+                ks, kd = 1, 2
+                ns_cap = floor(Int, ns); nd_cap = floor(Int, nd)
+                W_bf = 0.0
+                Q_bf = zeros(Float64, 3, n_act)
+                st_c = ones(Int, n_act)
+                for _ in 1:(3^n_act)
+                    prob = 1.0
+                    ls = 0; ld = 0
+                    for j in 1:n_act
+                        dj = st_c[j]
+                        prob *= Q0[dj, j]
+                        dj == ks && (ls += 1)
+                        dj == kd && (ld += 1)
+                    end
+                    if is_trans
+                        # Stay: ls <= ns_cap, ld <= nd_cap - 1, weight (nd - ld)/nd
+                        if ls <= ns_cap && ld <= nd_cap - 1
+                            w = prob * (nd - ld) / nd
+                            W_bf += w
+                            for j in 1:n_act; Q_bf[st_c[j], j] += w; end
+                        end
+                        # Switch: one lineage in ks -> kd; pre-jump ls <= ns_cap, ld <= nd_cap - 1
+                        if ls >= 1 && ls <= ns_cap && ld <= nd_cap - 1
+                            w_sw_each = prob * (ns - (ls - 1)) / (nd * ns)
+                            W_bf += ls * w_sw_each
+                            for j in 1:n_act
+                                if st_c[j] == ks
+                                    Q_bf[kd, j] += w_sw_each
+                                    Q_bf[ks, j] += (ls - 1) * w_sw_each
+                                else
+                                    Q_bf[st_c[j], j] += ls * w_sw_each
+                                end
+                            end
+                        end
+                    else
+                        # Migration ks -> kd: stay needs ls <= ns_cap, ld <= nd_cap - 1
+                        if ls <= ns_cap && ld <= nd_cap - 1
+                            w = prob * (nd - ld) / nd
+                            W_bf += w
+                            for j in 1:n_act; Q_bf[st_c[j], j] += w; end
+                        end
+                        # Switch: one lineage in ks -> kd; pre-jump ls <= ns_cap + 1, ld <= nd_cap - 1
+                        if ls >= 1 && ls <= ns_cap + 1 && ld <= nd_cap - 1
+                            w_sw_each = prob / nd
+                            W_bf += ls * w_sw_each
+                            for j in 1:n_act
+                                if st_c[j] == ks
+                                    Q_bf[kd, j] += w_sw_each
+                                    Q_bf[ks, j] += (ls - 1) * w_sw_each
+                                else
+                                    Q_bf[st_c[j], j] += ls * w_sw_each
+                                end
+                            end
+                        end
+                    end
+                    for j in 1:n_act
+                        st_c[j] += 1
+                        st_c[j] <= 3 && break
+                        st_c[j] = 1
+                    end
+                end
+                Q_dp = copy(Q0)
+                ll_dp = Phylodynamics._rb_trinomial_jump_mge3!(Q_dp, is_trans, ks, kd, ns, nd, alllins, 3)
+                if W_bf > 0.0
+                    max_err_ll = max(max_err_ll, abs(ll_dp - log(W_bf)))
+                    Q_bf ./= W_bf
+                    max_err_q = max(max_err_q, maximum(abs.(Q_dp .- Q_bf)))
+                else
+                    @test !isfinite(ll_dp)
+                end
+            end
+        end
+        @test max_err_ll < 1e-12
+        @test max_err_q < 1e-12
+
+        # Hole 1A & 1B: :adaptive default in :hybrid, Doob-twisted :discrete & :adaptive exactness on N=6 SEIR
+        seir = make_seir_model()
+        u0_s = pack_state(seir, (S=500.0, E=5.0, I=10.0, R=0.0))
+        pv_s = pack_params(seir, (β=1.5, σ=0.8, γ=0.4, ω=0.0, ψ=0.1, χ=0.05, pop=515.0))
+        t_s1 = mgp_tree_from_arrays([6, 6, 7, 7, 0, 5, 5], [Int[], Int[], Int[], Int[], [6, 7], [1, 2], [3, 4]], [2.2, 2.7, 3.2, 3.8, 0.5, 1.2, 2.4]; t0=0.0, tf=4.0, n_tips=4)
+        t_s2 = mgp_tree_from_arrays([6, 6, 7, 7, 0, 5, 5], [Int[], Int[], Int[], Int[], [6, 7], [1, 2], [3, 4]], [2.2, 2.7, 3.2, 3.8, 0.5, 1.2, 2.55]; t0=0.0, tf=4.0, n_tips=4)
+        r_hy_def = run_rb_pf(seir, t_s1, u0_s, pv_s; Np=128, mode=:hybrid, rng=StableRNG(101))
+        @test occursin("hybrid_adaptive", r_hy_def.method)
+        @test isfinite(r_hy_def.loglik)
+        r_ad_ex = run_rb_pf(seir, t_s1, u0_s, pv_s; Np=128, mode=:exact_jump, lineage_mode=:adaptive, rng=StableRNG(102))
+        r_ds_tw = run_rb_pf(seir, t_s1, u0_s, pv_s; Np=128, mode=:exact_jump, lineage_mode=:discrete, discrete_guide_strength=1.0, rng=StableRNG(103))
+        @test isfinite(r_ad_ex.loglik) && isfinite(r_ds_tw.loglik)
+        @test_throws ArgumentError run_rb_pf(seir, t_s1, u0_s, pv_s; Np=32, mode=:cle, lineage_mode=:adaptive)
+
+        # Hole 3A: Multi-deme (m=2 SEIR) causal prefix checkpointing (bit-identical & symmetric)
+        for lm in (:adaptive, :discrete, :marginal)
+            ll1, ws, ck1, k0 = pf_loglik_prefix!(nothing, nothing, seir, t_s1, u0_s, pv_s, UInt64(301);
+                                                 Np=96, mode=:exact_jump, lineage_mode=lm, guide_mode=:causal, warn_bk=false)
+            @test k0 == 0 && isfinite(ll1)
+            ll2_p, ws, ck2, kr = pf_loglik_prefix!(ws, ck1, seir, t_s2, u0_s, pv_s, UInt64(302);
+                                                   Np=96, mode=:exact_jump, lineage_mode=lm, guide_mode=:causal, warn_bk=false)
+            @test kr >= 2 && isfinite(ll2_p)
+            ll2_f, _, _, kf = pf_loglik_prefix!(ws, nothing, seir, t_s2, u0_s, pv_s, UInt64(302);
+                                                Np=96, mode=:exact_jump, lineage_mode=lm, guide_mode=:causal, warn_bk=false,
+                                                force_full_replay=true, override_event_seeds=ck2.event_seeds)
+            @test kf == 0 && ll2_p === ll2_f
+            @test pf_prefix_match_index(ck1, t_s2, u0_s, pv_s, 96, :exact_jump; lineage_mode=lm, guide_mode=:causal) ==
+                  pf_prefix_match_index(ck2, t_s1, u0_s, pv_s, 96, :exact_jump; lineage_mode=lm, guide_mode=:causal)
+        end
+    end
+
 end

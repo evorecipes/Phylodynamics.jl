@@ -1,6 +1,6 @@
 name = "Phylodynamics"
 uuid = "7a4e8c92-3b1f-4d8a-9c56-1e8f0a2b3c4d"
-version = "0.2.2"
+version = "0.3.0"
 authors = ["Simon D. W. Frost <sdwfrost@gmail.com>"]
 
 [deps]

@@ -331,7 +331,7 @@ function parse_mgp_newick(input::AbstractString; t0::Real=0.0, time::Union{Nothi
             par_slot > 0 && push!(free_slots, par_slot)
         end
         append!(active, chillins)
-        sort!(active)
+        sort!(active, by = lid -> slot_of_lin[lid])
         alllins = copy(active)
         active_slots = Int[slot_of_lin[lid] for lid in alllins]
 
@@ -618,7 +618,7 @@ function mgp_tree_from_arrays(
             par_slot > 0 && push!(free_slots, par_slot)
         end
         append!(active, chillins)
-        sort!(active)
+        sort!(active, by = lid -> slot_of_lin[lid])
         alllins = copy(active)
         active_slots = Vector{Int}(undef, length(alllins))
         for ai in eachindex(alllins)
