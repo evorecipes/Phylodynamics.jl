@@ -220,6 +220,12 @@ end
         # Strictly exact discrete-lineage mode (King-Lin-Ionides, zero Boyen-Koller bias)
         @test_throws ArgumentError run_rb_pf(seir_m, t_br, u0_br, par_br; Np=32, mode=:hybrid, lineage_mode=:discrete)
         @test_throws ArgumentError run_rb_pf(seir_m, t_br, u0_br, par_br; Np=32, mode=:exact_jump, lineage_mode=:invalid)
+        # Verify Boyen-Koller low-compartment binding jump diagnostic & warning trigger on stiff-sigma SEIR
+        res_bk_warn = @test_logs (:warn, r"Boyen–Koller") run_rb_pf(
+            seir_m, t_br, u0_br, (β=2.5, σ=25.0, γ=0.8, ω=0.0, pop=6.0, ψ=0.0, χ=0.5);
+            Np=64, mode=:exact_jump, lineage_mode=:marginal, rng=StableRNG(8249)
+        )
+        @test res_bk_warn.diagnostics.n_bk_binding_jumps > 0
         st_disc_u = _spf_ratio_stats([run_rb_pf(seir_m, t_br, u0_br, par_br; Np=1024, mode=:exact_jump, lineage_mode=:discrete, twist_strength=0.0, rng=StableRNG(8250+r)).loglik for r in 1:48], ll_ex_br)
         st_disc_t = _spf_ratio_stats([run_rb_pf(seir_m, t_br, u0_br, par_br; Np=1024, mode=:exact_jump, lineage_mode=:discrete, twist_strength=1.0, rng=StableRNG(8300+r)).loglik for r in 1:48], ll_ex_br)
         @test isapprox(st_disc_u.mean_ratio, 1.0; atol=max(0.04, 3.5 * st_disc_u.se_ratio))

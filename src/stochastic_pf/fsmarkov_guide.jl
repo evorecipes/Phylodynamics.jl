@@ -105,7 +105,10 @@ Structured particle-filter diagnostics attached to [`PFResult`](@ref):
   particle extinction counts broken down by event phase,
 - `n_hybrid_handoffs`: number of mid-interval SSA→CLE or CLE→SSA handoffs,
 - `n_cle_clips`: number of CLE compartment zero-clipping events,
-- `resample_frac`: fraction of non-terminal events triggering resampling.
+- `resample_frac`: fraction of non-terminal events triggering resampling,
+- `n_bk_binding_jumps`: number of multi-deme (`m > 1`), multi-lineage (`ℓ > 1`)
+  exact jumps in `:marginal` mode where an infected compartment hit `n_k ≤ 1`
+  (e.g. `E: 0 → 1` or `1 → 0`), indicating exposure to Boyen–Koller assumed-density bias.
 """
 struct PFDiagnostics
     n_deaths_root::Int
@@ -115,9 +118,12 @@ struct PFDiagnostics
     n_hybrid_handoffs::Int
     n_cle_clips::Int
     resample_frac::Float64
+    n_bk_binding_jumps::Int
 end
 
-PFDiagnostics() = PFDiagnostics(0, 0, 0, 0, 0, 0, 0.0)
+PFDiagnostics(a::Int, b::Int, c::Int, d::Int, e::Int, f::Int, g::Float64) =
+    PFDiagnostics(a, b, c, d, e, f, g, 0)
+PFDiagnostics() = PFDiagnostics(0, 0, 0, 0, 0, 0, 0.0, 0)
 
 """
     PFResult

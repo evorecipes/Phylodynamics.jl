@@ -2565,6 +2565,7 @@ function run_rb_pf(
     Np::Int=256,
     mode::Symbol=:hybrid,
     lineage_mode::Symbol=:marginal,
+    warn_bk::Bool=true,
     hybrid_threshold::Float64=25.0,
     twist_strength::Float64=0.0,
     dt_max::Float64=0.1,
@@ -2686,7 +2687,7 @@ function run_rb_pf(
         n_cle_substeps, resample_threshold, resample_events,
         sort_resample, sort_mode, sort_scale, parallel, record_ess,
         skyline, rho_pulses, case_data, allow_extra_substeps, t_start,
-        ssa_crn, _event_seeds, _restore_snap, _save_ckpt, lineage_mode,
+        ssa_crn, _event_seeds, _restore_snap, _save_ckpt, lineage_mode, warn_bk,
     )
 end
 
@@ -2778,6 +2779,7 @@ function _propagate_particle_chunk!(
     n_deaths_interval = 0
     n_hybrid_handoffs = 0
     n_cle_clips = 0
+    n_bk_binding_jumps = 0
 
     @inbounds for p in p_lo:p_hi
             if !isfinite(logw[p])
@@ -3629,6 +3631,12 @@ function _propagate_particle_chunk!(
                                     targ_ev = (lg isa FSMarkovGuide) ? lg.target[ev_i] : nothing
                                     _discrete_apply_jump!(Q, rx, X, inf_idx, active_slots, m, prng, targ_ev)
                                 else
+                                    if m > 1 && n_act > 1
+                                        if (rx.role == ROLE_TRANSMISSION && !rx.same_deme && X[inf_idx[rx.dst_deme]] <= 1.0 + 1e-9) ||
+                                           (rx.role == ROLE_MIGRATION && X[inf_idx[rx.src_deme]] <= 1e-9)
+                                            n_bk_binding_jumps += 1
+                                        end
+                                    end
                                     _rb_apply_discrete_jump!(Q, rx, X, inf_idx, active_slots, m, pb_dp, pb_tmp, pb_q, pb_pref, pb_suf_cdf, pb_suf_w2)
                                 end
                                 if isfinite(j_ll)
@@ -3711,6 +3719,12 @@ function _propagate_particle_chunk!(
                                     targ_ev = (lg isa FSMarkovGuide) ? lg.target[ev_i] : nothing
                                     _discrete_apply_jump!(Q, rx, X, inf_idx, active_slots, m, prng, targ_ev)
                                 else
+                                    if m > 1 && n_act > 1
+                                        if (rx.role == ROLE_TRANSMISSION && !rx.same_deme && X[inf_idx[rx.dst_deme]] <= 1.0 + 1e-9) ||
+                                           (rx.role == ROLE_MIGRATION && X[inf_idx[rx.src_deme]] <= 1e-9)
+                                            n_bk_binding_jumps += 1
+                                        end
+                                    end
                                     _rb_apply_discrete_jump!(Q, rx, X, inf_idx, active_slots, m, pb_dp, pb_tmp, pb_q, pb_pref, pb_suf_cdf, pb_suf_w2)
                                 end
                                     if isfinite(j_ll)
@@ -3977,7 +3991,7 @@ function _propagate_particle_chunk!(
                 total_deaths += 1
             end
         end
-    return (total_deaths, n_deaths_root, n_deaths_branch, n_deaths_sample, n_deaths_interval, n_hybrid_handoffs, n_cle_clips)
+    return (total_deaths, n_deaths_root, n_deaths_branch, n_deaths_sample, n_deaths_interval, n_hybrid_handoffs, n_cle_clips, n_bk_binding_jumps)
 end
 
 # Function barrier for threaded particle dispatch so X_arr/Q_arr/was_cle/flux_arr/rho_sampled_k
@@ -3985,7 +3999,7 @@ end
 function _dispatch_particle_chunks!(
     Np::Int,
     n_chunks::Int,
-    chunk_stats::Vector{NTuple{7, Int}},
+    chunk_stats::Vector{NTuple{8, Int}},
     chunk_scratches::Vector{_RBParticleScratch},
     ev_i::Int,
     ev::MGPEvent,
@@ -4074,6 +4088,7 @@ function _run_rb_pf_core(
     restore_snap::Union{Nothing, PFEventSnapshot}=nothing,
     save_ckpt::Union{Nothing, PFPrefixCheckpoint}=nothing,
     lineage_mode::Symbol=:marginal,
+    warn_bk::Bool=true,
 ) where {DG, LG, MG, NZ, RE, SK, RP, CD, RNG<:AbstractRNG, CRN}
     n_sp = model.n_species
     m = model.n_demes
@@ -4216,7 +4231,7 @@ function _run_rb_pf_core(
     use_par = parallel && Threads.nthreads() > 1 && Np >= 8
     n_chunks = use_par ? min(Threads.nthreads(), Np) : 1
     chunk_scratches = use_par ? _ensure_thread_scratches!(ws, n_chunks) : nothing
-    chunk_stats = use_par ? Vector{NTuple{7, Int}}(undef, n_chunks) : nothing
+    chunk_stats = use_par ? Vector{NTuple{8, Int}}(undef, n_chunks) : nothing
 
     total_ll = init_total_ll
     total_deaths = 0
@@ -4226,6 +4241,7 @@ function _run_rb_pf_core(
     n_deaths_interval = 0
     n_hybrid_handoffs = 0
     n_cle_clips = 0
+    n_bk_binding_jumps = 0
     n_resamples = 0
     n_ess_recorded = 0
 
@@ -4254,7 +4270,7 @@ function _run_rb_pf_core(
                 rho_pulses, r_idx, r_last, r_end, case_data, c_in, c_end, allow_extra_substeps, ssa_crn, lineage_mode,
             )
             for ci in 1:n_chunks
-                d_t, d_r, d_b, d_s, d_i, n_ho, n_cl = chunk_stats[ci]
+                d_t, d_r, d_b, d_s, d_i, n_ho, n_cl, n_bk = chunk_stats[ci]
                 total_deaths += d_t
                 n_deaths_root += d_r
                 n_deaths_branch += d_b
@@ -4262,9 +4278,10 @@ function _run_rb_pf_core(
                 n_deaths_interval += d_i
                 n_hybrid_handoffs += n_ho
                 n_cle_clips += n_cl
+                n_bk_binding_jumps += n_bk
             end
         else
-            d_t, d_r, d_b, d_s, d_i, n_ho, n_cl = _propagate_particle_chunk!(
+            d_t, d_r, d_b, d_s, d_i, n_ho, n_cl, n_bk = _propagate_particle_chunk!(
                 1, Np, ev_i, ev, is_last, model, pvec_ev, X_arr, Q_arr, logw, log_psi, was_cle,
                 flux_arr, rho_sampled_k,
                 tr_rx_indices, uninf_idx, dg, lg, mg, noise, has_z_branch,
@@ -4279,6 +4296,7 @@ function _run_rb_pf_core(
             n_deaths_interval += d_i
             n_hybrid_handoffs += n_ho
             n_cle_clips += n_cl
+            n_bk_binding_jumps += n_bk
         end
 
         lse = _pf_logsumexp(@view logw[1:Np])
@@ -4286,9 +4304,13 @@ function _run_rb_pf_core(
             rt = (time_ns() - t_start) / 1e6
             et_dead = record_ess ? copy(view(ess_trace, 1:n_ess_recorded)) : Float64[]
             diag_dead = PFDiagnostics(n_deaths_root, n_deaths_branch, n_deaths_sample, n_deaths_interval,
-                                      n_hybrid_handoffs, n_cle_clips, n_resamples / max(1, n_ev - 1))
+                                      n_hybrid_handoffs, n_cle_clips, n_resamples / max(1, n_ev - 1),
+                                      n_bk_binding_jumps)
+            if warn_bk && lineage_mode === :discrete && m > 1
+                @warn "Multi-deme `lineage_mode = :discrete` suffered total particle collapse (loglik = -Inf; branch deaths = $n_deaths_branch, sample deaths = $n_deaths_sample). Consider increasing `Np`, or for large/homochronous trees with well-populated compartments (fixed or tightly constrained stage-exit rates), use `lineage_mode = :marginal`. Pass `warn_bk = false` to silence." maxlog = 1
+            end
             return PFResult(-Inf, et_dead, 0.0, 0.0, 0.0, total_deaths, n_resamples, rt, Np,
-                            "Catalyst_RBPF_$(mode)", diag_dead)
+                            "Catalyst_RBPF_$(mode)_$(lineage_mode)", diag_dead)
         end
 
         sw2 = 0.0
@@ -4452,7 +4474,12 @@ function _run_rb_pf_core(
     min_e = n_ess_recorded > 0 ? min_e : 0.0
     et = record_ess ? copy(view(ess_trace, 1:n_ess_recorded)) : Float64[]
     diag = PFDiagnostics(n_deaths_root, n_deaths_branch, n_deaths_sample, n_deaths_interval,
-                         n_hybrid_handoffs, n_cle_clips, n_resamples / max(1, n_ev - 1))
+                         n_hybrid_handoffs, n_cle_clips, n_resamples / max(1, n_ev - 1),
+                         n_bk_binding_jumps)
+    if warn_bk && lineage_mode === :marginal && m > 1 && n_bk_binding_jumps >= max(4, 2 * Np)
+        avg_bk = round(n_bk_binding_jumps / max(1, Np); digits = 1)
+        @warn "Multi-deme `lineage_mode = :marginal` encountered frequent low-compartment capacity-binding jumps ($(avg_bk)/particle with n_k ≤ 1 and ℓ ≥ 2), where Boyen–Koller assumed-density factorization can inflate log-likelihoods (e.g. stiff-σ / E → 0 cycles). For strictly exact multi-deme inference (especially with free stage-exit rates), use `mode = :exact_jump, lineage_mode = :discrete` (or constrain priors so infected compartments stay populated). Pass `warn_bk = false` to silence." maxlog = 1
+    end
     return PFResult(total_ll, et, min_e, mean_e, surv, total_deaths, n_resamples, rt, Np, mname, diag)
 end
 
