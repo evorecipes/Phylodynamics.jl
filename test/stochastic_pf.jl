@@ -1536,4 +1536,52 @@ end
         @test_throws ArgumentError ace(bdt_v, tfgy_v; likelihood=:MASCOT)
     end
 
+
+    @testset "11. Direct MGP Array Builder, m>1 Workspace Rebinding, Seeded PF & Split SC Surrogate" begin
+        # Direct builder parity with parse_mgp_newick (including typed SA collapse)
+        nwk = "(([&&PhyloPOMP type=sample deme=E]:1.0,[&&PhyloPOMP type=sample deme=I]:1.5)[&&PhyloPOMP type=node]:0.5,([&&PhyloPOMP type=sample deme=I]:0.0,[&&PhyloPOMP type=sample deme=E]:2.0)[&&PhyloPOMP type=node]:1.0)[&&PhyloPOMP type=node]:0.4;"
+        t_nwk = parse_mgp_newick(nwk; t0=0.0, time=4.0, deme_names=["E", "I"])
+        parent = [6, 6, 7, 7, 0, 5, 5]
+        children = [Int[], Int[], Int[], Int[], [6, 7], [1, 2], [3, 4]]
+        ntimes = [1.9, 2.4, 1.4, 3.4, 0.4, 0.9, 1.4]
+        tdemes = [1, 2, 2, 1]
+        t_arr = mgp_tree_from_arrays(parent, children, ntimes; t0=0.0, tf=4.0, root_stem=true, tip_demes=tdemes, n_tips=4, strict_bounds=true)
+        @test length(t_arr.events) == length(t_nwk.events)
+        @test t_arr.n_inline == 1 && t_arr.n_branches == 2 && t_arr.n_terminal == 3
+        for (e1, e2) in zip(t_arr.events, t_nwk.events)
+            @test e1.type == e2.type
+            @test isapprox(e1.tbeg, e2.tbeg; atol=1e-12)
+            @test isapprox(e1.tend, e2.tend; atol=1e-12)
+            @test e1.deme_hint == e2.deme_hint
+        end
+        @test_throws ArgumentError mgp_tree_from_arrays(parent, children, ntimes; t0=0.0, tf=3.0, strict_bounds=true)
+
+        # Explicit-n0 zero-alloc lbdp_exact_loglik parity
+        ll1, _ = lbdp_exact(t_arr; λ=1.2, μ=0.4, ψ=0.15, χ=0.05, n0=1)
+        ll2 = lbdp_exact_loglik(t_arr; λ=1.2, μ=0.4, ψ=0.15, χ=0.05, n0=1)
+        @test isapprox(ll1, ll2; atol=1e-12)
+
+        # Multi-deme (m=2) workspace reuse across differing topologies with identical event count (no OOB!)
+        seir = make_seir_model()
+        u0 = pack_state(seir, (S=500.0, E=5.0, I=10.0, R=0.0))
+        pv = pack_params(seir, (β=1.5, σ=0.8, γ=0.4, ω=0.0, ψ=0.1, χ=0.05, pop=515.0))
+        t_cat = mgp_tree_from_arrays([5, 6, 7, 7, 0, 5, 6], [Int[], Int[], Int[], Int[], [1, 6], [2, 7], [3, 4]], [1.0, 2.0, 3.0, 3.5, 0.5, 1.5, 2.5]; t0=0.0, tf=4.0, n_tips=4)
+        t_bal = mgp_tree_from_arrays([6, 6, 7, 7, 0, 5, 5], [Int[], Int[], Int[], Int[], [6, 7], [1, 2], [3, 4]], [3.5, 3.6, 3.7, 3.8, 0.5, 1.0, 1.2]; t0=0.0, tf=4.0, n_tips=4)
+        @test length(t_cat.events) == length(t_bal.events) && t_bal.max_slots > t_cat.max_slots
+        ws = RBParticleFilterWorkspace(seir, t_cat, 64)
+        ll_c1, ws = pf_loglik_seeded!(ws, seir, t_cat, u0, pv, UInt64(42); Np=64, mode=:exact_jump)
+        ll_b1, ws = pf_loglik_seeded!(ws, seir, t_bal, u0, pv, UInt64(42); Np=64, mode=:exact_jump)
+        ll_c2, ws = pf_loglik_seeded!(ws, seir, t_cat, u0, pv, UInt64(42); Np=64, mode=:exact_jump)
+        ll_b2, ws = pf_loglik_seeded!(ws, seir, t_bal, u0, pv, UInt64(42); Np=64, mode=:exact_jump)
+        @test isfinite(ll_c1) && isfinite(ll_b1)
+        @test ll_c1 === ll_c2 && ll_b1 === ll_b2
+
+        # Split SC surrogate matches full sc_mgp_surrogate_loglik bit-identically
+        sc_ws = SCSurrogateWorkspace(seir, 6; n_grid=129)
+        ok, Λ = sc_prepare_demography!(sc_ws, seir, u0, pv, 0.0, 4.0)
+        @test ok
+        @test sc_mgp_surrogate_tree_pass(sc_ws, seir, t_cat, pv, Λ) === sc_mgp_surrogate_loglik(seir, t_cat, u0, pv; workspace=sc_ws)
+        @test sc_mgp_surrogate_tree_pass(sc_ws, seir, t_bal, pv, Λ) === sc_mgp_surrogate_loglik(seir, t_bal, u0, pv; workspace=sc_ws)
+    end
+
 end

@@ -769,53 +769,49 @@ end
 end
 
 """
-    sc_mgp_surrogate_loglik(model::StochasticPhyloModel, tree::MGPTree, u0, pvec;
-                                include_sampling=true, n_grid=129,
-                                finite_sample_F=true, min_y=1e-6,
-                                skyline=nothing, workspace=nothing) -> Float64
+    sc_prepare_demography!(ws::SCSurrogateWorkspace, model::StochasticPhyloModel,
+                           u0, pvec, t0::Float64, tf::Float64;
+                           skyline=nothing) -> (ok::Bool, Λ_samp::Float64)
 
-Fast, model-agnostic deterministic Volz (2012) marginal structured coalescent (`SC`) + optional
-sequential sampling-rate surrogate log-likelihood evaluated directly on any
-`StochasticPhyloModel` and `MGPTree` (single-root trees or multi-root forests,
-with terminal and inline sampled ancestors, and arbitrary `m >= 1` infected stages).
-
-When `include_sampling=true`, adds the deterministic inhomogeneous-Poisson
-sampling-rate log-likelihood:
-```
-  sum_{terminal i} log(sum_k (ψ_k + χ_k) X_k(t_i))
-+ sum_{inline j}   log(sum_k ψ_k p_{ch, k}(t_j))
-- integral_{t0}^{tf} sum_k (ψ_k + χ_k) X_k(t) dt
-```
-while initializing each terminal tip's backward stage distribution to the
-normalized conditional weights `p_b(t_i) ∝ (ψ_k + χ_k) X_k(t_i)` (so tip stage
-weights are never double-counted).
+Solve the forward deterministic epidemic ODE + cumulative sampling hazard `Λ_samp`
+into `ws` on `[t0, tf]`. Independent of the genealogy topology/branching times, so
+tree-only MCMC moves can memoize `(u0, pvec, t0, tf)` and call
+[`sc_mgp_surrogate_tree_pass`](@ref) directly without re-integrating the ODE.
 """
-function sc_mgp_surrogate_loglik(
+function sc_prepare_demography!(
+    ws::SCSurrogateWorkspace,
+    model::StochasticPhyloModel,
+    u0_f::Vector{Float64},
+    pv_f::Vector{Float64},
+    t0::Float64,
+    tf::Float64;
+    skyline::Union{Nothing, SkylineSchedule}=nothing,
+)::Tuple{Bool, Float64}
+    return _solve_sc_demography!(ws, model, u0_f, pv_f, t0, tf; skyline=skyline)
+end
+
+"""
+    sc_mgp_surrogate_tree_pass(ws::SCSurrogateWorkspace, model::StochasticPhyloModel,
+                               tree::MGPTree, pv_f::Vector{Float64}, Λ_samp::Float64;
+                               include_sampling=true, finite_sample_F=true,
+                               min_y=1e-6, skyline=nothing) -> Float64
+
+Run the backward structured-coalescent genealogy pass over `tree` using the pre-solved
+demographic trajectory stored in `ws` (from [`sc_prepare_demography!`](@ref)).
+"""
+function sc_mgp_surrogate_tree_pass(
+    ws::SCSurrogateWorkspace,
     model::StochasticPhyloModel,
     tree::MGPTree,
-    u0,
-    pvec;
+    pv_f::Vector{Float64},
+    Λ_samp::Float64;
     include_sampling::Bool=true,
-    n_grid::Int=129,
     finite_sample_F::Bool=true,
     min_y::Float64=1e-6,
     skyline::Union{Nothing, SkylineSchedule}=nothing,
-    workspace::Union{Nothing, SCSurrogateWorkspace}=nothing,
 )::Float64
-    u0_f = u0 isa Vector{Float64} ? u0 : (u0 isa AbstractVector ? Float64.(u0) : pack_state(model, u0))
-    pv_f = pvec isa Vector{Float64} ? pvec : (pvec isa AbstractVector ? Float64.(pvec) : pack_params(model, pvec))
-
-    ws = if isnothing(workspace) || workspace.m != model.n_demes ||
-            workspace.n_sp != model.n_species || workspace.n_grid != n_grid ||
-            workspace.max_slots < tree.max_slots
-        SCSurrogateWorkspace(model, tree.max_slots; n_grid=n_grid)
-    else
-        workspace
-    end
-
-    ok, Λ_samp = _solve_sc_demography!(ws, model, u0_f, pv_f, tree.t0, tree.tf; skyline=skyline)
-    ok || return -Inf
-
+    ws.max_slots >= tree.max_slots ||
+        throw(DimensionMismatch("SCSurrogateWorkspace max_slots=$(ws.max_slots) < tree.max_slots=$(tree.max_slots)"))
     m = model.n_demes
     ψ_idx = model.ψ_param_idx
     χ_idx = model.χ_param_idx
@@ -940,6 +936,63 @@ function sc_mgp_surrogate_loglik(
 
     tot = ll_coal + ll_samp
     return isfinite(tot) ? tot : -Inf
+end
+
+"""
+    sc_mgp_surrogate_loglik(model::StochasticPhyloModel, tree::MGPTree, u0, pvec;
+                                include_sampling=true, n_grid=129,
+                                finite_sample_F=true, min_y=1e-6,
+                                skyline=nothing, workspace=nothing) -> Float64
+
+Fast, model-agnostic deterministic Volz (2012) marginal structured coalescent (`SC`) + optional
+sequential sampling-rate surrogate log-likelihood evaluated directly on any
+`StochasticPhyloModel` and `MGPTree` (single-root trees or multi-root forests,
+with terminal and inline sampled ancestors, and arbitrary `m >= 1` infected stages).
+
+When `include_sampling=true`, adds the deterministic inhomogeneous-Poisson
+sampling-rate log-likelihood:
+```
+  sum_{terminal i} log(sum_k (ψ_k + χ_k) X_k(t_i))
++ sum_{inline j}   log(sum_k ψ_k p_{ch, k}(t_j))
+- integral_{t0}^{tf} sum_k (ψ_k + χ_k) X_k(t) dt
+```
+while initializing each terminal tip's backward stage distribution to the
+normalized conditional weights `p_b(t_i) ∝ (ψ_k + χ_k) X_k(t_i)` (so tip stage
+weights are never double-counted).
+"""
+function sc_mgp_surrogate_loglik(
+    model::StochasticPhyloModel,
+    tree::MGPTree,
+    u0,
+    pvec;
+    include_sampling::Bool=true,
+    n_grid::Int=129,
+    finite_sample_F::Bool=true,
+    min_y::Float64=1e-6,
+    skyline::Union{Nothing, SkylineSchedule}=nothing,
+    workspace::Union{Nothing, SCSurrogateWorkspace}=nothing,
+)::Float64
+    u0_f = u0 isa Vector{Float64} ? u0 : (u0 isa AbstractVector ? Float64.(u0) : pack_state(model, u0))
+    pv_f = pvec isa Vector{Float64} ? pvec : (pvec isa AbstractVector ? Float64.(pvec) : pack_params(model, pvec))
+
+    ws = if isnothing(workspace) || workspace.m != model.n_demes ||
+            workspace.n_sp != model.n_species || workspace.n_grid != n_grid ||
+            workspace.max_slots < tree.max_slots
+        SCSurrogateWorkspace(model, tree.max_slots; n_grid=n_grid)
+    else
+        workspace
+    end
+
+    ok, Λ_samp = sc_prepare_demography!(ws, model, u0_f, pv_f, tree.t0, tree.tf; skyline=skyline)
+    ok || return -Inf
+
+    return sc_mgp_surrogate_tree_pass(
+        ws, model, tree, pv_f, Λ_samp;
+        include_sampling = include_sampling,
+        finite_sample_F = finite_sample_F,
+        min_y = min_y,
+        skyline = skyline,
+    )
 end
 
 function sc_mgp_surrogate_loglik(

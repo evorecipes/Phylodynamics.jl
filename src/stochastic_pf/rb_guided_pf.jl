@@ -390,6 +390,33 @@ end
 # Fast In-Place Backward Lineage Guide Updater (for m > 1 multi-deme models)
 # ---------------------------------------------------------------------------
 
+function _ensure_fsmarkov_guide_shape!(lg::FSMarkovGuide, tree::MGPTree)
+    n_ev = length(tree.events)
+    m = lg.m
+    if length(lg.target) != n_ev
+        resize!(lg.target, n_ev)
+        resize!(lg.present, n_ev)
+        for idx in 1:n_ev
+            ev = tree.events[idx]
+            lg.target[idx] = Matrix{Float64}(undef, m, length(ev.alllins))
+            lg.present[idx] = Matrix{Float64}(undef, m, length(ev.chillins))
+        end
+        return lg
+    end
+    @inbounds for idx in 1:n_ev
+        ev = tree.events[idx]
+        na = length(ev.alllins)
+        nc = length(ev.chillins)
+        if !isassigned(lg.target, idx) || size(lg.target[idx], 1) != m || size(lg.target[idx], 2) != na
+            lg.target[idx] = Matrix{Float64}(undef, m, na)
+        end
+        if !isassigned(lg.present, idx) || size(lg.present[idx], 1) != m || size(lg.present[idx], 2) != nc
+            lg.present[idx] = Matrix{Float64}(undef, m, nc)
+        end
+    end
+    return lg
+end
+
 function update_model_fsmarkov_guide!(
     lg::FSMarkovGuide,
     probs_buf::Matrix{Float64},
@@ -397,6 +424,9 @@ function update_model_fsmarkov_guide!(
     tree::MGPTree,
     pvec::Vector{Float64},
 )
+    _ensure_fsmarkov_guide_shape!(lg, tree)
+    size(probs_buf, 1) == lg.m && size(probs_buf, 2) >= tree.n_lineages ||
+        throw(DimensionMismatch("probs_buf ($(size(probs_buf))) too small for m=$(lg.m), n_lineages=$(tree.n_lineages)"))
     m = model.n_demes
     if m == 1
         return lg
@@ -772,11 +802,12 @@ function RBParticleFilterWorkspace(
     Np::Int;
     n_grid::Int=65,
     extra_ev_cap::Int=0,
+    max_slots_cap::Int=0,
 )
     n_sp = model.n_species
     m = model.n_demes
     n_lin = tree.n_lineages
-    max_slots = max(1, tree.max_slots)
+    max_slots = max(1, tree.max_slots, max_slots_cap)
     n_ev = length(tree.events) + max(0, extra_ev_cap)
     n_rxns = length(model.reactions)
     tr_rx_indices = [r_i for r_i in 1:n_rxns if model.reactions[r_i].role == ROLE_TRANSMISSION]
@@ -824,6 +855,43 @@ function RBParticleFilterWorkspace(
         _RBParticleScratch[],
         StableRNGs.LehmerRNG[],
     )
+end
+
+"""
+    rebind_tree!(ws::RBParticleFilterWorkspace, model::StochasticPhyloModel, tree::MGPTree;
+                 extra_ev_cap::Int=0) -> RBParticleFilterWorkspace
+
+Ensure `ws` has sufficient capacity and per-event lineage-guide matrix shapes for `tree`
+(which may have a different topology, event count, concurrent lineage count, or lineage
+count than the tree used to construct `ws`). Reuses `ws` in-place whenever `max_slots`
+and `n_ev` fit, and reallocates only when capacity grows.
+"""
+function rebind_tree!(
+    ws::RBParticleFilterWorkspace,
+    model::StochasticPhyloModel,
+    tree::MGPTree;
+    extra_ev_cap::Int=0,
+)::RBParticleFilterWorkspace
+    n_ev_req = length(tree.events) + max(0, extra_ev_cap)
+    if ws.n_sp != model.n_species || ws.m != model.n_demes || ws.n_rxns != length(model.reactions) ||
+       ws.max_slots < tree.max_slots || ws.n_ev < n_ev_req
+        new_max_slots = max(ws.max_slots, tree.max_slots)
+        new_extra = max(0, max(ws.n_ev, n_ev_req) - length(tree.events))
+        return RBParticleFilterWorkspace(
+            model, tree, ws.Np;
+            n_grid = length(ws.doob_guide.t_grid),
+            extra_ev_cap = new_extra,
+            max_slots_cap = new_max_slots,
+        )
+    end
+    if size(ws.lg_probs_buf, 2) < tree.n_lineages
+        ws.lg_probs_buf = zeros(Float64, ws.m, tree.n_lineages)
+    end
+    ws.n_lin = max(ws.n_lin, tree.n_lineages)
+    if ws.m > 1
+        _ensure_fsmarkov_guide_shape!(ws.lineage_guide, tree)
+    end
+    return ws
 end
 
 function _ensure_thread_scratches!(ws::RBParticleFilterWorkspace, n_chunks::Int)
@@ -2210,15 +2278,10 @@ function run_rb_pf(
     elseif model.n_demes > 1
         pvec_lg = isnothing(skyline) ? pvec : skyline.epoch_params[1]
         if isnothing(lineage_guide)
-            if length(ws.lineage_guide.target) != length(tree_eff.events)
-                ws.lineage_guide = build_fsmarkov_guide(
-                    tree_eff,
-                    ones(Float64, model.n_demes),
-                    ones(Float64, model.n_demes, model.n_demes) .- Matrix{Float64}(I, model.n_demes, model.n_demes),
-                    model.can_sample,
-                    model.can_branch,
-                )
+            if size(ws.lg_probs_buf, 2) < tree_eff.n_lineages
+                ws.lg_probs_buf = zeros(Float64, model.n_demes, tree_eff.n_lineages)
             end
+            _ensure_fsmarkov_guide_shape!(ws.lineage_guide, tree_eff)
             update_model_fsmarkov_guide!(ws.lineage_guide, ws.lg_probs_buf, model, tree_eff, pvec_lg)
         else
             lineage_guide
@@ -3863,4 +3926,57 @@ function run_rb_pf(
     kwargs...,
 )
     return run_rb_pf(model, mgp_tree(tree; t0=t0, tf=tf), u0, params; kwargs...)
+end
+
+
+"""
+    pf_loglik_seeded!(ws, model::StochasticPhyloModel, tree::MGPTree, u0, params, seed::UInt64;
+                      Np=256, mode=:exact_jump, extra_ev_cap=0, kwargs...) -> (loglik::Float64, ws)
+
+Evaluate `run_rb_pf` deterministically from a `StableRNG(seed)` while rebinding `ws`
+to `tree` (growing workspace capacity only if needed). Identical `(model, tree, u0, params, seed)`
+inputs always produce bit-identical log-likelihood estimates, making this safe for
+pseudo-marginal verification (`verify_cache`), checkpointing, and delayed-acceptance MCMC.
+"""
+function pf_loglik_seeded!(
+    ws::Union{Nothing, RBParticleFilterWorkspace},
+    model::StochasticPhyloModel,
+    tree::MGPTree,
+    u0,
+    params,
+    seed::UInt64;
+    Np::Int=256,
+    mode::Symbol=:exact_jump,
+    extra_ev_cap::Int=0,
+    skyline::Union{Nothing, SkylineSchedule}=nothing,
+    rho_pulses::Union{Nothing, Vector{RhoSamplePulse}}=nothing,
+    case_data::Union{Nothing, CaseCountData}=nothing,
+    kwargs...,
+)::Tuple{Float64, RBParticleFilterWorkspace}
+    extra_times = _collect_extra_epoch_times(skyline, rho_pulses, case_data)
+    tree_eff = isempty(extra_times) ? tree : inject_epoch_events(tree, extra_times)
+    ws_use = if isnothing(ws) || ws.Np < Np
+        RBParticleFilterWorkspace(
+            model, tree_eff, Np;
+            extra_ev_cap = max(extra_ev_cap, 8),
+            max_slots_cap = max(tree_eff.max_slots, tree_eff.n_terminal + tree_eff.n_roots + 2),
+        )
+    else
+        rebind_tree!(ws, model, tree_eff; extra_ev_cap = extra_ev_cap)
+    end
+    rng = StableRNGs.StableRNG(seed)
+    res = run_rb_pf(
+        model, tree_eff, u0, params;
+        Np = Np,
+        mode = mode,
+        skyline = skyline,
+        rho_pulses = rho_pulses,
+        case_data = case_data,
+        workspace = ws_use,
+        rng = rng,
+        _tree_prepared = true,
+        kwargs...,
+    )
+    ll = isfinite(res.loglik) ? res.loglik : -Inf
+    return (ll, ws_use)
 end

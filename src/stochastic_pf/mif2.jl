@@ -508,7 +508,13 @@ function run_mif2(
 
     use_bridge = use_sc_bridge
     # Ensure FS-Markov guide exists when m > 1 and !use_bridge
-    if m_demes > 1 && !use_bridge && length(ws.lineage_guide.target) != n_ev
+    if m_demes > 1 && !use_bridge
+        if size(ws.lg_probs_buf, 2) < tree_eff.n_lineages
+            ws.lg_probs_buf = zeros(Float64, m_demes, tree_eff.n_lineages)
+        end
+        _ensure_fsmarkov_guide_shape!(ws.lineage_guide, tree_eff)
+    end
+    if false && length(ws.lineage_guide.target) != n_ev
         ws.lineage_guide = build_fsmarkov_guide(
             tree_eff,
             ones(Float64, m_demes),

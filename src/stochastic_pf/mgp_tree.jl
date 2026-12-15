@@ -207,9 +207,10 @@ function parse_mgp_newick(input::AbstractString; t0::Real=0.0, time::Union{Nothi
                 # Collapse zero-length branches without creating multifurcations (>2 children)
                 # and without merging a sample into an already-sampled parent or into a root.
                 new_nch = length(par.children) - 1 + length(nd.children)
+                deme_compat = (par.deme_hint == 0) || (nd.deme_hint == 0) || (nd.deme_hint == par.deme_hint)
                 if (par.is_root && !nd.is_sample && length(nd.children) == 1) ||
                    (!par.is_root && !par.is_sample && !(nd.is_sample && new_nch > 1) &&
-                    nd.deme_hint == par.deme_hint && (new_nch <= 2))
+                    deme_compat && (new_nch <= 2))
                     for ch in nd.children
                         nodes[ch].parent = par.id
                     end
@@ -220,6 +221,9 @@ function parse_mgp_newick(input::AbstractString; t0::Real=0.0, time::Union{Nothi
                     alive[nd.id] = false
                     if nd.is_sample
                         par.is_sample = true
+                        if nd.deme_hint > 0
+                            par.deme_hint = nd.deme_hint
+                        end
                     end
                 end
             end
@@ -339,6 +343,296 @@ function parse_mgp_newick(input::AbstractString; t0::Real=0.0, time::Union{Nothi
 end
 
 """
+    mgp_tree_from_arrays(parent, children, node_times;
+                         t0=0.0, tf=nothing, root_stem=true,
+                         tip_demes=nothing, n_tips=0,
+                         sa_tol=1e-10, strict_bounds=false) -> MGPTree
+
+Build a forward-in-time [`MGPTree`](@ref) directly from indexed tree arrays
+(`parent`, `children`, `node_times`) without constructing or parsing a Newick string.
+
+- `tip_demes`: optional `AbstractVector{Int}` indexed by node id (`1:n_tips`), where `0`
+  indicates an unobserved deme and `1..m` indicates an observed deme index.
+- `sa_tol`: branch-length tolerance for collapsing zero-length sampled-ancestor tips
+  into `MGP_INLINE_SAMPLE` events (default `1e-10`).
+- `strict_bounds`: if `true`, throw `ArgumentError` if `tf` is earlier than the latest
+  event time instead of silently extending `tf`.
+"""
+function mgp_tree_from_arrays(
+    parent::AbstractVector{Int},
+    children::AbstractVector{<:AbstractVector{Int}},
+    node_times::AbstractVector{<:Real};
+    t0::Real=0.0,
+    tf::Union{Nothing, Real}=nothing,
+    root_stem::Bool=true,
+    tip_demes::Union{Nothing, AbstractVector{Int}}=nothing,
+    n_tips::Int=0,
+    sa_tol::Float64=1e-10,
+    strict_bounds::Bool=false,
+)::MGPTree
+    n_in = length(node_times)
+    n_in > 0 || throw(ArgumentError("Empty tree arrays"))
+    length(parent) == n_in || throw(DimensionMismatch("length(parent)=$(length(parent)) != length(node_times)=$n_in"))
+    length(children) == n_in || throw(DimensionMismatch("length(children)=$(length(children)) != length(node_times)=$n_in"))
+
+    root_ids = Int[]
+    @inbounds for i in 1:n_in
+        if parent[i] == 0 && (!isempty(children[i]) || n_in == 1)
+            push!(root_ids, i)
+        end
+    end
+    if isempty(root_ids)
+        @inbounds for i in 1:n_in
+            parent[i] == 0 && push!(root_ids, i)
+        end
+    end
+    isempty(root_ids) && throw(ArgumentError("Could not identify root node in tree arrays"))
+
+    # Descend past any degree-1 root chain so root times reflect first branching or tip
+    @inbounds for ri in eachindex(root_ids)
+        r = root_ids[ri]
+        while length(children[r]) == 1
+            r = children[r][1]
+        end
+        root_ids[ri] = r
+    end
+
+    t0f = Float64(t0)
+    min_root_t = Inf
+    @inbounds for r in root_ids
+        tr = Float64(node_times[r])
+        if tr < min_root_t
+            min_root_t = tr
+        end
+    end
+    if root_stem && min_root_t < t0f - 1e-12
+        throw(ArgumentError("Earliest root time $min_root_t is earlier than t0=$t0f"))
+    end
+    t0_eff = root_stem ? t0f : min_root_t
+
+    n_tips_eff = n_tips > 0 ? n_tips : (isnothing(tip_demes) ? 0 : length(tip_demes))
+
+    # Build raw node graph matching parse_mgp_newick semantics (synthetic MGP_ROOT per root)
+    nodes = _MGPRawNode[]
+    sizehint!(nodes, n_in + length(root_ids))
+
+    function add_subtree!(u::Int, raw_par::Int, par_time::Float64)
+        chs = children[u]
+        while length(chs) == 1
+            u = chs[1]
+            chs = children[u]
+        end
+        tu = Float64(node_times[u])
+        if tu < par_time - 1e-9
+            throw(ArgumentError("Negative branch length detected at node $u: time=$tu < parent time=$par_time"))
+        end
+        tu_clamped = tu < par_time ? par_time : tu
+        is_leaf = isempty(chs)
+        dh = 0
+        if is_leaf && !isnothing(tip_demes) && 1 <= u <= n_tips_eff && u <= length(tip_demes)
+            dh = tip_demes[u]
+        end
+        qid = length(nodes) + 1
+        nd = _MGPRawNode(qid, tu_clamped, raw_par, Int[], is_leaf, false, dh, 0)
+        push!(nodes[raw_par].children, qid)
+        push!(nodes, nd)
+        if !is_leaf
+            for c in chs
+                add_subtree!(c, qid, tu_clamped)
+            end
+        end
+        return qid
+    end
+
+    for r in root_ids
+        rid = length(nodes) + 1
+        push!(nodes, _MGPRawNode(rid, t0_eff, 0, Int[], false, true, 0, 0))
+        add_subtree!(r, rid, t0_eff)
+    end
+
+    # Collapse zero-length branches (including zero-length sampled-ancestor tips -> MGP_INLINE_SAMPLE)
+    alive = trues(length(nodes))
+    for nd in nodes
+        alive[nd.id] || continue
+        if nd.parent != 0
+            par = nodes[nd.parent]
+            if abs(nd.time - par.time) <= sa_tol
+                new_nch = length(par.children) - 1 + length(nd.children)
+                deme_compat = (par.deme_hint == 0) || (nd.deme_hint == 0) || (nd.deme_hint == par.deme_hint)
+                if (par.is_root && !nd.is_sample && length(nd.children) == 1) ||
+                   (!par.is_root && !par.is_sample && !(nd.is_sample && new_nch > 1) &&
+                    deme_compat && (new_nch <= 2))
+                    for ch in nd.children
+                        nodes[ch].parent = par.id
+                    end
+                    filter!(x -> x != nd.id, par.children)
+                    append!(par.children, nd.children)
+                    empty!(nd.children)
+                    nd.parent = 0
+                    alive[nd.id] = false
+                    if nd.is_sample
+                        par.is_sample = true
+                        if nd.deme_hint > 0
+                            par.deme_hint = nd.deme_hint
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    # Splice out any remaining degree-1 non-sample interior nodes
+    for nd in nodes
+        alive[nd.id] || continue
+        if !nd.is_root && !nd.is_sample && length(nd.children) == 1 && nd.parent != 0
+            par = nodes[nd.parent]
+            ch = nd.children[1]
+            nodes[ch].parent = par.id
+            filter!(x -> x != nd.id, par.children)
+            push!(par.children, ch)
+            empty!(nd.children)
+            nd.parent = 0
+            alive[nd.id] = false
+        end
+    end
+
+    kept = _MGPRawNode[nd for nd in nodes if alive[nd.id]]
+    n_ev = length(kept)
+    id_to_idx = zeros(Int, length(nodes))
+    @inbounds for i in 1:n_ev
+        id_to_idx[kept[i].id] = i
+    end
+
+    # Compute depths via memoized parent traversal (O(n) instead of O(n*depth))
+    depth = fill(-1, n_ev)
+    @inbounds for i in 1:n_ev
+        if depth[i] == -1
+            cur = i
+            chain_len = 0
+            while cur > 0 && depth[cur] == -1
+                p_id = kept[cur].parent
+                cur = p_id == 0 ? 0 : id_to_idx[p_id]
+                chain_len += 1
+            end
+            base_d = cur == 0 ? -1 : depth[cur]
+            cur2 = i
+            d_val = base_d + chain_len
+            while cur2 > 0 && depth[cur2] == -1
+                depth[cur2] = d_val
+                d_val -= 1
+                p_id = kept[cur2].parent
+                cur2 = p_id == 0 ? 0 : id_to_idx[p_id]
+            end
+        end
+    end
+
+    @inline type_rank(nd::_MGPRawNode) = nd.is_root ? 0 : (nd.is_sample ? 2 : 1)
+    order = sortperm(1:n_ev, by = i -> (kept[i].time, depth[i], type_rank(kept[i]), kept[i].id))
+    sorted = Vector{_MGPRawNode}(undef, n_ev)
+    old_to_new = zeros(Int, length(nodes))
+    @inbounds for i in 1:n_ev
+        nd = kept[order[i]]
+        sorted[i] = nd
+        old_to_new[nd.id] = i
+    end
+
+    max_t = -Inf
+    @inbounds for i in 1:n_ev
+        nd = sorted[i]
+        nd.id = i
+        nd.parent = nd.parent == 0 ? 0 : old_to_new[nd.parent]
+        for ci in eachindex(nd.children)
+            nd.children[ci] = old_to_new[nd.children[ci]]
+        end
+        nd.lineage = i
+        if nd.time > max_t
+            max_t = nd.time
+        end
+    end
+
+    tf_val = if isnothing(tf)
+        max_t
+    else
+        tff = Float64(tf)
+        if strict_bounds && tff < max_t - 1e-12
+            throw(ArgumentError("Fixed observation horizon tf=$tff is earlier than latest genealogy event $max_t"))
+        end
+        max(tff, max_t)
+    end
+
+    events = Vector{MGPEvent}(undef, n_ev)
+    n_roots = 0
+    n_branches = 0
+    n_inline = 0
+    n_terminal = 0
+
+    active = Int[]
+    sizehint!(active, n_ev)
+    slot_of_lin = zeros(Int, n_ev)
+    free_slots = Int[]
+    max_slots = 0
+
+    @inbounds for i in 1:n_ev
+        nd = sorted[i]
+        tbeg = nd.time
+        tend = (i < n_ev) ? sorted[i + 1].time : tf_val
+        parlin = nd.lineage
+        chillins = Int[sorted[ch].lineage for ch in nd.children]
+
+        ev_type = if nd.is_root
+            n_roots += 1
+            MGP_ROOT
+        elseif nd.is_sample
+            if isempty(chillins)
+                n_terminal += 1
+                MGP_TERMINAL_SAMPLE
+            elseif length(chillins) == 1
+                n_inline += 1
+                MGP_INLINE_SAMPLE
+            else
+                throw(ArgumentError("Unsupported inline sample node with $(length(chillins)) children at t=$tbeg"))
+            end
+        else
+            length(chillins) == 2 || throw(ArgumentError(
+                "Unsupported non-binary branch node with $(length(chillins)) children at t=$tbeg (polytomies are not supported)"))
+            n_branches += 1
+            MGP_BRANCH
+        end
+
+        par_slot = ev_type == MGP_ROOT ? 0 : slot_of_lin[parlin]
+        child_slots = Vector{Int}(undef, length(chillins))
+        for ci in eachindex(chillins)
+            ch = chillins[ci]
+            sl = if isempty(free_slots)
+                max_slots += 1
+                max_slots
+            else
+                pop!(free_slots)
+            end
+            slot_of_lin[ch] = sl
+            child_slots[ci] = sl
+        end
+
+        if ev_type != MGP_ROOT
+            filter!(x -> x != parlin, active)
+            par_slot > 0 && push!(free_slots, par_slot)
+        end
+        append!(active, chillins)
+        sort!(active)
+        alllins = copy(active)
+        active_slots = Vector{Int}(undef, length(alllins))
+        for ai in eachindex(alllins)
+            active_slots[ai] = slot_of_lin[alllins[ai]]
+        end
+
+        events[i] = MGPEvent(ev_type, i, tbeg, tend, parlin, chillins, alllins,
+                             par_slot, child_slots, active_slots, nd.deme_hint)
+    end
+
+    return MGPTree(t0_eff, tf_val, events, n_roots, n_branches, n_inline, n_terminal, n_ev, max(1, max_slots))
+end
+
+"""
     mgp_tree(tree::PhyloTree; t0=0.0, tf=nothing, root_stem=true,
              use_tip_states=false, deme_names=String[]) -> MGPTree
 
@@ -351,74 +645,31 @@ terminal samples on their observed demes.
 """
 function mgp_tree(tree::PhyloTree; t0::Real=0.0, tf::Union{Nothing, Real}=nothing,
                   root_stem::Bool=true, use_tip_states::Bool=false,
-                  deme_names::AbstractVector{<:AbstractString}=String[])
+                  deme_names::AbstractVector{<:AbstractString}=String[],
+                  sa_tol::Float64=1e-10, strict_bounds::Bool=false)
     n_nodes = length(tree.node_time)
     n_tips = length(tree.tip_label)
+    parent = zeros(Int, n_nodes)
     children = [Int[] for _ in 1:n_nodes]
-    has_parent = falses(n_nodes)
     for row in axes(tree.edge, 1)
         p = tree.edge[row, 1]
         c = tree.edge[row, 2]
         push!(children[p], c)
-        has_parent[c] = true
+        parent[c] = p
     end
-    root_ids = [i for i in 1:n_nodes if !has_parent[i] && (!isempty(children[i]) || n_nodes == 1)]
-    if isempty(root_ids)
-        root_ids = findall(!, has_parent)
-    end
-    isempty(root_ids) && throw(ArgumentError("Could not identify root in PhyloTree"))
-
-    # Descend past any degree-1 root chain so root times reflect first branching or tip
-    root_ids = [begin
-        r = r0
-        while length(children[r]) == 1
-            r = children[r][1]
-        end
-        r
-    end for r0 in root_ids]
-
-    t0f = Float64(t0)
-    min_root_t = minimum(Float64(tree.node_time[r]) for r in root_ids)
-    if root_stem && min_root_t < t0f - 1e-12
-        throw(ArgumentError("Earliest root time $min_root_t is earlier than t0=$t0f"))
-    end
-    t0_eff = root_stem ? t0f : min_root_t
-
     emit_demes = use_tip_states || !isempty(deme_names)
-    dnames_str = if !isempty(deme_names)
-        String.(deme_names)
-    elseif emit_demes
-        max_st = isempty(tree.tip_state) ? 0 : maximum(tree.tip_state)
-        ["deme$k" for k in 1:max_st]
+    tdemes = if emit_demes && !isempty(tree.tip_state)
+        max_allowed = !isempty(deme_names) ? length(deme_names) : maximum(tree.tip_state)
+        Int[(1 <= u <= length(tree.tip_state) && 1 <= tree.tip_state[u] <= max_allowed) ? Int(tree.tip_state[u]) : 0 for u in 1:n_tips]
     else
-        String[]
+        nothing
     end
-
-    function build_sub(u::Int, par_time::Float64)
-        chs = children[u]
-        # Skip any degree-1 interior singleton nodes (e.g. migration events along a branch)
-        while length(chs) == 1
-            u = chs[1]
-            chs = children[u]
-        end
-        bl = max(0.0, Float64(tree.node_time[u]) - par_time)
-        if isempty(chs)
-            if emit_demes && 1 <= u <= n_tips && u <= length(tree.tip_state)
-                st = tree.tip_state[u]
-                if 1 <= st <= length(dnames_str)
-                    return "[&&PhyloPOMP type=sample deme=$(dnames_str[st])]:$(repr(bl))"
-                end
-            end
-            return "[&&PhyloPOMP type=sample]:$(repr(bl))"
-        else
-            inner = join([build_sub(c, Float64(tree.node_time[u])) for c in chs], ",")
-            return "($inner)[&&PhyloPOMP type=node]:$(repr(bl))"
-        end
-    end
-
-    nwk = join([build_sub(r, t0_eff) * ";" for r in root_ids], "")
-    tf_val = isnothing(tf) ? maximum(Float64.(tree.node_time)) : Float64(tf)
-    return parse_mgp_newick(nwk; t0 = t0_eff, time = tf_val, deme_names = dnames_str)
+    return mgp_tree_from_arrays(
+        parent, children, tree.node_time;
+        t0 = t0, tf = tf, root_stem = root_stem,
+        tip_demes = tdemes, n_tips = n_tips,
+        sa_tol = sa_tol, strict_bounds = strict_bounds
+    )
 end
 
 """
@@ -479,6 +730,86 @@ function lbdp_exact(tree::MGPTree; λ::Real, μ::Real, ψ::Real, χ::Real, n0::U
          sum(t -> log((ψf * G(t) + χf) / H(t)), ttp; init=0.0)
 
     return (ll, nhat)
+end
+
+"""
+    lbdp_exact_loglik(tree::MGPTree; λ, μ, ψ, χ, n0::Int) -> Float64
+
+Zero-allocation exact analytical log-likelihood of `tree` under the linear
+birth-death-sampling MGP with an **explicit** integer initial population size `n0`.
+Prefer this over `lbdp_exact(...; n0=nothing)` in Bayesian inference so `n0` is never
+silently profiled to its plug-in MLE.
+"""
+function lbdp_exact_loglik(tree::MGPTree; λ::Real, μ::Real, ψ::Real, χ::Real, n0::Int)::Float64
+    λf, μf, ψf, χf = Float64(λ), Float64(μ), Float64(ψ), Float64(χ)
+    (λf > 0.0 && μf >= 0.0 && ψf >= 0.0 && χf >= 0.0 && (ψf + χf) > 0.0 && n0 >= 1) || return -Inf
+    t0 = tree.t0
+    tf = tree.tf
+    tf >= t0 || return -Inf
+
+    a = λf - μf + ψf + χf
+    b = λf - μf - ψf - χf
+    d = sqrt(b * b + 4.0 * λf * (ψf + χf))
+    d > 0.0 || return -Inf
+
+    @inline function _GH(t::Float64)
+        ω = 0.5 * d * (t - tf)
+        ch = cosh(ω)
+        sh = sinh(ω)
+        C = d * ch
+        G = (C + a * sh) / (C + b * sh)
+        g = ch + (b / d) * sh
+        H = 1.0 / (g * g)
+        return G, H
+    end
+
+    nrt = 0
+    nbr = 0
+    ntp = 0
+    nin = 0
+    sum_br = 0.0
+    sum_tp = 0.0
+    log2λ = log(2.0 * λf)
+
+    @inbounds for ev in tree.events
+        et = ev.type
+        if et == MGP_ROOT
+            nrt += 1
+        elseif et == MGP_BRANCH
+            nbr += 1
+            _, Ht = _GH(ev.tbeg)
+            (Ht > 0.0 && isfinite(Ht)) || return -Inf
+            sum_br += log2λ + log(Ht)
+        elseif et == MGP_TERMINAL_SAMPLE
+            ntp += 1
+            Gt, Ht = _GH(ev.tbeg)
+            num = ψf * Gt + χf
+            (num > 0.0 && Ht > 0.0 && isfinite(num) && isfinite(Ht)) || return -Inf
+            sum_tp += log(num / Ht)
+        elseif et == MGP_INLINE_SAMPLE
+            nin += 1
+        end
+    end
+    ntp == nbr + nrt || return -Inf
+    n0 >= nrt || return -Inf
+    if nin > 0 && ψf <= 0.0
+        return -Inf
+    end
+
+    G0, H0 = _GH(t0)
+    (H0 > 0.0 && isfinite(H0)) || return -Inf
+    if n0 > nrt && (G0 <= 0.0 || !isfinite(G0))
+        return -Inf
+    end
+
+    ll = _mgp_logbinomial(n0, nrt) +
+         _mgp_logfactorial(nrt) +
+         (n0 > nrt ? (n0 - nrt) * log(G0) : 0.0) +
+         nrt * log(H0) +
+         (nin > 0 ? nin * log(ψf) : 0.0) +
+         sum_br +
+         sum_tp
+    return isfinite(ll) ? ll : -Inf
 end
 
 """
