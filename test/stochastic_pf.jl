@@ -1779,6 +1779,39 @@ end
             @test pf_prefix_match_index(ck1, t_s2, u0_s, pv_s, 96, :exact_jump; lineage_mode=lm, guide_mode=:causal) ==
                   pf_prefix_match_index(ck2, t_s1, u0_s, pv_s, 96, :exact_jump; lineage_mode=lm, guide_mode=:causal)
         end
+
+        # General-purpose simulate_mgp_tree & mgp_exact_loglik oracle
+        t_or = parse_mgp_newick("([&&PhyloPOMP type=sample]:0.5,[&&PhyloPOMP type=sample]:0.8)[&&PhyloPOMP type=node]:0.4;"; t0=0.0, time=1.2)
+        u0_or = (S=4.0, E=1.0, I=1.0, R=0.0)
+        par_or = (β=2.5, σ=1.2, γ=0.8, ω=0.0, pop=6.0, ψ=0.0, χ=0.5)
+        ll_or = mgp_exact_loglik(seir, t_or, u0_or, par_or)
+        @test isapprox(ll_or, -2.485373284030341; atol=1e-10)
+
+        lbdp_m = make_lbdp_model()
+        t_sa = parse_mgp_newick("(([&&PhyloPOMP type=sample]:0.0,[&&PhyloPOMP type=sample]:0.6)[&&PhyloPOMP type=node]:0.5,[&&PhyloPOMP type=sample]:0.9)[&&PhyloPOMP type=node]:0.4;"; t0=0.0, time=1.6)
+        @test_throws ArgumentError mgp_exact_loglik(lbdp_m, t_sa, (I=1.0,), (λ=0.9, μ=0.4, ψ=0.25, χ=0.15))
+        ll_lbdp_me = mgp_exact_loglik(lbdp_m, t_sa, (I=1.0,), (λ=0.9, μ=0.4, ψ=0.25, χ=0.15); max_pop=25)
+        ll_lbdp_an = lbdp_exact_loglik(t_sa; λ=0.9, μ=0.4, ψ=0.25, χ=0.15, n0=1)
+        @test isapprox(ll_lbdp_me, ll_lbdp_an; atol=1e-4)
+
+        sim_seir = simulate_mgp_tree(seir, (S=79.0, E=0.0, I=1.0, R=0.0),
+                                     (β=1.6, σ=0.6, γ=0.35, ω=0.0, ψ=0.0, χ=0.20, pop=80.0), (0.0, 10.0);
+                                     min_tips=8, max_tips=25, rng=StableRNG(501))
+        @test 8 <= sim_seir.n_tips <= 25
+        @test sim_seir.tree isa PhyloTree
+        @test isfinite(run_rb_pf(seir, sim_seir.mgp, (S=79.0, E=0.0, I=1.0, R=0.0),
+                                 (β=1.6, σ=0.6, γ=0.35, ω=0.0, ψ=0.0, χ=0.20, pop=80.0);
+                                 Np=64, mode=:exact_jump, lineage_mode=:adaptive, rng=StableRNG(502)).loglik)
+
+        sim_lbdp = simulate_mgp_tree(lbdp_m, (I=1.0,), (λ=0.9, μ=0.3, ψ=0.3, χ=0.1), (0.0, 5.0);
+                                     min_tips=4, max_tips=20, rng=StableRNG(503))
+        @test isfinite(lbdp_exact_loglik(sim_lbdp.mgp; λ=0.9, μ=0.3, ψ=0.3, χ=0.1, n0=1))
+
+        rp_sim = [RhoSamplePulse(6.0, [0.0, 0.4]; destructive=false)]
+        sim_rho = simulate_mgp_tree(seir, (S=198.0, E=0.0, I=2.0, R=0.0),
+                                    (β=1.5, σ=0.6, γ=0.3, ω=0.0, ψ=0.0, χ=0.0, pop=200.0), (0.0, 6.0);
+                                    rho_pulses=rp_sim, min_tips=4, max_tips=50, rng=StableRNG(504))
+        @test sim_rho.n_tips >= 4 && isapprox(sim_rho.max_tip_time, 6.0; atol=1e-12)
     end
 
 end

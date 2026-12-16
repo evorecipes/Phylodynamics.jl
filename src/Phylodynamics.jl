@@ -277,6 +277,8 @@ export AbstractPhyloTree,
        mgp_tree_from_arrays,
        lbdp_exact,
        lbdp_exact_loglik,
+       simulate_mgp_tree,
+       mgp_exact_loglik,
        ReactionRole,
        ROLE_TRANSMISSION,
        ROLE_MIGRATION,
@@ -381,6 +383,7 @@ include("saasi.jl")
 include("mtbd_duality.jl")
 include("stochastic_pf/mgp_tree.jl")
 include("stochastic_pf/catalyst_stochastic_model.jl")
+include("stochastic_pf/mgp_simulator.jl")
 include("stochastic_pf/fsmarkov_guide.jl")
 include("stochastic_pf/sc_bridge_guide.jl")
 include("stochastic_pf/rb_guided_pf.jl")
