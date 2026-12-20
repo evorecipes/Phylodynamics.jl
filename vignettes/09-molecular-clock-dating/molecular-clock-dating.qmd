@@ -55,59 +55,65 @@ true_rate = 1.5e-3
 tip_times = sort(2015.0 .+ 5.0 .* rand(rng, n))
 
 # Simulate a heterochronous coalescent tree backward in time
-order = sortperm(tip_times; rev = true)
-node_time = copy(tip_times)
-active = Int[order[1]]
-idx = 2
-t_cur = tip_times[order[1]]
-edges = Tuple{Int,Int,Float64}[]
-next_node = n + 1
-while idx <= n || length(active) > 1
-    next_tip = idx <= n ? tip_times[order[idx]] : -Inf
-    k = length(active)
-    t_coal = k >= 2 ? (t_cur - (-log(rand(rng)) / (0.3 * k * (k - 1) / 2))) : -Inf
-    if next_tip >= t_coal
-        t_cur = next_tip; push!(active, order[idx]); idx += 1
-    else
-        t_cur = t_coal
-        i1 = rand(rng, 1:length(active)); c1 = active[i1]; deleteat!(active, i1)
-        i2 = rand(rng, 1:length(active)); c2 = active[i2]; deleteat!(active, i2)
-        p = next_node; next_node += 1
-        push!(node_time, t_cur)
-        push!(edges, (p, c1, node_time[c1] - t_cur))
-        push!(edges, (p, c2, node_time[c2] - t_cur))
-        push!(active, p)
+tr_strict, tr_relax, true_nt, true_tmrca = let order = sortperm(tip_times; rev = true),
+    node_time = copy(tip_times),
+    active = Int[order[1]],
+    idx = 2,
+    t_cur = tip_times[order[1]],
+    edges = Tuple{Int,Int,Float64}[],
+    next_node = n + 1
+
+    while idx <= n || length(active) > 1
+        next_tip = idx <= n ? tip_times[order[idx]] : -Inf
+        k = length(active)
+        t_coal = k >= 2 ? (t_cur - (-log(rand(rng)) / (0.3 * k * (k - 1) / 2))) : -Inf
+        if next_tip >= t_coal
+            t_cur = next_tip; push!(active, order[idx]); idx += 1
+        else
+            t_cur = t_coal
+            i1 = rand(rng, 1:length(active)); c1 = active[i1]; deleteat!(active, i1)
+            i2 = rand(rng, 1:length(active)); c2 = active[i2]; deleteat!(active, i2)
+            p = next_node; next_node += 1
+            push!(node_time, t_cur)
+            push!(edges, (p, c1, node_time[c1] - t_cur))
+            push!(edges, (p, c2, node_time[c2] - t_cur))
+            push!(active, p)
+        end
     end
-end
 
-# Relabel internal nodes so root = n + 1
-root_old = active[1]
-id_map = Dict{Int,Int}(i => i for i in 1:n)
-id_map[root_old] = n + 1
-nxt = n + 2
-for u in (n + 1):(next_node - 1)
-    u == root_old && continue
-    id_map[u] = nxt; nxt += 1
-end
-E = Matrix{Int}(undef, length(edges), 2)
-el_strict = Vector{Float64}(undef, length(edges))
-el_relax  = Vector{Float64}(undef, length(edges))
-true_nt = zeros(Float64, next_node - 1)
-for (old_id, new_id) in id_map
-    true_nt[new_id] = node_time[old_id]
-end
-true_tmrca = true_nt[n + 1]
+    # Relabel internal nodes so root = n + 1
+    root_old = active[1]
+    id_map = Dict{Int,Int}(i => i for i in 1:n)
+    id_map[root_old] = n + 1
+    nxt = n + 2
+    for u in (n + 1):(next_node - 1)
+        u == root_old && continue
+        id_map[u] = nxt; nxt += 1
+    end
+    E = Matrix{Int}(undef, length(edges), 2)
+    el_strict = Vector{Float64}(undef, length(edges))
+    el_relax  = Vector{Float64}(undef, length(edges))
+    true_nt = zeros(Float64, next_node - 1)
+    for (old_id, new_id) in id_map
+        true_nt[new_id] = node_time[old_id]
+    end
+    true_tmrca = true_nt[n + 1]
 
-for (e, (p, c, dt)) in enumerate(edges)
-    E[e, 1] = id_map[p]; E[e, 2] = id_map[c]
-    el_strict[e] = rand(rng, Poisson(max(1e-9, seq_len * true_rate * dt))) / seq_len
-    r_branch = rand(rng, Gamma(4.0, true_rate / 4.0))  # mean = true_rate, CV = 0.5
-    el_relax[e] = rand(rng, Poisson(max(1e-9, seq_len * r_branch * dt))) / seq_len
-end
+    for (e, (p, c, dt)) in enumerate(edges)
+        E[e, 1] = id_map[p]; E[e, 2] = id_map[c]
+        el_strict[e] = rand(rng, Poisson(max(1e-9, seq_len * true_rate * dt))) / seq_len
+        r_branch = rand(rng, Gamma(4.0, true_rate / 4.0))  # mean = true_rate, CV = 0.5
+        el_relax[e] = rand(rng, Poisson(max(1e-9, seq_len * r_branch * dt))) / seq_len
+    end
 
-labels = ["tip_$(i)" for i in 1:n]
-tr_strict = PhyloTree(E, el_strict, labels, ones(Int, n); node_time = true_nt)
-tr_relax  = PhyloTree(E, el_relax,  labels, ones(Int, n); node_time = true_nt)
+    labels = ["tip_$(i)" for i in 1:n]
+    (
+        PhyloTree(E, el_strict, labels, ones(Int, n); node_time = true_nt),
+        PhyloTree(E, el_relax,  labels, ones(Int, n); node_time = true_nt),
+        true_nt,
+        true_tmrca,
+    )
+end
 @printf("Simulated %d-tip tree: true TMRCA = %.2f, true rate = %.4e subs/site/yr\n",
         n, true_tmrca, true_rate)
 ```

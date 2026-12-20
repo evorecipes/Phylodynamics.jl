@@ -156,20 +156,23 @@ ancestral lineages are enriched in higher-infectivity stages at a given infectio
 this reduction is exact backward in time only when infectivity is a deterministic
 function of infection age (e.g., constant `beta_rel` or deterministic age-structured profiles).
 """
-function kernel_from_phasetype(spec::PhaseTypeSpec; a_max_mult::Real = 10.0)
-    spec_f = PhaseTypeSpec(spec.name, Float64.(_primal_val.(spec.alpha)),
+function kernel_from_phasetype(spec::PhaseTypeSpec{T}; a_max_mult::Real = 10.0) where {T<:Real}
+    spec_p = PhaseTypeSpec(spec.name, Float64.(_primal_val.(spec.alpha)),
                            Float64.(_primal_val.(spec.A));
                            beta_rel = Float64.(_primal_val.(spec.beta_rel)))
-    mom = ph_moments(spec_f)
-    function beta_eff(a)
-        v = vec(spec_f.alpha' * exp(spec_f.A .* Float64(a)))
+    mom_p = ph_moments(spec_p)
+    function beta_eff(a::Real)
+        S = promote_type(T, typeof(a), Float64)
+        M = S.(spec.A) .* S(a)
+        E = S === Float64 ? exp(M) : _mat_exp_generic(M)
+        v = vec(transpose(S.(spec.alpha)) * E)
         s = sum(v)
-        return s > 1e-15 ? dot(v, spec_f.beta_rel) / s : 1.0
+        return _primal_val(s) > 1e-15 ? dot(v, S.(spec.beta_rel)) / s : one(S)
     end
-    a_max = a_max_mult * mom.mean * (1.0 + sqrt(mom.cv2))
-    return InfectionAgeKernel(spec_f.name * "_PDE", mom.mean, mom.cv2,
-                              a -> ph_survival(spec_f, a), beta_eff, a_max;
-                              ph_spec = spec_f)
+    a_max = a_max_mult * mom_p.mean * (1.0 + sqrt(mom_p.cv2))
+    return InfectionAgeKernel(spec.name * "_PDE", mom_p.mean, mom_p.cv2,
+                              a -> ph_survival(spec, a), beta_eff, a_max;
+                              ph_spec = spec)
 end
 
 # Evaluate (S_surv, beta_rel) at uniform midpoints a_k = (k - 0.5) * da, k = 1..M.
@@ -190,27 +193,28 @@ function _eval_kernel_uniform_grid(kernel::InfectionAgeKernel{FS,FB,Nothing}, M:
     return S_surv, b_rel
 end
 
-function _eval_kernel_uniform_grid(kernel::InfectionAgeKernel{FS,FB,<:PhaseTypeSpec}, M::Int, da::Float64) where {FS,FB}
+function _eval_kernel_uniform_grid(kernel::InfectionAgeKernel{FS,FB,PhaseTypeSpec{T}}, M::Int, da::Float64) where {FS,FB,T<:Real}
     spec = kernel.ph_spec
     m = nstages(spec)
-    AT = Matrix{Float64}(spec.A')
-    E_half = exp(AT .* (0.5 * da))
-    E_step = exp(AT .* da)
-    v = E_half * spec.alpha
-    v_tmp = Vector{Float64}(undef, m)
-    br = spec.beta_rel
-    S_surv = Vector{Float64}(undef, M)
-    b_rel = Vector{Float64}(undef, M)
+    S = promote_type(Float64, T)
+    AT = Matrix{S}(transpose(S.(spec.A)))
+    E_half = S === Float64 ? exp(AT .* (0.5 * da)) : _mat_exp_generic(AT .* S(0.5 * da))
+    E_step = S === Float64 ? exp(AT .* da) : _mat_exp_generic(AT .* S(da))
+    v = E_half * S.(spec.alpha)
+    v_tmp = Vector{S}(undef, m)
+    br = S.(spec.beta_rel)
+    S_surv = Vector{S}(undef, M)
+    b_rel = Vector{S}(undef, M)
     @inbounds for k in 1:M
-        s = 0.0
-        bdot = 0.0
+        s = zero(S)
+        bdot = zero(S)
         for j in 1:m
             vj = v[j]
             s += vj
             bdot += vj * br[j]
         end
-        S_surv[k] = max(0.0, s)
-        b_rel[k] = s > 1e-15 ? (bdot / s) : 1.0
+        S_surv[k] = _primal_val(s) > 0.0 ? s : zero(S)
+        b_rel[k] = _primal_val(s) > 1e-15 ? (bdot / s) : one(S)
         if k < M
             mul!(v_tmp, E_step, v)
             v, v_tmp = v_tmp, v

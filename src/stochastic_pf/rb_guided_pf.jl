@@ -4259,15 +4259,20 @@ function _propagate_particle_chunk!(
 
                         sum_raw = 0.0
                         t_slice_hi = has_tv ? min(tf_int, t_cur + dt_max) : tf_int
+                        t_slice_q1 = t_cur + 0.25 * (t_slice_hi - t_cur)
                         t_slice_mid = 0.5 * (t_cur + t_slice_hi)
+                        t_slice_q3 = t_cur + 0.75 * (t_slice_hi - t_cur)
                         sum_prop = 0.0
                         for r_i in 1:n_rxns
                             rx = rxns[r_i]
                             ar = if has_tv && rx.is_time_varying
+                                # 5-point slice envelope with 1.5x margin (certified if tv_rate_bounds supplied)
                                 ar0 = eval_propensity(rx, X, pvec, t_cur)
+                                arq1 = eval_propensity(rx, X, pvec, t_slice_q1)
                                 arm = eval_propensity(rx, X, pvec, t_slice_mid)
+                                arq3 = eval_propensity(rx, X, pvec, t_slice_q3)
                                 ar1 = eval_propensity(rx, X, pvec, t_slice_hi)
-                                1.25 * max(ar0, arm, ar1)
+                                1.5 * max(ar0, arq1, arm, arq3, ar1)
                             else
                                 eval_propensity(rx, X, pvec, t_cur)
                             end
@@ -4518,6 +4523,9 @@ function _propagate_particle_chunk!(
                                 if rx.is_time_varying
                                     ar_acc = eval_propensity(rx, X, pvec, t_next)
                                     ap_acc = ar_acc * theta_vec[rk]
+                                    if ap_acc > a_prop[rk] * (1.0 + 1e-12)
+                                        @warn "Time-varying reaction propensity exceeded thinning envelope (ap_acc=$ap_acc > bound=$(a_prop[rk])); reduce dt_max for exact Lewis-Shedler thinning." maxlog = 3
+                                    end
                                     if ap_acc <= 0.0 || rand(prng) * a_prop[rk] > ap_acc
                                         accepted_jump = false
                                     end

@@ -523,12 +523,61 @@ function _simulate_ctmc_bridge!(
     return
 end
 
+function _simulate_ctmc_bridge_subdivided!(
+    counts::AbstractMatrix{Float64},
+    Rs::Vector{Matrix{Float64}},
+    dt_sub::Float64,
+    P_subs::Vector{Matrix{Float64}},
+    P_rems::Vector{Matrix{Float64}},
+    a::Int,
+    b::Int,
+    rng::AbstractRNG,
+    reverse_dir::Bool
+)
+    K = length(Rs)
+    m = size(Rs[1], 1)
+    if K == 1
+        _simulate_ctmc_bridge!(counts, Rs[1], dt_sub, a, b, rng, reverse_dir)
+        return
+    end
+    if P_rems[1][b, a] <= 1e-300
+        if a != b
+            if reverse_dir
+                counts[b, a] += 1.0
+            else
+                counts[a, b] += 1.0
+            end
+        end
+        return
+    end
+    w = zeros(Float64, m)
+    cur = a
+    for r in 1:(K - 1)
+        P_r = P_subs[r]
+        P_rem = P_rems[r + 1]
+        @inbounds for s in 1:m
+            w[s] = max(0.0, P_r[s, cur] * P_rem[b, s])
+        end
+        nxt = _sample_categorical(rng, w)
+        _simulate_ctmc_bridge!(counts, Rs[r], dt_sub, cur, nxt, rng, reverse_dir)
+        cur = nxt
+    end
+    _simulate_ctmc_bridge!(counts, Rs[K], dt_sub, cur, b, rng, reverse_dir)
+    return
+end
+
 """
-    stochastic_map_jumps(bdt_ace::DatedTree, tfgy::TFGY; n_maps=50, rng=StableRNG(42), direction=:backward, min_y=1e-6)
+    stochastic_map_jumps(bdt_ace::DatedTree, tfgy::TFGY; n_maps=50, rng=StableRNG(42),
+                         direction=:backward, min_y=1e-6, n_sub=:auto)
 
 Perform continuous-time stochastic mapping across a dated tree using exact endpoint-conditioned
 CTMC uniformisation (Hobolth & Stone 2009) along every branch, jointly sampling ancestral node
 states from the coalescent-conditioned posterior `bdt_ace.edge_joints`.
+
+When `n_sub = :auto` (default) and `tfgy` is time-varying, uses the exact same piecewise-constant
+branch subdivision (`K <= 16`) as [`expected_branch_jumps`](@ref) with Chapman–Kolmogorov
+intermediate endpoint sampling, ensuring exact expectation parity between expected jumps and
+stochastic maps.
 
 Returns a `NamedTuple` with `mean`, `q025`, `q975`, `sd`, `total_mean`, `total_q025`,
 `total_q975`, and `maps`.
@@ -539,7 +588,8 @@ function stochastic_map_jumps(
     n_maps::Int = 50,
     rng::AbstractRNG = StableRNG(42),
     direction::Symbol = :backward,
-    min_y::Float64 = 1e-6
+    min_y::Float64 = 1e-6,
+    n_sub::Union{Int, Symbol} = :auto
 )
     m = bdt_ace.m
     ntot = bdt_ace.n + bdt_ace.Nnode
@@ -547,6 +597,10 @@ function stochastic_map_jumps(
     root = bdt_ace.n + 1
     has_joints = length(bdt_ace.edge_joints) == nedges
     reverse_dir = (direction === :backward)
+    is_const = _tfgy_is_constant(tfgy)
+    hres = max(1, length(tfgy.times) - 1)
+    treeT = max(abs(tfgy.times[1] - tfgy.times[end]), 1e-9)
+    dh_ref = treeT / max(hres, 1)
 
     child_to_edge = zeros(Int, ntot)
     for e in 1:nedges
@@ -569,15 +623,47 @@ function stochastic_map_jumps(
     end
 
     cond_child = Vector{Matrix{Float64}}(undef, nedges)
-    edge_R = Vector{Matrix{Float64}}(undef, nedges)
-    edge_dt = Vector{Float64}(undef, nedges)
+    edge_Rs = Vector{Vector{Matrix{Float64}}}(undef, nedges)
+    edge_dt_sub = Vector{Float64}(undef, nedges)
+    edge_P_subs = Vector{Vector{Matrix{Float64}}}(undef, nedges)
+    edge_P_rems = Vector{Vector{Matrix{Float64}}}(undef, nedges)
     for e in 1:nedges
         p = bdt_ace.tree.edge[e, 1]
         c = bdt_ace.tree.edge[e, 2]
         hp = bdt_ace.heights[p]
         hc = bdt_ace.heights[c]
-        edge_dt[e] = max(0.0, hp - hc)
-        edge_R[e] = _branch_ctmc_generator(tfgy, hc, hp; direction=direction, min_y=min_y)
+        dt = max(0.0, hp - hc)
+        K = if n_sub isa Int
+            max(1, n_sub)
+        elseif is_const || dt <= 0.0
+            1
+        else
+            clamp(ceil(Int, dt / max(dh_ref, 1e-6)), 1, 16)
+        end
+        dt_sub = dt / K
+        edge_dt_sub[e] = dt_sub
+        Rs = Vector{Matrix{Float64}}(undef, K)
+        if K == 1
+            Rs[1] = _branch_ctmc_generator_at_height(tfgy, 0.5 * (hc + hp); direction=direction, min_y=min_y)
+            edge_Rs[e] = Rs
+            edge_P_subs[e] = Matrix{Float64}[]
+            edge_P_rems[e] = Matrix{Float64}[]
+        else
+            P_subs = Vector{Matrix{Float64}}(undef, K)
+            for r in 1:K
+                h_mid = reverse_dir ? (hc + (r - 0.5) * dt_sub) : (hp - (r - 0.5) * dt_sub)
+                Rs[r] = _branch_ctmc_generator_at_height(tfgy, h_mid; direction=direction, min_y=min_y)
+                P_subs[r] = exp(Rs[r] .* dt_sub)
+            end
+            P_rems = Vector{Matrix{Float64}}(undef, K)
+            P_rems[K] = P_subs[K]
+            for r in (K - 1):-1:1
+                P_rems[r] = P_rems[r + 1] * P_subs[r]
+            end
+            edge_Rs[e] = Rs
+            edge_P_subs[e] = P_subs
+            edge_P_rems[e] = P_rems
+        end
         joint_pc = (has_joints && size(bdt_ace.edge_joints[e]) == (m, m)) ?
             bdt_ace.edge_joints[e] :
             (bdt_ace.acestates[:, p] * transpose(bdt_ace.acestates[:, c]))
@@ -615,9 +701,9 @@ function stochastic_map_jumps(
             b = _sample_categorical(rng, view(cond_child[e], a, :))
             node_state[c] = b
             if reverse_dir
-                _simulate_ctmc_bridge!(counts_k, edge_R[e], edge_dt[e], b, a, rng, true)
+                _simulate_ctmc_bridge_subdivided!(counts_k, edge_Rs[e], edge_dt_sub[e], edge_P_subs[e], edge_P_rems[e], b, a, rng, true)
             else
-                _simulate_ctmc_bridge!(counts_k, edge_R[e], edge_dt[e], a, b, rng, false)
+                _simulate_ctmc_bridge_subdivided!(counts_k, edge_Rs[e], edge_dt_sub[e], edge_P_subs[e], edge_P_rems[e], a, b, rng, false)
             end
         end
         total_per_map[k] = sum(counts_k)

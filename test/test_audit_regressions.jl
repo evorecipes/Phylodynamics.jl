@@ -111,4 +111,50 @@
         g_r1 = ForwardDiff.derivative(x -> sc_mgp_surrogate_loglik_ad(lbdp, t_one, [x], (λ = 0.0, μ = 0.0, ψ = 0.0, χ = 0.0); include_sampling = true, rho_pulses = rp1), 3.0)
         @test isfinite(ll_r1) && isfinite(g_r1)
     end
+
+    # M9: Dual-preserving kernel_from_phasetype through solve_infection_age_tfgy
+    @testset "M9: Dual-preserving kernel_from_phasetype" begin
+        f_pt(r_val) = begin
+            T = typeof(r_val)
+            spec = PhaseTypeSpec("PT2", T[1.0, 0.0], T[-r_val r_val; zero(T) -T(1.0)]; beta_rel = T[0.5, 1.5])
+            kern = kernel_from_phasetype(spec)
+            tfgy = solve_infection_age_tfgy(kern, T(1.8), T(1000.0), T(5.0), (0.0, 3.0); h = 0.1, n_age_bins = 2, res = 20)
+            return sum(tfgy.Ys[1])
+        end
+        g_ad = ForwardDiff.derivative(f_pt, 1.2)
+        g_fd = (f_pt(1.2 + 1e-5) - f_pt(1.2 - 1e-5)) / 2e-5
+        @test isfinite(g_ad) && abs(g_ad) > 1e-4
+        @test isapprox(g_ad, g_fd; rtol = 1e-4, atol = 1e-4)
+    end
+
+    # M11: Subdivided stochastic_map_jumps matches subdivided expected_branch_jumps on time-varying TFGY
+    @testset "M11: Subdivided stochastic_map_jumps expectation parity" begin
+        edge = [3 1; 3 2]
+        el = [4.0, 4.0]
+        pt = PhyloTree(edge, el, ["t1", "t2"], [1, 2]; node_time = [4.0, 4.0, 0.0], nnode = 1)
+        bdt = DatedTree(pt; sampleTimes = [4.0, 4.0], demes = ["D1", "D2"])
+        ts = collect(range(4.0, 0.0; length = 21))
+        Fs = [[10.0 0.0; 0.0 10.0] for _ in ts]
+        Gs = [[0.0 0.2 + 2.5 * (t / 4.0); 2.5 * (1.0 - t / 4.0) + 0.2 0.0] for t in ts]
+        Ys = [[10.0, 10.0] for _ in ts]
+        tfgy_tv = TFGY(ts, Fs, Gs, Ys, [[0.0, 0.0] for _ in ts], ["D1", "D2"])
+        bdt_ace = ace(bdt, tfgy_tv; likelihood = :SC)
+        J_exp = expected_branch_jumps(bdt_ace, tfgy_tv; direction = :backward, n_sub = 8)
+        sm = stochastic_map_jumps(bdt_ace, tfgy_tv; n_maps = 400, rng = StableRNG(2026), direction = :backward, n_sub = 8)
+        @test isapprox(sm.mean[1, 2], J_exp[1, 2]; atol = 0.12)
+        @test isapprox(sm.mean[2, 1], J_exp[2, 1]; atol = 0.12)
+    end
+
+    # M12: ModelFGY(::ReactionSystem) rejects :demographic reactions altering infected demes (e.g. 0 --> I)
+    @testset "M12: Catalyst ModelFGY stoichiometric conservation guard" begin
+        rn_bad = @reaction_network BadImm begin
+            α, 0 --> I
+            β / N, S + I --> 2I
+            γ, I --> R
+        end
+        t = Catalyst.default_t()
+        @species S(t) I(t) R(t)
+        @parameters α β γ N
+        @test_throws ArgumentError ModelFGY(rn_bad, [I], [S => 100.0, I => 5.0, R => 0.0], (0.0, 5.0), [α => 0.5, β => 1.0, γ => 0.3, N => 105.0])
+    end
 end

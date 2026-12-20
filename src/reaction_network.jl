@@ -392,6 +392,22 @@ function ModelFGY(
 
     # Build exact symbolic net ODE right-hand sides for each non-deme variable from netstoichmat(rs)
     net_stoich = Catalyst.netstoichmat(rs)
+    # Validate infected-deme stoichiometric conservation: every reaction classified as :demographic
+    # must have zero net stoichiometry on all infected deme species so that the coalescent ODE
+    # dY_j/dt = ∑_i F_{ij} + ∑_i G_{ij} - ∑_i G_{ji} - D_j matches the ReactionSystem exactly.
+    for (r_idx, sp) in enumerate(specs)
+        sp.role === :demographic || continue
+        for d_name in demes
+            sp_i = findfirst(==(d_name), all_sp_names)
+            if sp_i !== nothing && !iszero(net_stoich[sp_i, r_idx])
+                throw(ArgumentError(
+                    "Reaction $(sp.rx) was classified as :demographic but alters infected deme '$d_name' " *
+                    "(net stoichiometry $(net_stoich[sp_i, r_idx])), breaking dY/dt = F + G - G' - D conservation. " *
+                    "Represent infected inflows as transmission/migration from a reservoir deme."
+                ))
+            end
+        end
+    end
     rxs = Catalyst.reactions(rs)
     rate_laws = [Num(Catalyst.oderatelaw(rx; combinatoric_ratelaw=comb)) for rx in rxs]
     nondemerxn = CoalescentReaction[]
