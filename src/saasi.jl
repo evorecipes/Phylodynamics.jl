@@ -568,7 +568,11 @@ function saasi_loglik(
     reltol::Float64 = 1e-11,
     abstol::Float64 = 1e-13
 ) where {T1<:Real, T2<:Real, T3<:Real, T4<:Real}
-    T = promote_type(Float64, T1, T2, T3, T4)
+    T = promote_type(
+        Float64, T1, T2, T3, T4,
+        root_prior === nothing ? Float64 : eltype(root_prior),
+        rho === nothing ? Float64 : eltype(rho)
+    )
     m = length(lambda)
     _validate_saasi_Q(Q, m)
     st = tree isa PhyloTree ? _build_saasi_tree(tree, m) : _build_saasi_tree(tree)

@@ -369,9 +369,11 @@ function ModelFGY(
         f_raw = Symbolics.build_function(rl, spcs, ps, t_var; expression=Val{false})
         rate_closure = let f = f_raw, pos = sp_pos_in_u, psyms = p_name_syms
             function (u, par_nt, t)
-                u_sp = [max(0.0, Float64(u[idx])) for idx in pos]
-                p_sp = [Float64(getproperty(par_nt, psym)) for psym in psyms]
-                return max(0.0, Float64(f(u_sp, p_sp, t)))
+                zu = zero(eltype(u))
+                u_sp = [_primal_val(u[idx]) > 0.0 ? u[idx] : zu for idx in pos]
+                p_sp = [getproperty(par_nt, psym) for psym in psyms]
+                val = f(u_sp, p_sp, t)
+                return _primal_val(val) > 0.0 ? val : zero(val)
             end
         end
         if sp.role === :transmission
@@ -403,9 +405,10 @@ function ModelFGY(
         f_nd = Symbolics.build_function(rhs_sym, spcs, ps, t_var; expression=Val{false})
         nd_closure = let f = f_nd, pos = sp_pos_in_u, psyms = p_name_syms
             function (u, par_nt, t)
-                u_sp = [max(0.0, Float64(u[idx])) for idx in pos]
-                p_sp = [Float64(getproperty(par_nt, psym)) for psym in psyms]
-                return Float64(f(u_sp, p_sp, t))
+                zu = zero(eltype(u))
+                u_sp = [_primal_val(u[idx]) > 0.0 ? u[idx] : zu for idx in pos]
+                p_sp = [getproperty(par_nt, psym) for psym in psyms]
+                return f(u_sp, p_sp, t)
             end
         end
         push!(nondemerxn, CoalescentReaction(nd_name, RXN_DYNVAR, :mtk_ode; rate_fn=nd_closure))

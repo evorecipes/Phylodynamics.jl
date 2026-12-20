@@ -42,12 +42,16 @@ struct MGPEvent
 end
 
 """
-    MGPTree
+    MGPTree <: AbstractTimeTree
 
 Chronologically ordered event sequence representing a (possibly multi-root,
 possibly sampled-ancestor) genealogy on `[t0, tf]`.
+
+Subtypes `PhyloInterfaces.AbstractTimeTree` and supports round-trip conversion
+to `PhyloTree` (and `PhyloInference.TimeTree`) via `PhyloTree(::MGPTree)` /
+`TimeTree(::MGPTree)`.
 """
-struct MGPTree
+struct MGPTree <: AbstractTimeTree
     t0::Float64
     tf::Float64
     events::Vector{MGPEvent}
@@ -57,6 +61,24 @@ struct MGPTree
     n_terminal::Int
     n_lineages::Int
     max_slots::Int
+    tip_labels::Vector{String}
+end
+
+function MGPTree(
+    t0::Float64,
+    tf::Float64,
+    events::Vector{MGPEvent},
+    n_roots::Int,
+    n_branches::Int,
+    n_inline::Int,
+    n_terminal::Int,
+    n_lineages::Int,
+    max_slots::Int,
+)
+    return MGPTree(
+        t0, tf, events, n_roots, n_branches, n_inline, n_terminal, n_lineages, max_slots,
+        String["tip_$i" for i in 1:n_terminal],
+    )
 end
 
 mutable struct _MGPRawNode
@@ -900,7 +922,7 @@ function inject_epoch_events(tree::MGPTree, times::AbstractVector{<:Real}; tol::
     return MGPTree(
         tree.t0, tree.tf, new_events,
         tree.n_roots, tree.n_branches, tree.n_inline, tree.n_terminal,
-        tree.n_lineages, tree.max_slots,
+        tree.n_lineages, tree.max_slots, copy(tree.tip_labels),
     )
 end
 
@@ -938,6 +960,163 @@ function shift_tree_t0(tree::MGPTree, new_t0::Real)
     return MGPTree(
         t0_new, tree.tf, new_evs,
         tree.n_roots, tree.n_branches, tree.n_inline, tree.n_terminal,
-        tree.n_lineages, tree.max_slots,
+        tree.n_lineages, tree.max_slots, copy(tree.tip_labels),
     )
+end
+
+"""
+    PhyloTree(mgp::MGPTree; default_state::Int = 1) -> PhyloTree
+
+Convert a single-root [`MGPTree`](@ref) back into an APE-indexed [`PhyloTree`](@ref)
+(tips `1:nt`, root `nt + 1`, internal nodes `(nt + 2):(nt + ninternal)`), preserving
+forward calendar times `node_time`, tip deme hints (`tip_state`), and `tip_labels`.
+Zero-length inline sampled ancestors (`MGP_INLINE_SAMPLE`) are represented as
+zero-length tips attached to their parent branching node.
+"""
+function PhyloTree(mgp::MGPTree; default_state::Int = 1)
+    mgp.n_roots == 1 || throw(ArgumentError("PhyloTree(::MGPTree) requires a single-root genealogy (got n_roots = $(mgp.n_roots))"))
+    # Map each emitted lineage ID to the APE node index of its parent event
+    term_evs = Int[]
+    inline_evs = Int[]
+    branch_evs = Int[]
+    root_lin = 0
+    for (i, ev) in enumerate(mgp.events)
+        if ev.type == MGP_ROOT
+            if !isempty(ev.chillins)
+                root_lin = ev.chillins[1]
+            end
+        elseif ev.type == MGP_BRANCH
+            push!(branch_evs, i)
+        elseif ev.type == MGP_TERMINAL_SAMPLE
+            push!(term_evs, i)
+        elseif ev.type == MGP_INLINE_SAMPLE
+            push!(inline_evs, i)
+        end
+    end
+    nt = length(term_evs) + length(inline_evs)
+    ni = length(branch_evs) + length(inline_evs)
+    nt >= 1 || throw(ArgumentError("MGPTree has no sampled tips"))
+
+    # Identify which event consumes `root_lin` so it gets APE root index `nt + 1`
+    root_ev_idx = 0
+    for i in branch_evs
+        if mgp.events[i].parlin == root_lin
+            root_ev_idx = i
+            break
+        end
+    end
+    if root_ev_idx == 0
+        for i in inline_evs
+            if mgp.events[i].parlin == root_lin
+                root_ev_idx = i
+                break
+            end
+        end
+    end
+
+    # Assign APE node IDs: tips 1:nt, root nt+1, remaining internals (nt+2):(nt+ni)
+    ev_to_tip = Dict{Int, Int}()
+    ev_to_int = Dict{Int, Int}()
+    tip_lbls = Vector{String}(undef, nt)
+    tip_st = Vector{Int}(undef, nt)
+    ntot = nt + ni
+    ntimes = Vector{Float64}(undef, ntot)
+
+    tip_k = 0
+    for (j, ei) in enumerate(term_evs)
+        tip_k += 1
+        ev = mgp.events[ei]
+        ev_to_tip[ei] = tip_k
+        tip_lbls[tip_k] = j <= length(mgp.tip_labels) ? mgp.tip_labels[j] : "tip_$tip_k"
+        tip_st[tip_k] = ev.deme_hint > 0 ? ev.deme_hint : default_state
+        ntimes[tip_k] = ev.tbeg
+    end
+    for (j, ei) in enumerate(inline_evs)
+        tip_k += 1
+        ev = mgp.events[ei]
+        ev_to_tip[ei] = tip_k
+        tip_lbls[tip_k] = "sa_$j"
+        tip_st[tip_k] = ev.deme_hint > 0 ? ev.deme_hint : default_state
+        ntimes[tip_k] = ev.tbeg
+    end
+
+    if ni == 0
+        # Degenerate 1-tip tree
+        return PhyloTree(zeros(Int, 0, 2), Float64[], tip_lbls, tip_st; node_time = ntimes, nnode = 0)
+    end
+
+    next_int = nt + 1
+    if root_ev_idx > 0
+        ev_to_int[root_ev_idx] = next_int
+        ntimes[next_int] = mgp.events[root_ev_idx].tbeg
+        next_int += 1
+    end
+    for ei in branch_evs
+        haskey(ev_to_int, ei) && continue
+        ev_to_int[ei] = next_int
+        ntimes[next_int] = mgp.events[ei].tbeg
+        next_int += 1
+    end
+    for ei in inline_evs
+        haskey(ev_to_int, ei) && continue
+        ev_to_int[ei] = next_int
+        ntimes[next_int] = mgp.events[ei].tbeg
+        next_int += 1
+    end
+
+    # Track producer APE node for each active lineage ID
+    lin_parent = Dict{Int, Int}()
+    edges_p = Int[]
+    edges_c = Int[]
+    elens = Float64[]
+    sizehint!(edges_p, ntot - 1)
+    sizehint!(edges_c, ntot - 1)
+    sizehint!(elens, ntot - 1)
+
+    for (ei, ev) in enumerate(mgp.events)
+        if ev.type == MGP_BRANCH
+            u = ev_to_int[ei]
+            p = get(lin_parent, ev.parlin, 0)
+            if p > 0
+                push!(edges_p, p)
+                push!(edges_c, u)
+                push!(elens, max(0.0, ntimes[u] - ntimes[p]))
+            end
+            for ch in ev.chillins
+                lin_parent[ch] = u
+            end
+        elseif ev.type == MGP_INLINE_SAMPLE
+            u = ev_to_int[ei]
+            p = get(lin_parent, ev.parlin, 0)
+            if p > 0
+                push!(edges_p, p)
+                push!(edges_c, u)
+                push!(elens, max(0.0, ntimes[u] - ntimes[p]))
+            end
+            # Attach zero-length sampled-ancestor tip
+            t_id = ev_to_tip[ei]
+            push!(edges_p, u)
+            push!(edges_c, t_id)
+            push!(elens, 0.0)
+            for ch in ev.chillins
+                lin_parent[ch] = u
+            end
+        elseif ev.type == MGP_TERMINAL_SAMPLE
+            t_id = ev_to_tip[ei]
+            p = get(lin_parent, ev.parlin, 0)
+            if p > 0
+                push!(edges_p, p)
+                push!(edges_c, t_id)
+                push!(elens, max(0.0, ntimes[t_id] - ntimes[p]))
+            end
+        end
+    end
+
+    ne = length(edges_p)
+    edge = Matrix{Int}(undef, ne, 2)
+    @inbounds for e in 1:ne
+        edge[e, 1] = edges_p[e]
+        edge[e, 2] = edges_c[e]
+    end
+    return PhyloTree(edge, elens, tip_lbls, tip_st; node_time = ntimes, nnode = ni)
 end

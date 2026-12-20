@@ -1480,3 +1480,737 @@ function sc_mgp_laplace_fit(
     )
 end
 
+# ---------------------------------------------------------------------------
+# ForwardDiff.Dual-Generic Differentiable SC-MGP Surrogate (for Stage-1 HMC)
+# ---------------------------------------------------------------------------
+
+@inline function _det_rhs_ad!(
+    du::Vector{T},
+    u::AbstractVector{T},
+    model::StochasticPhyloModel,
+    pvec::AbstractVector{T},
+    t::T,
+) where {T<:Real}
+    fill!(du, zero(T))
+    @inbounds for rx in model.reactions
+        a = eval_propensity(rx, u, pvec, t)
+        if _primal_val(a) > 0.0
+            for (si, st) in rx.nz_stoich
+                du[si] += T(st) * a
+            end
+        end
+    end
+    inf_idx = model.infected_idx
+    χ_idx = model.χ_param_idx
+    dest_idx = model.destruct_target_idx
+    @inbounds for k in 1:model.n_demes
+        ci = χ_idx[k]
+        if ci > 0 && _primal_val(pvec[ci]) > 0.0
+            sp_i = inf_idx[k]
+            uk = _primal_val(u[sp_i]) > 0.0 ? u[sp_i] : zero(T)
+            rem = pvec[ci] * uk
+            du[sp_i] -= rem
+            di = dest_idx[k]
+            if di > 0
+                du[di] += rem
+            end
+        end
+    end
+    return nothing
+end
+
+@inline function _tot_samp_ad(u::AbstractVector{T}, model::StochasticPhyloModel, pvec::AbstractVector{T})::T where {T<:Real}
+    s = zero(T)
+    inf_idx = model.infected_idx
+    ψ_idx = model.ψ_param_idx
+    χ_idx = model.χ_param_idx
+    @inbounds for k in 1:model.n_demes
+        rk = (ψ_idx[k] > 0 ? pvec[ψ_idx[k]] : zero(T)) + (χ_idx[k] > 0 ? pvec[χ_idx[k]] : zero(T))
+        if _primal_val(rk) > 0.0
+            xk = u[inf_idx[k]]
+            if _primal_val(xk) > 0.0
+                s += rk * xk
+            end
+        end
+    end
+    return s
+end
+
+@inline function _exp_col_gen_ad!(M_out::Matrix{T}, R::Matrix{T}, dt::T, m::Int, T1::Matrix{T}, T2::Matrix{T}) where {T<:Real}
+    if m == 2
+        @inbounds begin
+            r12 = _primal_val(R[1, 2]) > 0.0 ? R[1, 2] : zero(T)
+            r21 = _primal_val(R[2, 1]) > 0.0 ? R[2, 1] : zero(T)
+            lam = r12 + r21
+            if _primal_val(lam * dt) <= 1e-15
+                M_out[1, 1] = one(T); M_out[1, 2] = zero(T)
+                M_out[2, 1] = zero(T); M_out[2, 2] = one(T)
+            else
+                inv_lam = one(T) / lam
+                π1 = r12 * inv_lam
+                π2 = r21 * inv_lam
+                e = exp(-lam * dt)
+                om = one(T) - e
+                M_out[1, 1] = π1 + π2 * e
+                M_out[2, 1] = π2 * om
+                M_out[1, 2] = π1 * om
+                M_out[2, 2] = π2 + π1 * e
+            end
+        end
+        return nothing
+    end
+    max_diag = 0.0
+    @inbounds for l in 1:m
+        d = _primal_val(-R[l, l] * dt)
+        d > max_diag && (max_diag = d)
+    end
+    if max_diag <= 1e-15
+        @inbounds for j in 1:m, i in 1:m
+            M_out[i, j] = (i == j) ? one(T) : zero(T)
+        end
+        return nothing
+    end
+    s = 0
+    scale = 1.0
+    while max_diag * scale > 0.25 && s < 24
+        s += 1
+        scale *= 0.5
+    end
+    dt_s = dt * T(scale)
+    @inbounds for j in 1:m, i in 1:m
+        T1[i, j] = dt_s * R[i, j]
+    end
+    @inbounds for j in 1:m, i in 1:m
+        M_out[i, j] = (i == j ? one(T) : zero(T)) + T(0.25) * T1[i, j]
+    end
+    mul!(T2, T1, M_out)
+    @inbounds for j in 1:m, i in 1:m
+        M_out[i, j] = (i == j ? one(T) : zero(T)) + T(1.0 / 3.0) * T2[i, j]
+    end
+    mul!(T2, T1, M_out)
+    @inbounds for j in 1:m, i in 1:m
+        M_out[i, j] = (i == j ? one(T) : zero(T)) + T(0.5) * T2[i, j]
+    end
+    mul!(T2, T1, M_out)
+    @inbounds for j in 1:m, i in 1:m
+        M_out[i, j] = (i == j ? one(T) : zero(T)) + T2[i, j]
+    end
+    for _ in 1:s
+        mul!(T2, M_out, M_out)
+        copyto!(M_out, T2)
+    end
+    @inbounds for j in 1:m
+        cs = zero(T)
+        for i in 1:m
+            v = _primal_val(M_out[i, j]) > 0.0 ? M_out[i, j] : zero(T)
+            M_out[i, j] = v
+            cs += v
+        end
+        if _primal_val(cs) > 0.0
+            inv_cs = one(T) / cs
+            for i in 1:m
+                M_out[i, j] *= inv_cs
+            end
+        end
+    end
+    return nothing
+end
+
+"""
+    sc_mgp_surrogate_loglik_ad(model::StochasticPhyloModel, tree::MGPTree, u0, params;
+                               t0_override=nothing, event_tbeg=nothing, event_tend=nothing,
+                               include_sampling=true, n_grid=129, finite_sample_F=true,
+                               min_y=1e-6, skyline=nothing, rho_pulses=nothing,
+                               case_data=nothing) -> T
+
+`ForwardDiff.Dual`-generic deterministic Volz structured-coalescent MGP surrogate
+log-likelihood. Accepts `ForwardDiff.Dual` numbers in `u0`, `params`, `t0_override`,
+and optionally `event_tbeg` / `event_tend` (for reversible Stage-1 HMC over both
+epidemiological parameters and tree node heights).
+"""
+function sc_mgp_surrogate_loglik_ad(
+    model::StochasticPhyloModel,
+    tree::MGPTree,
+    u0,
+    params;
+    t0_override::Union{Nothing, Real}=nothing,
+    event_tbeg::Union{Nothing, AbstractVector{<:Real}}=nothing,
+    event_tend::Union{Nothing, AbstractVector{<:Real}}=nothing,
+    include_sampling::Bool=true,
+    n_grid::Int=129,
+    finite_sample_F::Bool=true,
+    min_y::Float64=1e-6,
+    skyline::Union{Nothing, SkylineSchedule}=nothing,
+    rho_pulses::Union{Nothing, Vector{RhoSamplePulse}}=nothing,
+    case_data::Union{Nothing, CaseCountData}=nothing,
+)
+    u0_raw = u0 isa AbstractVector ? collect(u0) : pack_state(model, u0)
+    pv_raw = params isa AbstractVector ? collect(params) : pack_params(model, params)
+    T = promote_type(
+        Float64, eltype(u0_raw), eltype(pv_raw),
+        t0_override === nothing ? Float64 : typeof(t0_override),
+        event_tbeg === nothing ? Float64 : eltype(event_tbeg),
+        event_tend === nothing ? Float64 : eltype(event_tend),
+    )
+    if T === Float64 && t0_override === nothing && event_tbeg === nothing && event_tend === nothing
+        return sc_mgp_surrogate_loglik(
+            model, tree, Float64.(u0_raw), Float64.(pv_raw);
+            include_sampling=include_sampling, n_grid=n_grid,
+            finite_sample_F=finite_sample_F, min_y=min_y,
+            skyline=skyline, rho_pulses=rho_pulses, case_data=case_data,
+        )
+    end
+    u0_t = Vector{T}(u0_raw)
+    pv_t = Vector{T}(pv_raw)
+    t0_t = t0_override === nothing ? T(tree.t0) : T(t0_override)
+    tf_t = T(tree.tf)
+    (_primal_val(tf_t) >= _primal_val(t0_t)) || return T(-Inf)
+
+    n_sp = model.n_species
+    m = model.n_demes
+    ng = max(3, n_grid)
+    dt_grid = ng > 1 && _primal_val(tf_t - t0_t) > 0.0 ? (tf_t - t0_t) / T(ng - 1) : zero(T)
+    t_grid = Vector{T}(undef, ng)
+    @inbounds for j in 1:ng
+        t_grid[j] = t0_t + T(j - 1) * dt_grid
+    end
+    X_ref = Matrix{T}(undef, n_sp, ng)
+    @inbounds for i in 1:n_sp
+        isfinite(_primal_val(u0_t[i])) || return T(-Inf)
+        X_ref[i, 1] = _primal_val(u0_t[i]) > 0.0 ? u0_t[i] : zero(T)
+    end
+
+    # Forward RK4 demographic ODE
+    Λ_samp = zero(T)
+    k1x = zeros(T, n_sp); k2x = zeros(T, n_sp); k3x = zeros(T, n_sp); k4x = zeros(T, n_sp)
+    ut = zeros(T, n_sp); um = zeros(T, n_sp)
+    if _primal_val(dt_grid) > 0.0
+        pv_primal = Float64[_primal_val(x) for x in pv_t]
+        u0_primal = Float64[_primal_val(x) for x in u0_t]
+        max_rate = 0.0
+        tot_u0 = sum(max(0.0, x) for x in u0_primal)
+        for rx in model.reactions
+            r = if !rx.has_custom_rate
+                rv = rx.rate_param_idx > 0 ? abs(pv_primal[rx.rate_param_idx] * rx.rate_scale) : abs(rx.rate_scale)
+                if rx.div_pop
+                    pop_val = rx.pop_param_idx > 0 ? pv_primal[rx.pop_param_idx] : max(1.0, tot_u0)
+                    pop_val > 0.0 && (rv /= pop_val)
+                end
+                rv
+            else
+                abs(_eval_custom_rate_f64(rx, u0_primal, pv_primal, 0.5 * (_primal_val(t0_t) + _primal_val(tf_t))))
+            end
+            if !rx.only_use_rate && (length(rx.reactant_idx) >= 2 || any(>(1), rx.reactant_stoich))
+                max_u = 1.0
+                for ri in rx.reactant_idx
+                    u0_primal[ri] > max_u && (max_u = u0_primal[ri])
+                end
+                r *= max_u
+            end
+            r > max_rate && (max_rate = r)
+        end
+        for k in 1:m
+            ψk = model.ψ_param_idx[k] > 0 ? pv_primal[model.ψ_param_idx[k]] : 0.0
+            χk = model.χ_param_idx[k] > 0 ? pv_primal[model.χ_param_idx[k]] : 0.0
+            (ψk + χk) > max_rate && (max_rate = ψk + χk)
+        end
+        isfinite(max_rate) || return T(-Inf)
+        for j in 1:(ng - 1)
+            ta = t_grid[j]; tb = t_grid[j + 1]
+            for i in 1:n_sp; ut[i] = X_ref[i, j]; end
+            seg_dt = tb - ta
+            raw_sub = max_rate * _primal_val(seg_dt) / 0.30
+            n_sub_seg = (!isfinite(raw_sub) || raw_sub >= 32.0) ? 32 : max(1, ceil(Int, raw_sub))
+            h = seg_dt / T(n_sub_seg)
+            h6 = h / T(6.0)
+            for s_i in 1:n_sub_seg
+                ts0 = ta + T(s_i - 1) * h
+                tsm = ts0 + T(0.5) * h
+                ts1 = ts0 + h
+                pv_seg = isnothing(skyline) ? pv_t : Vector{T}(skyline_params_at(skyline, _primal_val(tsm)))
+                s1 = _tot_samp_ad(ut, model, pv_seg)
+                _det_rhs_ad!(k1x, ut, model, pv_seg, ts0)
+                for i in 1:n_sp; v = ut[i] + T(0.5) * h * k1x[i]; um[i] = _primal_val(v) > 0.0 ? v : zero(T); end
+                s2 = _tot_samp_ad(um, model, pv_seg)
+                _det_rhs_ad!(k2x, um, model, pv_seg, tsm)
+                for i in 1:n_sp; v = ut[i] + T(0.5) * h * k2x[i]; um[i] = _primal_val(v) > 0.0 ? v : zero(T); end
+                s3 = _tot_samp_ad(um, model, pv_seg)
+                _det_rhs_ad!(k3x, um, model, pv_seg, tsm)
+                for i in 1:n_sp; v = ut[i] + h * k3x[i]; um[i] = _primal_val(v) > 0.0 ? v : zero(T); end
+                s4 = _tot_samp_ad(um, model, pv_seg)
+                _det_rhs_ad!(k4x, um, model, pv_seg, ts1)
+                for i in 1:n_sp
+                    v = ut[i] + h6 * (k1x[i] + T(2.0) * k2x[i] + T(2.0) * k3x[i] + k4x[i])
+                    (isfinite(_primal_val(v)) && _primal_val(v) < 1e100) || return T(-Inf)
+                    ut[i] = _primal_val(v) > 0.0 ? v : zero(T)
+                end
+                Λ_samp += h6 * (s1 + T(2.0) * s2 + T(2.0) * s3 + s4)
+                (isfinite(_primal_val(Λ_samp)) && _primal_val(Λ_samp) < 1e100) || return T(-Inf)
+            end
+            for i in 1:n_sp; X_ref[i, j + 1] = ut[i]; end
+        end
+    else
+        for j in 2:ng, i in 1:n_sp; X_ref[i, j] = X_ref[i, 1]; end
+    end
+
+    # Precompute F_grid, G_grid, Y_grid
+    F_grid = zeros(T, m, m, ng)
+    G_grid = zeros(T, m, m, ng)
+    Y_grid = zeros(T, m, ng)
+    inf_idx = model.infected_idx
+    for j in 1:ng
+        tj = t_grid[j]
+        pv_j = isnothing(skyline) ? pv_t : Vector{T}(skyline_params_at(skyline, _primal_val(tj)))
+        for i in 1:n_sp; ut[i] = X_ref[i, j]; end
+        for k in 1:m
+            yk = ut[inf_idx[k]]
+            Y_grid[k, j] = _primal_val(yk) > 0.0 ? yk : zero(T)
+        end
+        for rx in model.reactions
+            if rx.role == ROLE_TRANSMISSION || rx.role == ROLE_MIGRATION
+                a = eval_propensity(rx, ut, pv_j, tj)
+                if _primal_val(a) > 0.0
+                    if rx.role == ROLE_TRANSMISSION
+                        F_grid[rx.src_deme, rx.dst_deme, j] += a
+                    else
+                        G_grid[rx.src_deme, rx.dst_deme, j] += a
+                    end
+                end
+            end
+        end
+    end
+
+    min_y_T = T(min_y)
+    F_t = zeros(T, m, m); G_t = zeros(T, m, m); Y_t = zeros(T, m)
+    F_off = zeros(T, m, m); G_off = zeros(T, m, m); Rmat = zeros(T, m, m); phi_sym = zeros(T, m, m)
+    M_half = zeros(T, m, m); M_tmp1 = zeros(T, m, m); M_tmp2 = zeros(T, m, m)
+    A_vec = zeros(T, m); c_vec = zeros(T, m); p_tmp = zeros(T, m); w_buf = zeros(T, m)
+    pu_buf = zeros(T, m); pv_buf = zeros(T, m)
+    P = zeros(T, m, max(1, tree.max_slots))
+
+    @inline function _interp_fgy_ad!(t_eval, clamp_y::Bool)
+        t0_v = _primal_val(t0_t); tf_v = _primal_val(tf_t); tv = _primal_val(t_eval)
+        if ng <= 1 || tf_v <= t0_v || tv <= t0_v
+            for l in 1:m
+                yl = Y_grid[l, 1]
+                Y_t[l] = (clamp_y && _primal_val(yl) <= min_y) ? min_y_T : yl
+                for k in 1:m; F_t[k, l] = F_grid[k, l, 1]; G_t[k, l] = G_grid[k, l, 1]; end
+            end
+            return nothing
+        elseif tv >= tf_v
+            for l in 1:m
+                yl = Y_grid[l, ng]
+                Y_t[l] = (clamp_y && _primal_val(yl) <= min_y) ? min_y_T : yl
+                for k in 1:m; F_t[k, l] = F_grid[k, l, ng]; G_t[k, l] = G_grid[k, l, ng]; end
+            end
+            return nothing
+        end
+        frac = (t_eval - t0_t) / (tf_t - t0_t) * T(ng - 1)
+        idx = clamp(floor(Int, _primal_val(frac)) + 1, 1, ng - 1)
+        w2 = frac - T(idx - 1)
+        w1 = one(T) - w2
+        for l in 1:m
+            yl = w1 * Y_grid[l, idx] + w2 * Y_grid[l, idx + 1]
+            Y_t[l] = (clamp_y && _primal_val(yl) <= min_y) ? min_y_T : yl
+            for k in 1:m
+                F_t[k, l] = w1 * F_grid[k, l, idx] + w2 * F_grid[k, l, idx + 1]
+                G_t[k, l] = w1 * G_grid[k, l, idx] + w2 * G_grid[k, l, idx + 1]
+            end
+        end
+        return nothing
+    end
+
+    ψ_idx = model.ψ_param_idx
+    χ_idx = model.χ_param_idx
+    ll_coal = zero(T)
+    ll_samp = include_sampling ? -Λ_samp : zero(T)
+    has_rho = !isnothing(rho_pulses) && !isempty(rho_pulses)
+    rho_sampled = has_rho ? zeros(T, m, length(rho_pulses)) : nothing
+    dt_grid_f = _primal_val(dt_grid)
+
+    n_ev = length(tree.events)
+    for idx in n_ev:-1:1
+        ev = tree.events[idx]
+        tb = event_tbeg === nothing ? (ev.type == MGP_ROOT && abs(ev.tbeg - tree.t0) <= 1e-12 ? t0_t : T(ev.tbeg)) : T(event_tbeg[idx])
+        te = event_tend === nothing ? (idx < n_ev && tree.events[idx + 1].type == MGP_ROOT && abs(tree.events[idx + 1].tbeg - tree.t0) <= 1e-12 ? t0_t : T(ev.tend)) : T(event_tend[idx])
+        dt = te - tb
+        dt_v = _primal_val(dt)
+        if dt_v > 0.0 && !isempty(ev.active_slots)
+            n_act = length(ev.active_slots)
+            if m == 1
+                if n_act >= 2
+                    raw_sub1 = dt_v / max(dt_grid_f, 1e-6)
+                    n_sub = (!isfinite(raw_sub1) || raw_sub1 >= 32.0) ? 32 : max(1, ceil(Int, raw_sub1))
+                    dh = dt / T(n_sub)
+                    pair_fac = T(n_act * (n_act - 1))
+                    _interp_fgy_ad!(te, true)
+                    h_prev = pair_fac * F_t[1, 1] / (Y_t[1] * Y_t[1])
+                    L_int = zero(T)
+                    for s in 1:n_sub
+                        t1 = te - T(s - 1) * dh
+                        tm = t1 - T(0.5) * dh
+                        t2 = t1 - dh
+                        _interp_fgy_ad!(tm, true); hm = pair_fac * F_t[1, 1] / (Y_t[1] * Y_t[1])
+                        _interp_fgy_ad!(t2, true); h_next = pair_fac * F_t[1, 1] / (Y_t[1] * Y_t[1])
+                        L_int += (dh / T(6.0)) * (h_prev + T(4.0) * hm + h_next)
+                        h_prev = h_next
+                    end
+                    isfinite(_primal_val(L_int)) || return T(-Inf)
+                    ll_coal -= L_int
+                end
+            else
+                _interp_fgy_ad!(T(0.5) * (tb + te), true)
+                max_phi = 0.0
+                for l in 1:m
+                    iYl = 1.0 / _primal_val(Y_t[l])
+                    for k in 1:m
+                        ps = k == l ? (2.0 * _primal_val(F_t[k, k]) * iYl * iYl) :
+                                      ((_primal_val(F_t[k, l]) + _primal_val(F_t[l, k])) / (_primal_val(Y_t[k]) * _primal_val(Y_t[l])))
+                        ps > max_phi && (max_phi = ps)
+                    end
+                end
+                c_scale = n_act > 1 ? (n_act - 1) * max_phi : 0.0
+                raw_grid = dt_grid_f > 0.0 ? dt_v / max(dt_grid_f, 0.25) : 1.0
+                raw_coal = c_scale * dt_v / 0.25
+                n_sub = max(1, min(32, max(ceil(Int, min(32.0, raw_grid)), ceil(Int, min(32.0, raw_coal)))))
+                dh = dt / T(n_sub); half_dh = T(0.5) * dh
+                L_int = zero(T)
+                for s in 1:n_sub
+                    t_mid = te - (T(s) - T(0.5)) * dh
+                    _interp_fgy_ad!(t_mid, true)
+                    is_diag_phi = true
+                    for l in 1:m
+                        inv_Yl = one(T) / Y_t[l]
+                        for k in 1:m
+                            if k != l
+                                F_off[k, l] = F_t[k, l] * inv_Yl
+                                G_off[k, l] = G_t[k, l] * inv_Yl
+                                ps = (F_t[k, l] + F_t[l, k]) / (Y_t[k] * Y_t[l])
+                                phi_sym[k, l] = ps
+                                _primal_val(ps) > 0.0 && (is_diag_phi = false)
+                            else
+                                F_off[k, k] = zero(T); G_off[k, k] = zero(T)
+                                phi_sym[k, k] = T(2.0) * F_t[k, k] * (inv_Yl * inv_Yl)
+                            end
+                        end
+                    end
+                    use_fin = finite_sample_F && !is_diag_phi
+                    if use_fin
+                        fill!(A_vec, zero(T))
+                        for sl in ev.active_slots, k in 1:m; A_vec[k] += P[k, sl]; end
+                    end
+                    for l in 1:m
+                        cs = zero(T)
+                        for k in 1:m
+                            if k != l
+                                r = if use_fin
+                                    uk_r = (Y_t[k] - A_vec[k]) / Y_t[k]
+                                    uk_p = _primal_val(uk_r)
+                                    uk = uk_p <= 0.0 ? zero(T) : (uk_p >= 1.0 ? one(T) : uk_r)
+                                    F_off[k, l] * uk + G_off[k, l]
+                                else
+                                    F_off[k, l] + G_off[k, l]
+                                end
+                                Rmat[k, l] = r; cs += r
+                            end
+                        end
+                        Rmat[l, l] = -cs
+                    end
+                    _exp_col_gen_ad!(M_half, Rmat, half_dh, m, M_tmp1, M_tmp2)
+                    for sl in ev.active_slots
+                        ssum = zero(T)
+                        for k in 1:m
+                            acc = zero(T)
+                            for l in 1:m; acc += M_half[k, l] * P[l, sl]; end
+                            acc = _primal_val(acc) > 0.0 ? acc : zero(T)
+                            p_tmp[k] = acc; ssum += acc
+                        end
+                        if _primal_val(ssum) > 0.0
+                            inv_s = one(T) / ssum
+                            for k in 1:m; P[k, sl] = p_tmp[k] * inv_s; end
+                        end
+                    end
+                    if n_act >= 2
+                        fill!(A_vec, zero(T))
+                        for sl in ev.active_slots, k in 1:m; A_vec[k] += P[k, sl]; end
+                        for sl in ev.active_slots
+                            c_min_idx = 1; c_min_v = Inf
+                            for k in 1:m
+                                ck = zero(T)
+                                if is_diag_phi
+                                    rem = A_vec[k] - P[k, sl]
+                                    ck = _primal_val(rem) > 0.0 ? phi_sym[k, k] * rem : zero(T)
+                                else
+                                    for l in 1:m
+                                        rem = A_vec[l] - P[l, sl]
+                                        _primal_val(rem) > 0.0 && (ck += phi_sym[k, l] * rem)
+                                    end
+                                end
+                                c_vec[k] = ck
+                                if _primal_val(ck) < c_min_v
+                                    c_min_v = _primal_val(ck); c_min_idx = k
+                                end
+                            end
+                            c_min = c_vec[c_min_idx]
+                            Z_sh = zero(T)
+                            for k in 1:m
+                                v = P[k, sl] * exp(-dh * (c_vec[k] - c_min))
+                                p_tmp[k] = v; Z_sh += v
+                            end
+                            _primal_val(Z_sh) > 0.0 || return T(-Inf)
+                            inv_Z = one(T) / Z_sh
+                            for k in 1:m; P[k, sl] = p_tmp[k] * inv_Z; end
+                            L_int += T(0.5) * (dh * c_min - log(Z_sh))
+                        end
+                        if use_fin
+                            fill!(A_vec, zero(T))
+                            for sl in ev.active_slots, k in 1:m; A_vec[k] += P[k, sl]; end
+                            for l in 1:m
+                                cs = zero(T)
+                                for k in 1:m
+                                    if k != l
+                                        uk_r = (Y_t[k] - A_vec[k]) / Y_t[k]
+                                        uk_p = _primal_val(uk_r)
+                                        uk = uk_p <= 0.0 ? zero(T) : (uk_p >= 1.0 ? one(T) : uk_r)
+                                        r = F_off[k, l] * uk + G_off[k, l]
+                                        Rmat[k, l] = r; cs += r
+                                    end
+                                end
+                                Rmat[l, l] = -cs
+                            end
+                            _exp_col_gen_ad!(M_half, Rmat, half_dh, m, M_tmp1, M_tmp2)
+                        end
+                    end
+                    for sl in ev.active_slots
+                        ssum = zero(T)
+                        for k in 1:m
+                            acc = zero(T)
+                            for l in 1:m; acc += M_half[k, l] * P[l, sl]; end
+                            acc = _primal_val(acc) > 0.0 ? acc : zero(T)
+                            p_tmp[k] = acc; ssum += acc
+                        end
+                        if _primal_val(ssum) > 0.0
+                            inv_s = one(T) / ssum
+                            for k in 1:m; P[k, sl] = p_tmp[k] * inv_s; end
+                        end
+                    end
+                end
+                isfinite(_primal_val(L_int)) || return T(-Inf)
+                ll_coal -= L_int
+            end
+        end
+
+        ev_type = ev.type
+        if ev_type == MGP_EPOCH
+            continue
+        elseif ev_type == MGP_TERMINAL_SAMPLE
+            par = ev.par_slot
+            r_idx = has_rho ? _find_rho_pulse_idx(rho_pulses, _primal_val(tb)) : 0
+            pv_ev = isnothing(skyline) ? pv_t : Vector{T}(skyline_params_at(skyline, _primal_val(tb)))
+            _interp_fgy_ad!(tb, false)
+            hint = ev.deme_hint
+            Z = zero(T)
+            for k in 1:m
+                if hint > 0 && hint <= m && k != hint
+                    w_buf[k] = zero(T)
+                else
+                    rk = if r_idx > 0
+                        T(_rho_for_deme(rho_pulses[r_idx], k))
+                    else
+                        (ψ_idx[k] > 0 ? pv_ev[ψ_idx[k]] : zero(T)) + (χ_idx[k] > 0 ? pv_ev[χ_idx[k]] : zero(T))
+                    end
+                    yk = _primal_val(Y_t[k]) > 0.0 ? Y_t[k] : zero(T)
+                    wk = rk * yk
+                    w_buf[k] = wk; Z += wk
+                end
+            end
+            if _primal_val(Z) > 0.0 && isfinite(_primal_val(Z))
+                inv_Z = one(T) / Z
+                for k in 1:m
+                    pk = w_buf[k] * inv_Z
+                    P[k, par] = pk
+                    r_idx > 0 && (rho_sampled[k, r_idx] += pk)
+                end
+                include_sampling && (ll_samp += log(Z))
+            else
+                include_sampling && return T(-Inf)
+                Z_fb = zero(T)
+                for k in 1:m
+                    wk = (hint > 0 && hint <= m) ? (k == hint ? one(T) : zero(T)) : T(1.0 / m)
+                    w_buf[k] = wk; Z_fb += wk
+                end
+                for k in 1:m; P[k, par] = w_buf[k] / Z_fb; end
+            end
+        elseif ev_type == MGP_INLINE_SAMPLE
+            par = ev.par_slot; ch = ev.child_slots[1]
+            r_idx = has_rho ? _find_rho_pulse_idx(rho_pulses, _primal_val(tb)) : 0
+            pv_ev = isnothing(skyline) ? pv_t : Vector{T}(skyline_params_at(skyline, _primal_val(tb)))
+            _interp_fgy_ad!(tb, false)
+            hint = ev.deme_hint
+            Z = zero(T)
+            for k in 1:m
+                if hint > 0 && hint <= m && k != hint
+                    w_buf[k] = zero(T)
+                else
+                    rk = r_idx > 0 ? T(_rho_for_deme(rho_pulses[r_idx], k)) : (ψ_idx[k] > 0 ? pv_ev[ψ_idx[k]] : zero(T))
+                    wk = rk * P[k, ch]
+                    w_buf[k] = wk; Z += wk
+                end
+            end
+            if _primal_val(Z) > 0.0 && isfinite(_primal_val(Z))
+                inv_Z = one(T) / Z
+                for k in 1:m
+                    pk = w_buf[k] * inv_Z
+                    P[k, par] = pk
+                    r_idx > 0 && (rho_sampled[k, r_idx] += pk)
+                end
+                include_sampling && (ll_samp += log(Z))
+            else
+                include_sampling && return T(-Inf)
+                for k in 1:m; P[k, par] = P[k, ch]; end
+            end
+        elseif ev_type == MGP_BRANCH
+            par = ev.par_slot; nc = length(ev.child_slots)
+            if nc == 2
+                c1 = ev.child_slots[1]; c2 = ev.child_slots[2]
+                _interp_fgy_ad!(tb, true)
+                for k in 1:m; pu_buf[k] = P[k, c1]; pv_buf[k] = P[k, c2]; end
+                corate = zero(T)
+                hint = ev.deme_hint
+                for k in 1:m
+                    if hint > 0 && hint <= m && k != hint
+                        w_buf[k] = zero(T); continue
+                    end
+                    inv_Yk = one(T) / Y_t[k]
+                    pu_k = pu_buf[k] * inv_Yk; pv_k = pv_buf[k] * inv_Yk
+                    s_v = zero(T); s_u = zero(T)
+                    for l in 1:m
+                        fkl = F_t[k, l]
+                        if _primal_val(fkl) > 0.0
+                            inv_Yl = one(T) / Y_t[l]
+                            s_v += fkl * (pv_buf[l] * inv_Yl)
+                            s_u += fkl * (pu_buf[l] * inv_Yl)
+                        end
+                    end
+                    wk = pu_k * s_v + pv_k * s_u
+                    w_buf[k] = wk; corate += wk
+                end
+                (_primal_val(corate) > 0.0 && isfinite(_primal_val(corate))) || return T(-Inf)
+                if par > 0
+                    inv_c = one(T) / corate
+                    for k in 1:m; P[k, par] = w_buf[k] * inv_c; end
+                end
+                ll_coal += log(corate)
+            elseif nc > 2
+                cur = ev.child_slots[1]
+                for ci in 2:nc
+                    nxt = ev.child_slots[ci]
+                    dst_sl = (ci == nc) ? par : cur
+                    _interp_fgy_ad!(tb, true)
+                    for k in 1:m; pu_buf[k] = P[k, cur]; pv_buf[k] = P[k, nxt]; end
+                    corate = zero(T)
+                    for k in 1:m
+                        inv_Yk = one(T) / Y_t[k]
+                        pu_k = pu_buf[k] * inv_Yk; pv_k = pv_buf[k] * inv_Yk
+                        s_v = zero(T); s_u = zero(T)
+                        for l in 1:m
+                            fkl = F_t[k, l]
+                            if _primal_val(fkl) > 0.0
+                                inv_Yl = one(T) / Y_t[l]
+                                s_v += fkl * (pv_buf[l] * inv_Yl)
+                                s_u += fkl * (pu_buf[l] * inv_Yl)
+                            end
+                        end
+                        wk = pu_k * s_v + pv_k * s_u
+                        w_buf[k] = wk; corate += wk
+                    end
+                    (_primal_val(corate) > 0.0 && isfinite(_primal_val(corate))) || return T(-Inf)
+                    if dst_sl > 0
+                        inv_c = one(T) / corate
+                        for k in 1:m; P[k, dst_sl] = w_buf[k] * inv_c; end
+                    end
+                    ll_coal += log(corate)
+                    cur = dst_sl
+                end
+            end
+        elseif ev_type == MGP_ROOT
+            ch = ev.child_slots[1]
+            hint = ev.deme_hint
+            if hint > 0 && hint <= m
+                ph = P[hint, ch]
+                _primal_val(ph) > 0.0 || return T(-Inf)
+                ll_coal += log(ph)
+            end
+        end
+    end
+
+    # Deterministic rho-pulse survival
+    if include_sampling && has_rho
+        for (r_i, rp) in enumerate(rho_pulses)
+            _interp_fgy_ad!(T(rp.time), false)
+            for k in 1:m
+                ρk = _rho_for_deme(rp, k)
+                ρk > 0.0 || continue
+                yk = _primal_val(Y_t[k]) > 0.0 ? Y_t[k] : zero(T)
+                unsamp = yk - rho_sampled[k, r_i]
+                if ρk >= 1.0
+                    _primal_val(unsamp) > 1e-6 && return T(-Inf)
+                elseif _primal_val(unsamp) > 0.0
+                    ll_samp += unsamp * T(log1p(-ρk))
+                end
+            end
+        end
+    end
+
+    # Deterministic case-count observation likelihood (ForwardDiff-compatible!)
+    ll_cases = zero(T)
+    if !isnothing(case_data)
+        n_sub_c = 8
+        inv_dt_g = _primal_val(tf_t - t0_t) > 0.0 ? T(ng - 1) / (tf_t - t0_t) : one(T)
+        role = case_data.count_role
+        for b in 1:length(case_data.counts)
+            t_lo = T(case_data.t_edges[b]); t_hi = T(case_data.t_edges[b + 1])
+            hc = (t_hi - t_lo) / T(n_sub_c)
+            flux_b = zero(T)
+            for s in 1:n_sub_c
+                t_mid = t_lo + (T(s) - T(0.5)) * hc
+                pos = (t_mid - t0_t) * inv_dt_g + one(T)
+                pos_v = clamp(_primal_val(pos), 1.0, Float64(ng))
+                idx0 = min(floor(Int, pos_v), ng - 1)
+                frac = pos - T(idx0)
+                if _primal_val(pos) <= 1.0; frac = zero(T); elseif _primal_val(pos) >= ng; frac = one(T); end
+                for si in 1:n_sp
+                    v = (one(T) - frac) * X_ref[si, idx0] + frac * X_ref[si, idx0 + 1]
+                    ut[si] = _primal_val(v) > 0.0 ? v : zero(T)
+                end
+                pv_c = isnothing(skyline) ? pv_t : Vector{T}(skyline_params_at(skyline, _primal_val(t_mid)))
+                rsum = zero(T)
+                for rx in model.reactions
+                    if rx.role == role
+                        ar = eval_propensity(rx, ut, pv_c, t_mid)
+                        (_primal_val(ar) > 0.0 && isfinite(_primal_val(ar))) && (rsum += ar)
+                    end
+                end
+                flux_b += hc * rsum
+            end
+            pv_end = isnothing(skyline) ? pv_t : Vector{T}(skyline_params_at(skyline, 0.5 * (_primal_val(t_lo) + _primal_val(t_hi))))
+            p_rep = case_data.reporting_param_idx > 0 ? pv_end[case_data.reporting_param_idx] : T(case_data.reporting_rate)
+            (isfinite(_primal_val(p_rep)) && _primal_val(p_rep) >= 0.0) || return T(-Inf)
+            μ_c = p_rep * (_primal_val(flux_b) > 0.0 ? flux_b : zero(T))
+            y_c = case_data.counts[b]
+            if _primal_val(μ_c) <= 0.0
+                y_c > 0 && return T(-Inf)
+            elseif case_data.obs_model === :poisson
+                ll_cases += T(y_c) * log(μ_c) - μ_c - T(Distributions.loggamma(y_c + 1.0))
+            else
+                r_nb = T(case_data.dispersion)
+                ll_cases += T(Distributions.loggamma(y_c + case_data.dispersion) - Distributions.loggamma(case_data.dispersion) - Distributions.loggamma(y_c + 1.0)) +
+                            r_nb * log(r_nb / (r_nb + μ_c)) + T(y_c) * log(μ_c / (r_nb + μ_c))
+            end
+        end
+    end
+
+    tot = ll_coal + ll_samp + ll_cases
+    return isfinite(_primal_val(tot)) ? tot : T(-Inf)
+end
+

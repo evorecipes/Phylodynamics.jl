@@ -216,6 +216,7 @@ export AbstractPhyloTree,
        kernel_from_phasetype,
        euler_lotka_beta0,
        solve_infection_age_pde,
+       solve_infection_age_tfgy,
 
        # Exact Kingman master equations & structured coalescent moment closures
        MomentClosure,
@@ -342,6 +343,7 @@ export AbstractPhyloTree,
        sc_case_data_loglik,
        sc_mgp_surrogate_tree_pass,
        sc_mgp_surrogate_loglik,
+       sc_mgp_surrogate_loglik_ad,
        build_sc_da_surrogate,
        sc_mgp_laplace_fit,
 
@@ -359,6 +361,8 @@ export AbstractPhyloTree,
        sim_bds_tree,
        MTBDParams,
        mtbd_ace,
+       mtbd_loglik_arrays,
+       mtbd_loglik_and_height_grad!,
        verify_volz_mtbd_duality,
        nonlinear_mtbd_ace
 

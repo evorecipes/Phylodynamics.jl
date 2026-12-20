@@ -29,73 +29,101 @@ end
 function InfectionAgeKernel(name::String, mean_dur::Real, cv2::Real,
                             survival::FS, beta_rel::FB, a_max::Real;
                             ph_spec::PS = nothing) where {FS,FB,PS}
-    return InfectionAgeKernel{FS,FB,PS}(name, Float64(mean_dur), Float64(cv2),
-                                        survival, beta_rel, Float64(a_max), ph_spec)
+    return InfectionAgeKernel{FS,FB,PS}(name, Float64(_primal_val(mean_dur)), Float64(_primal_val(cv2)),
+                                        survival, beta_rel, Float64(_primal_val(a_max)), ph_spec)
 end
 
 """Fixed (Dirac delta) infectious period kernel (`CV^2 = 0`)."""
 function kernel_fixed(mean_dur::Real; name::String = "Fixed(δ)")
-    δ = Float64(mean_dur)
+    δ = Float64(_primal_val(mean_dur))
     return InfectionAgeKernel(name, δ, 0.0, a -> a < δ ? 1.0 : 0.0, _ -> 1.0, 1.25 * δ)
 end
 
-"""Gamma infectious period kernel with mean `mean_dur > 0` and squared CV `cv2 > 0`."""
-function kernel_gamma(mean_dur::Real, cv2::Real; name::String = "Gamma(cv2=$(round(cv2, digits=3)))")
-    μ = Float64(mean_dur)
-    c2 = Float64(cv2)
-    (isfinite(μ) && μ > 0.0) || throw(ArgumentError("mean_dur must be finite and > 0 (got $mean_dur)"))
-    (isfinite(c2) && c2 > 0.0) || throw(ArgumentError("cv2 must be finite and > 0 (got $cv2)"))
-    k = 1.0 / c2
-    θ = μ / k
-    d = Gamma(k, θ)
-    a_max = max(5.0 * μ, quantile(d, 0.99995))
-    return InfectionAgeKernel(name, μ, c2, a -> ccdf(d, a), _ -> 1.0, a_max)
+"""Gamma infectious period kernel with mean `mean_dur > 0` and squared CV `cv2 > 0` (`ForwardDiff`-compatible)."""
+function kernel_gamma(mean_dur::Real, cv2::Real; name::String = "Gamma(cv2=$(round(Float64(_primal_val(cv2)), digits=3)))")
+    μ_v = Float64(_primal_val(mean_dur))
+    c2_v = Float64(_primal_val(cv2))
+    (isfinite(μ_v) && μ_v > 0.0) || throw(ArgumentError("mean_dur must be finite and > 0 (got $mean_dur)"))
+    (isfinite(c2_v) && c2_v > 0.0) || throw(ArgumentError("cv2 must be finite and > 0 (got $cv2)"))
+    T = promote_type(Float64, typeof(mean_dur), typeof(cv2))
+    k = one(T) / T(cv2)
+    θ = T(mean_dur) / k
+    d_primal = Gamma(1.0 / c2_v, μ_v * c2_v)
+    a_max = max(5.0 * μ_v, quantile(d_primal, 0.99995))
+    surv_fn = if T === Float64
+        a -> ccdf(d_primal, a)
+    else
+        # ForwardDiff-compatible survival via 32-point Gauss-Legendre / midpoint integral of exact Gamma PDF
+        lg_k = Distributions.SpecialFunctions.loggamma(k)
+        k_log_th = k * log(θ)
+        function (a::Real)
+            av = Float64(_primal_val(a))
+            av <= 0.0 && return one(T)
+            n_q = 64
+            dq = T(av) / T(n_q)
+            cdf_v = zero(T)
+            for j in 1:n_q
+                x = (T(j) - T(0.5)) * dq
+                cdf_v += exp((k - one(T)) * log(x) - x / θ - lg_k - k_log_th) * dq
+            end
+            s = one(T) - cdf_v
+            return _primal_val(s) > 0.0 ? s : zero(T)
+        end
+    end
+    return InfectionAgeKernel(name, μ_v, c2_v, surv_fn, _ -> one(T), a_max)
 end
 
-"""Weibull infectious period kernel with mean `mean_dur > 0` and squared CV `cv2 > 0`."""
-function kernel_weibull(mean_dur::Real, cv2::Real; name::String = "Weibull(cv2=$(round(cv2, digits=3)))")
-    μ = Float64(mean_dur)
-    c2 = Float64(cv2)
-    (isfinite(μ) && μ > 0.0) || throw(ArgumentError("mean_dur must be finite and > 0 (got $mean_dur)"))
-    (isfinite(c2) && c2 > 0.0) || throw(ArgumentError("cv2 must be finite and > 0 (got $cv2)"))
-    target = c2 + 1.0
+"""Weibull infectious period kernel with mean `mean_dur > 0` and squared CV `cv2 > 0` (`ForwardDiff`-compatible)."""
+function kernel_weibull(mean_dur::Real, cv2::Real; name::String = "Weibull(cv2=$(round(Float64(_primal_val(cv2)), digits=3)))")
+    μ_v = Float64(_primal_val(mean_dur))
+    c2_v = Float64(_primal_val(cv2))
+    (isfinite(μ_v) && μ_v > 0.0) || throw(ArgumentError("mean_dur must be finite and > 0 (got $mean_dur)"))
+    (isfinite(c2_v) && c2_v > 0.0) || throw(ArgumentError("cv2 must be finite and > 0 (got $cv2)"))
+    T = promote_type(Float64, typeof(mean_dur), typeof(cv2))
+    target_v = c2_v + 1.0
     f(κ) = exp(Distributions.SpecialFunctions.loggamma(1.0 + 2.0 / κ) -
-               2.0 * Distributions.SpecialFunctions.loggamma(1.0 + 1.0 / κ)) - target
+               2.0 * Distributions.SpecialFunctions.loggamma(1.0 + 1.0 / κ)) - target_v
     lo, hi = 0.25, 40.0
-    while f(lo) < 0.0 && lo > 0.04
-        lo *= 0.5
-    end
-    while f(hi) > 0.0 && hi < 1e4
-        hi *= 2.0
-    end
+    while f(lo) < 0.0 && lo > 0.04; lo *= 0.5; end
+    while f(hi) > 0.0 && hi < 1e4; hi *= 2.0; end
     (isfinite(f(lo)) && isfinite(f(hi)) && f(lo) >= 0.0 && f(hi) <= 0.0) ||
         throw(ArgumentError("cv2=$cv2 is outside the numerically representable Weibull shape bracket [$lo, $hi]"))
     for _ in 1:90
         mid = 0.5 * (lo + hi)
-        if f(mid) > 0.0
-            lo = mid
-        else
-            hi = mid
-        end
+        if f(mid) > 0.0; lo = mid; else; hi = mid; end
     end
-    κ = 0.5 * (lo + hi)
-    λ = μ / Distributions.SpecialFunctions.gamma(1.0 + 1.0 / κ)
-    d = Weibull(κ, λ)
-    a_max = max(5.0 * μ, quantile(d, 0.99995))
-    return InfectionAgeKernel(name, μ, c2, a -> ccdf(d, a), _ -> 1.0, a_max)
+    κ_v = 0.5 * (lo + hi)
+    # Implicit differentiation for κ(cv2) when cv2 is Dual via one Newton step
+    κ = if T === Float64
+        κ_v
+    else
+        g_fun(kv) = exp(Distributions.SpecialFunctions.loggamma(1.0 + 2.0 / kv) -
+                        2.0 * Distributions.SpecialFunctions.loggamma(1.0 + 1.0 / kv)) - 1.0
+        dg_dk = ForwardDiff.derivative(g_fun, κ_v)
+        T(κ_v) + (T(cv2) - T(c2_v)) / T(dg_dk)
+    end
+    λ = T(mean_dur) / Distributions.SpecialFunctions.gamma(one(T) + one(T) / κ)
+    d_primal = Weibull(κ_v, μ_v / Distributions.SpecialFunctions.gamma(1.0 + 1.0 / κ_v))
+    a_max = max(5.0 * μ_v, quantile(d_primal, 0.99995))
+    surv_fn = a -> _primal_val(a) <= 0.0 ? one(T) : exp(-(T(a) / λ)^κ)
+    return InfectionAgeKernel(name, μ_v, c2_v, surv_fn, _ -> one(T), a_max)
 end
 
-"""Log-normal infectious period kernel with mean `mean_dur > 0` and squared CV `cv2 > 0`."""
-function kernel_lognormal(mean_dur::Real, cv2::Real; name::String = "LogNormal(cv2=$(round(cv2, digits=3)))")
-    μ = Float64(mean_dur)
-    c2 = Float64(cv2)
-    (isfinite(μ) && μ > 0.0) || throw(ArgumentError("mean_dur must be finite and > 0 (got $mean_dur)"))
-    (isfinite(c2) && c2 > 0.0) || throw(ArgumentError("cv2 must be finite and > 0 (got $cv2)"))
-    σ2 = log(1.0 + c2)
-    m_ln = log(μ) - 0.5 * σ2
-    d = LogNormal(m_ln, sqrt(σ2))
-    a_max = max(6.0 * μ, quantile(d, 0.99995))
-    return InfectionAgeKernel(name, μ, c2, a -> ccdf(d, a), _ -> 1.0, a_max)
+"""Log-normal infectious period kernel with mean `mean_dur > 0` and squared CV `cv2 > 0` (`ForwardDiff`-compatible)."""
+function kernel_lognormal(mean_dur::Real, cv2::Real; name::String = "LogNormal(cv2=$(round(Float64(_primal_val(cv2)), digits=3)))")
+    μ_v = Float64(_primal_val(mean_dur))
+    c2_v = Float64(_primal_val(cv2))
+    (isfinite(μ_v) && μ_v > 0.0) || throw(ArgumentError("mean_dur must be finite and > 0 (got $mean_dur)"))
+    (isfinite(c2_v) && c2_v > 0.0) || throw(ArgumentError("cv2 must be finite and > 0 (got $cv2)"))
+    T = promote_type(Float64, typeof(mean_dur), typeof(cv2))
+    σ2 = log(one(T) + T(cv2))
+    σ = sqrt(σ2)
+    m_ln = log(T(mean_dur)) - T(0.5) * σ2
+    d_primal = LogNormal(log(μ_v) - 0.5 * log(1.0 + c2_v), sqrt(log(1.0 + c2_v)))
+    a_max = max(6.0 * μ_v, quantile(d_primal, 0.99995))
+    inv_s2 = one(T) / (T(sqrt(2.0)) * σ)
+    surv_fn = a -> _primal_val(a) <= 0.0 ? one(T) : T(0.5) * Distributions.SpecialFunctions.erfc((log(T(a)) - m_ln) * inv_s2)
+    return InfectionAgeKernel(name, μ_v, c2_v, surv_fn, _ -> one(T), a_max)
 end
 
 """
@@ -131,12 +159,17 @@ end
 # Evaluate (S_surv, beta_rel) at uniform midpoints a_k = (k - 0.5) * da, k = 1..M.
 # Uses O(M m^2) stepped matrix-vector recursion when kernel wraps a PhaseTypeSpec.
 function _eval_kernel_uniform_grid(kernel::InfectionAgeKernel{FS,FB,Nothing}, M::Int, da::Float64) where {FS,FB}
-    S_surv = Vector{Float64}(undef, M)
-    b_rel = Vector{Float64}(undef, M)
-    @inbounds for k in 1:M
+    s1 = kernel.survival(0.5 * da)
+    b1 = kernel.beta_rel(0.5 * da)
+    T = promote_type(Float64, typeof(s1), typeof(b1))
+    S_surv = Vector{T}(undef, M)
+    b_rel = Vector{T}(undef, M)
+    S_surv[1] = T(s1)
+    b_rel[1] = T(b1)
+    @inbounds for k in 2:M
         a = (k - 0.5) * da
-        S_surv[k] = Float64(kernel.survival(a))
-        b_rel[k] = Float64(kernel.beta_rel(a))
+        S_surv[k] = T(kernel.survival(a))
+        b_rel[k] = T(kernel.beta_rel(a))
     end
     return S_surv, b_rel
 end
@@ -181,13 +214,194 @@ function euler_lotka_beta0(kernel::InfectionAgeKernel, r_target::Real;
     da_f = Float64(da)
     M = max(10, ceil(Int, kernel.a_max / da_f))
     S_surv, b_rel = _eval_kernel_uniform_grid(kernel, M, da_f)
-    decay = Float64(r_target) + Float64(mu)
-    integral = 0.0
+    T = promote_type(Float64, eltype(S_surv), eltype(b_rel), typeof(r_target), typeof(mu), typeof(S0_frac))
+    decay = T(r_target) + T(mu)
+    integral = zero(T)
     @inbounds for k in 1:M
-        a = (k - 0.5) * da_f
-        integral += b_rel[k] * S_surv[k] * exp(-decay * a) * da_f
+        a = T((k - 0.5) * da_f)
+        integral += T(b_rel[k]) * T(S_surv[k]) * exp(-decay * a) * T(da_f)
     end
-    return 1.0 / (Float64(S0_frac) * integral)
+    return one(T) / (T(S0_frac) * integral)
+end
+
+"""
+    solve_infection_age_tfgy(kernel::InfectionAgeKernel, beta0::Real, N_pop::Real,
+                             I0::Real, tspan::Tuple{<:Real, <:Real};
+                             h = 0.02, n_age_bins = 1, res = 200,
+                             mu_nat = 0.0, Lambda_dem = 0.0, sis = false,
+                             seasonal_amp = 0.0, seasonal_omega = 2π / 365.0,
+                             seed_mode = :equilibrium) -> TFGY{T}
+
+`ForwardDiff.Dual`-generic CFL=1 semi-Lagrangian continuum McKendrick–von Foerster
+infection-age PDE solver returning a [`TFGY`](@ref) demographic trajectory for direct
+use inside structured coalescent likelihoods (`colik`, `InfectionAgeCoalescentPrior`)
+with exact parameter AD w.r.t. `(beta0, N_pop, I0, mean_dur, cv2, mu_nat, seasonal_amp)`.
+
+- `n_age_bins == 1` (default): 1-deme total incidence `F[1,1](t)` and prevalence `Y[1](t)`.
+- `n_age_bins >= 2`: aggregates the `M` fine infection-age cohorts into `n_age_bins`
+  age-structured demes `A1..A_K` with transmission `F[k, 1](t)` (from age bin `k` into
+  newly infected bin `1`) and aging flux `G[k, k+1](t)` between adjacent bins.
+"""
+function solve_infection_age_tfgy(
+    kernel::InfectionAgeKernel,
+    beta0::Real,
+    N_pop::Real,
+    I0::Real,
+    tspan::Tuple{<:Real, <:Real};
+    h::Real = 0.02,
+    n_age_bins::Int = 1,
+    res::Int = 200,
+    mu_nat::Real = 0.0,
+    Lambda_dem::Real = 0.0,
+    sis::Bool = false,
+    seasonal_amp::Real = 0.0,
+    seasonal_omega::Real = 2π / 365.0,
+    seed_mode::Symbol = :equilibrium
+)
+    seed_mode in (:equilibrium, :first_cohort) ||
+        throw(ArgumentError("seed_mode must be :equilibrium or :first_cohort, got :$seed_mode"))
+    n_age_bins >= 1 || throw(ArgumentError("n_age_bins must be >= 1, got $n_age_bins"))
+    t0_f = Float64(_primal_val(tspan[1]))
+    t1_f = Float64(_primal_val(tspan[2]))
+    t1_f > t0_f || throw(ArgumentError("tspan must satisfy t1 > t0, got $tspan"))
+    dt = Float64(h)
+    nt = max(1, round(Int, (t1_f - t0_f) / dt))
+    dt_eff = (t1_f - t0_f) / nt
+    M = max(max(10, n_age_bins), ceil(Int, kernel.a_max / dt_eff))
+
+    S_surv, b_rel = _eval_kernel_uniform_grid(kernel, M, dt_eff)
+    T = promote_type(
+        Float64, eltype(S_surv), eltype(b_rel),
+        typeof(beta0), typeof(N_pop), typeof(I0),
+        typeof(mu_nat), typeof(Lambda_dem), typeof(seasonal_amp)
+    )
+    dtT = T(dt_eff)
+    beta0T = T(beta0); NpopT = T(N_pop); I0T = T(I0)
+    muT = T(mu_nat); LamT = T(Lambda_dem); sampT = T(seasonal_amp)
+    β_vec = T[beta0T * T(b_rel[k]) for k in 1:M]
+    S_vec = T[T(S_surv[k]) for k in 1:M]
+
+    surv_step = zeros(T, M)
+    rec_frac = zeros(T, M)
+    surv_step[1] = S_vec[1] * exp(-muT * T(0.5) * dtT)
+    rec1_raw = one(T) - S_vec[1]
+    rec_frac[1] = (_primal_val(rec1_raw) > 0.0 ? rec1_raw : zero(T)) * exp(-muT * T(0.25) * dtT)
+    @inbounds for k in 2:M
+        s_prev = S_vec[k - 1]
+        cond_dis = if _primal_val(s_prev) > 1e-15
+            r = S_vec[k] / s_prev
+            rv = _primal_val(r)
+            rv <= 0.0 ? zero(T) : (rv >= 1.0 ? one(T) : r)
+        else
+            zero(T)
+        end
+        surv_step[k] = cond_dis * exp(-muT * dtT)
+        rec_frac[k] = (one(T) - cond_dis) * exp(-T(0.5) * muT * dtT)
+    end
+
+    I_hist = zeros(T, M, nt + 1)
+    S_hist = zeros(T, nt + 1)
+    inc_hist = zeros(T, nt + 1)
+    if seed_mode === :equilibrium
+        w = T[S_vec[k] * exp(-muT * T((k - 0.5) * dt_eff)) for k in 1:M]
+        sw = sum(w)
+        for k in 1:M; I_hist[k, 1] = I0T * (w[k] / sw); end
+    else
+        I_hist[1, 1] = I0T
+    end
+    S_hist[1] = NpopT - sum(view(I_hist, :, 1))
+
+    for n in 1:nt
+        t_mid = t0_f + (n - 0.5) * dt_eff
+        fm = (_primal_val(sampT) == 0.0 && sampT == zero(T)) ? one(T) : (one(T) + sampT * T(sin(seasonal_omega * t_mid)))
+        I_cur = view(I_hist, :, n)
+        foi_cur = zero(T)
+        @inbounds for k in 1:M; foi_cur += β_vec[k] * I_cur[k]; end
+        S_cur = S_hist[n]
+        inc_cur = (S_cur / NpopT) * fm * foi_cur
+
+        rec_cur = zero(T)
+        @inbounds for k in 1:(M - 1)
+            rec_cur += I_cur[k] * rec_frac[k + 1]
+        end
+        rec_cur += I_cur[M] * exp(-T(0.5) * muT * dtT)
+
+        S_pred_raw = S_cur + T(0.5) * dtT * (LamT - inc_cur - muT * S_cur) +
+                     (sis ? T(0.5) * (rec_cur + inc_cur * dtT * rec_frac[1]) : zero(T))
+        S_pred = _primal_val(S_pred_raw) > 0.0 ? S_pred_raw : zero(T)
+        foi_next = surv_step[1] * (inc_cur * dtT) * β_vec[1]
+        @inbounds for k in 2:M
+            foi_next += surv_step[k] * I_cur[k - 1] * β_vec[k]
+        end
+        inc_mid = (S_pred / NpopT) * fm * T(0.5) * (foi_cur + foi_next)
+        inc_hist[n] = inc_mid
+
+        I_hist[1, n + 1] = inc_mid * dtT * surv_step[1]
+        @inbounds for k in 2:M
+            I_hist[k, n + 1] = I_cur[k - 1] * surv_step[k]
+        end
+        S_next_raw = S_cur + dtT * (LamT - inc_mid - muT * S_pred) +
+                     (sis ? (rec_cur + inc_mid * dtT * rec_frac[1]) : zero(T))
+        S_hist[n + 1] = _primal_val(S_next_raw) > 0.0 ? S_next_raw : zero(T)
+    end
+    fm_end = (_primal_val(sampT) == 0.0 && sampT == zero(T)) ? one(T) : (one(T) + sampT * T(sin(seasonal_omega * t1_f)))
+    foi_end = zero(T)
+    @inbounds for k in 1:M; foi_end += β_vec[k] * I_hist[k, nt + 1]; end
+    inc_hist[nt + 1] = (S_hist[nt + 1] / NpopT) * fm_end * foi_end
+
+    # Subsample onto reverse-time TFGY grid of length <= res
+    n_out = min(nt + 1, max(2, res))
+    sample_idx = unique!(round.(Int, range(1, nt + 1; length = n_out)))
+    n_pts = length(sample_idx)
+    K = n_age_bins
+    # Partition 1:M into K contiguous age bins
+    bin_ends = [clamp(round(Int, b * M / K), b, M) for b in 1:K]
+    bin_ends[end] = M
+    bin_starts = [b == 1 ? 1 : (bin_ends[b - 1] + 1) for b in 1:K]
+
+    times_rev = Vector{Float64}(undef, n_pts)
+    Fs = Vector{Matrix{T}}(undef, n_pts)
+    Gs = Vector{Matrix{T}}(undef, n_pts)
+    Ys = Vector{Vector{T}}(undef, n_pts)
+    deaths = Vector{Vector{T}}(undef, n_pts)
+    inv_dt = one(T) / dtT
+
+    for (oi, gi) in enumerate(reverse(sample_idx))
+        t_val = t0_f + (gi - 1) * dt_eff
+        times_rev[oi] = t_val
+        fm_g = (_primal_val(sampT) == 0.0 && sampT == zero(T)) ? one(T) : (one(T) + sampT * T(sin(seasonal_omega * t_val)))
+        S_frac = S_hist[gi] / NpopT
+        F = zeros(T, K, K)
+        G = zeros(T, K, K)
+        Y = zeros(T, K)
+        D = zeros(T, K)
+        @inbounds for b in 1:K
+            yb = zero(T)
+            fb = zero(T)
+            db = zero(T)
+            for k in bin_starts[b]:bin_ends[b]
+                ik = I_hist[k, gi]
+                yb += ik
+                fb += β_vec[k] * ik
+                db += (k < M ? ik * rec_frac[k + 1] : ik) * inv_dt
+            end
+            Y[b] = _primal_val(yb) > 0.0 ? yb : zero(T)
+            F[b, 1] = S_frac * fm_g * fb
+            D[b] = db
+            if b < K
+                # Aging flux crossing upper boundary of bin b into bin b+1
+                k_edge = bin_ends[b]
+                G[b, b + 1] = I_hist[k_edge, gi] * surv_step[min(M, k_edge + 1)] * inv_dt
+            end
+        end
+        Fs[oi] = F
+        Gs[oi] = G
+        Ys[oi] = Y
+        deaths[oi] = D
+    end
+
+    dnames = K == 1 ? ["I"] : String["Age$b" for b in 1:K]
+    return TFGY{T}(times_rev, Fs, Gs, Ys, deaths, dnames)
 end
 
 """

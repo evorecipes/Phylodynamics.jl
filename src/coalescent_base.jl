@@ -192,38 +192,88 @@ function Base.show(io::IO, x::ModelFGY)
     print(io, "ModelFGY(\"$(x.modelname)\", demes=$(x.demes), nondemes=$(x.nondemes), t=($(x.t0), $(x.tfin)))")
 end
 
-# Evaluate a CoalescentReaction rate given state vector u (ordered [demes..., nondemes...]), parameter Dict, and time t
+# Evaluate a CoalescentReaction rate given state vector u (ordered [demes..., nondemes...]), parameter Dict, and time t.
+# Preserves numeric element type (including ForwardDiff.Dual) for end-to-end AD through Catalyst / ModelFGY.
 function _eval_rxn_rate(
     rxn::CoalescentReaction,
     u::AbstractVector{<:Real},
     var_index::Dict{String,Int},
     sym_params::NamedTuple,
-    str_params::Dict{String,Float64},
+    str_params::AbstractDict{String,<:Real},
     t::Real
 )
     if rxn.rate_fn !== nothing
-        return Float64(rxn.rate_fn(u, sym_params, t))
+        return rxn.rate_fn(u, sym_params, t)
     end
-    # Fallback expression evaluator for user-supplied Expr
     return _eval_expr(rxn.expr, u, var_index, str_params, t)
 end
 
-function _eval_expr(ex, u::AbstractVector{<:Real}, var_index::Dict{String,Int}, params::Dict{String,Float64}, t::Real)
+function _eval_expr(ex, u::AbstractVector{<:Real}, var_index::Dict{String,Int}, params::AbstractDict{String,<:Real}, t::Real)
     if ex isa Real
-        return Float64(ex)
+        return float(ex)
     elseif ex isa Symbol
         s = String(ex)
-        s == "t" && return Float64(t)
-        haskey(var_index, s) && return Float64(u[var_index[s]])
-        haskey(params, s) && return Float64(params[s])
-        return Float64(getfield(Base, ex))
+        s == "t" && return float(t)
+        haskey(var_index, s) && return u[var_index[s]]
+        haskey(params, s) && return params[s]
+        return float(getfield(Base, ex))
     elseif ex isa Expr && ex.head === :call
         op = ex.args[1]
         args = [_eval_expr(a, u, var_index, params, t) for a in ex.args[2:end]]
         f = op isa Symbol ? getfield(Base, op) : op
-        return Float64(f(args...))
+        return f(args...)
     else
         error("Unsupported expression in CoalescentReaction: $ex")
+    end
+end
+
+function _solveodes_generic(
+    model::ModelFGY,
+    str_params::Dict{String, T},
+    init_vals::Dict{String, T},
+    t0::Float64,
+    tfin::Float64;
+    solver = Tsit5(),
+    res::Union{Missing,Int} = missing,
+    reltol::Float64 = 1e-9,
+    abstol::Float64 = 1e-11
+) where {T<:Real}
+    all_vars = vcat(model.demes, model.nondemes)
+    var_index = Dict(v => i for (i, v) in enumerate(all_vars))
+    deme_index = Dict(d => i for (i, d) in enumerate(model.demes))
+    nondeme_index = Dict(nd => model.numberdemes + i for (i, nd) in enumerate(model.nondemes))
+    sym_params = NamedTuple{Tuple(Symbol.(keys(str_params)))}(Tuple(values(str_params)))
+
+    function fgy_odes!(du, u, p, t)
+        fill!(du, zero(eltype(du)))
+        for rxn in model.birthrxn
+            r = _eval_rxn_rate(rxn, u, var_index, sym_params, str_params, t)
+            du[deme_index[rxn.recipient]] += r
+        end
+        for rxn in model.migrationrxn
+            r = _eval_rxn_rate(rxn, u, var_index, sym_params, str_params, t)
+            du[deme_index[rxn.recipient]] += r
+            du[deme_index[rxn.source]] -= r
+        end
+        for rxn in model.deathrxn
+            r = _eval_rxn_rate(rxn, u, var_index, sym_params, str_params, t)
+            du[deme_index[rxn.source]] -= r
+        end
+        for rxn in model.nondemerxn
+            r = _eval_rxn_rate(rxn, u, var_index, sym_params, str_params, t)
+            du[nondeme_index[rxn.source]] += r
+        end
+        return nothing
+    end
+
+    u0 = T[init_vals[k] for k in all_vars]
+    tspan = (T(t0), T(tfin))
+    prob = ODEProblem(fgy_odes!, u0, tspan)
+    if ismissing(res)
+        return solve(prob, solver; reltol=reltol, abstol=abstol)
+    else
+        saveat = collect(range(t0, tfin; length=res))
+        return solve(prob, solver; saveat=saveat, reltol=reltol, abstol=abstol)
     end
 end
 

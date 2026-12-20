@@ -279,33 +279,58 @@ Pack a `NamedTuple` or `Dict{Symbol, <:Real}` of initial compartment counts into
 the exact `model.species_names` ordering of the compiled Catalyst `ReactionSystem`.
 """
 function pack_state(model::StochasticPhyloModel, u::NamedTuple)
-    v = zeros(Float64, model.n_species)
+    T = Float64
+    for nm in model.species_names
+        if hasproperty(u, nm)
+            T = promote_type(T, typeof(getproperty(u, nm)))
+        end
+    end
+    v = zeros(T, model.n_species)
     for (i, nm) in enumerate(model.species_names)
-        v[i] = hasproperty(u, nm) ? Float64(getproperty(u, nm)) : 0.0
+        v[i] = hasproperty(u, nm) ? T(getproperty(u, nm)) : zero(T)
     end
     return v
 end
 
 function pack_state(model::StochasticPhyloModel, u::AbstractDict{Symbol, <:Real})
-    return [Float64(get(u, nm, 0.0)) for nm in model.species_names]
+    T = Float64
+    for nm in model.species_names
+        if haskey(u, nm)
+            T = promote_type(T, typeof(u[nm]))
+        end
+    end
+    return T[haskey(u, nm) ? T(u[nm]) : zero(T) for nm in model.species_names]
 end
 
 """
-    pack_params(model::StochasticPhyloModel, p) -> Vector{Float64}
+    pack_params(model::StochasticPhyloModel, p) -> Vector{T}
 
 Pack a `NamedTuple` or `Dict{Symbol, <:Real}` of parameter values into the
-model's dense parameter vector in `model.param_names` order.
+model's dense parameter vector in `model.param_names` order (preserving
+`ForwardDiff.Dual` when present).
 """
 function pack_params(model::StochasticPhyloModel, p::NamedTuple)
-    v = zeros(Float64, length(model.param_names))
+    T = Float64
+    for nm in model.param_names
+        if hasproperty(p, nm)
+            T = promote_type(T, typeof(getproperty(p, nm)))
+        end
+    end
+    v = zeros(T, length(model.param_names))
     for (i, nm) in enumerate(model.param_names)
-        v[i] = hasproperty(p, nm) ? Float64(getproperty(p, nm)) : 0.0
+        v[i] = hasproperty(p, nm) ? T(getproperty(p, nm)) : zero(T)
     end
     return v
 end
 
 function pack_params(model::StochasticPhyloModel, p::AbstractDict{Symbol, <:Real})
-    return [Float64(get(p, nm, 0.0)) for nm in model.param_names]
+    T = Float64
+    for nm in model.param_names
+        if haskey(p, nm)
+            T = promote_type(T, typeof(p[nm]))
+        end
+    end
+    return T[haskey(p, nm) ? T(p[nm]) : zero(T) for nm in model.param_names]
 end
 
 @noinline function _eval_custom_rate_f64(rx::CompiledReaction, X, p, t::Float64)::Float64
@@ -324,7 +349,7 @@ fallback `rx.rate_fn(X, p, t)` for nonlinear, state-dependent, or seasonal rate 
 """
 @inline function eval_propensity(
     rx::CompiledReaction,
-    X::AbstractVector{<:Real},
+    X::AbstractVector{Float64},
     p::AbstractVector{Float64},
     t::Float64=0.0,
 )::Float64

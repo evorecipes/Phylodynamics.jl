@@ -25,6 +25,22 @@ root_distances(bdt::DatedTree) = root_distances(bdt.tree)
 root_height(bdt::DatedTree) = bdt.maxHeight
 write_newick(bdt::DatedTree; kwargs...) = write_newick(bdt.tree; kwargs...)
 
+# PhyloInterfaces contract for MGPTree <: AbstractTimeTree
+ntips(mgp::MGPTree) = mgp.n_terminal + mgp.n_inline
+ninternal(mgp::MGPTree) = mgp.n_branches + mgp.n_inline
+ntotal_nodes(mgp::MGPTree) = ntips(mgp) + ninternal(mgp)
+root_node(mgp::MGPTree) = ntips(mgp) + 1
+tip_labels(mgp::MGPTree) = mgp.n_inline == 0 ? mgp.tip_labels : vcat(mgp.tip_labels, String["sa_$i" for i in 1:mgp.n_inline])
+edge_matrix(mgp::MGPTree) = edge_matrix(PhyloTree(mgp))
+branch_lengths(mgp::MGPTree) = branch_lengths(PhyloTree(mgp))
+tip_dates(mgp::MGPTree) = tip_dates(PhyloTree(mgp))
+tip_states(mgp::MGPTree) = tip_states(PhyloTree(mgp))
+node_times(mgp::MGPTree) = node_times(PhyloTree(mgp))
+node_heights(mgp::MGPTree) = node_heights(PhyloTree(mgp))
+root_distances(mgp::MGPTree) = root_distances(PhyloTree(mgp))
+root_height(mgp::MGPTree) = root_height(PhyloTree(mgp))
+write_newick(mgp::MGPTree; kwargs...) = write_newick(PhyloTree(mgp); kwargs...)
+
 demes(tfgy::TFGY) = tfgy.demes
 ndemes(tfgy::TFGY) = length(tfgy.demes)
 trajectory_times(tfgy::TFGY) = tfgy.times
@@ -55,6 +71,14 @@ function _to_phylo_tree_generic(
 )::PhyloTree
     tr isa PhyloTree && return tr
     tr isa DatedTree && return tr.tree
+    if tr isa MGPTree
+        pt = PhyloTree(tr; default_state = default_state)
+        if tip_states !== nothing
+            length(tip_states) == ntips(pt) || throw(DimensionMismatch("tip_states length ($(length(tip_states))) != ntips ($(ntips(pt)))"))
+            return PhyloTree(pt.edge, pt.edge_length, pt.tip_label, Int.(collect(tip_states)); node_time = pt.node_time, nnode = pt.nnode)
+        end
+        return pt
+    end
     # Defer to specialized PhyloTree(::ConcreteTree; ...) if defined by an extension,
     # otherwise construct generically from the PhyloInterfaces APE contract
     nt = ntips(tr)

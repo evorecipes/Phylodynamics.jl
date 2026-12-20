@@ -1229,50 +1229,73 @@ function build_demographic_process(base_model::ModelFGY)
         res::Int = 1000,
         solver = Tsit5()
     )::TFGY
-        mod = deepcopy(base_model)
-        mod.t0 = Float64(t0)
-        mod.tfin = Float64(t1)
-        for (k, v) in theta
-            mod.parameters[String(k)] = Float64(v)
+        T = Float64
+        for (_, v) in theta
+            T = promote_type(T, typeof(v))
         end
         if x0 !== nothing
-            for (k, v) in x0
-                mod.initial[String(k)] = Float64(v)
+            for (_, v) in x0
+                T = promote_type(T, typeof(v))
             end
         end
 
-        sol = solveodes(mod; solver=solver, res=res)
-        all_vars = vcat(mod.demes, mod.nondemes)
-        var_index = Dict(v => i for (i, v) in enumerate(all_vars))
-        deme_index = Dict(d => i for (i, d) in enumerate(mod.demes))
-        sym_params = NamedTuple{Tuple(Symbol.(keys(mod.parameters)))}(Tuple(values(mod.parameters)))
-        str_params = mod.parameters
-        m = mod.numberdemes
+        str_params = Dict{String, T}(k => T(v) for (k, v) in base_model.parameters)
+        for (k, v) in theta
+            str_params[String(k)] = T(v)
+        end
+        init_vals = Dict{String, T}(k => T(v) for (k, v) in base_model.initial)
+        if x0 !== nothing
+            for (k, v) in x0
+                init_vals[String(k)] = T(v)
+            end
+        end
 
-        times_rev = reverse(sol.t)
+        sol = if T === Float64
+            mod = deepcopy(base_model)
+            mod.t0 = Float64(t0)
+            mod.tfin = Float64(t1)
+            for (k, v) in str_params
+                mod.parameters[k] = v
+            end
+            for (k, v) in init_vals
+                mod.initial[k] = v
+            end
+            solveodes(mod; solver=solver, res=res)
+        else
+            _solveodes_generic(base_model, str_params, init_vals, Float64(t0), Float64(t1); solver=solver, res=res)
+        end
+
+        all_vars = vcat(base_model.demes, base_model.nondemes)
+        var_index = Dict(v => i for (i, v) in enumerate(all_vars))
+        deme_index = Dict(d => i for (i, d) in enumerate(base_model.demes))
+        sym_params = NamedTuple{Tuple(Symbol.(keys(str_params)))}(Tuple(values(str_params)))
+        m = base_model.numberdemes
+
+        times_rev = Float64[_primal_val(t) for t in reverse(sol.t)]
         nt = length(times_rev)
-        Fs = Vector{Matrix{Float64}}(undef, nt)
-        Gs = Vector{Matrix{Float64}}(undef, nt)
-        Ys = Vector{Vector{Float64}}(undef, nt)
-        deaths = Vector{Vector{Float64}}(undef, nt)
+        Fs = Vector{Matrix{T}}(undef, nt)
+        Gs = Vector{Matrix{T}}(undef, nt)
+        Ys = Vector{Vector{T}}(undef, nt)
+        deaths = Vector{Vector{T}}(undef, nt)
+        z_T = zero(T)
 
         for (idx, t_val) in enumerate(times_rev)
             u = sol.u[nt - idx + 1]
-            F = zeros(Float64, m, m)
-            G = zeros(Float64, m, m)
-            Y = [max(0.0, u[i]) for i in 1:m]
-            D = zeros(Float64, m)
-            for rxn in mod.birthrxn
-                r = max(0.0, _eval_rxn_rate(rxn, u, var_index, sym_params, str_params, t_val))
-                F[deme_index[rxn.source], deme_index[rxn.recipient]] += r
+            F = zeros(T, m, m)
+            G = zeros(T, m, m)
+            Y = T[_primal_val(u[i]) > 0.0 ? T(u[i]) : z_T for i in 1:m]
+            D = zeros(T, m)
+            for rxn in base_model.birthrxn
+                r = T(_eval_rxn_rate(rxn, u, var_index, sym_params, str_params, t_val))
+                _primal_val(r) > 0.0 && (F[deme_index[rxn.source], deme_index[rxn.recipient]] += r)
             end
-            for rxn in mod.migrationrxn
-                r = max(0.0, _eval_rxn_rate(rxn, u, var_index, sym_params, str_params, t_val))
-                G[deme_index[rxn.source], deme_index[rxn.recipient]] += r
+            for rxn in base_model.migrationrxn
+                r = T(_eval_rxn_rate(rxn, u, var_index, sym_params, str_params, t_val))
+                _primal_val(r) > 0.0 && (G[deme_index[rxn.source], deme_index[rxn.recipient]] += r)
             end
-            for rxn in mod.deathrxn
-                r = max(0.0, _eval_rxn_rate(rxn, u, var_index, sym_params, str_params, t_val))
-                D[deme_index[rxn.source]] += r
+            for rxn in base_model.deathrxn
+                r = T(_eval_rxn_rate(rxn, u, var_index, sym_params, str_params, t_val))
+                _primal_val(r) > 0.0 && (D[deme_index[rxn.source]] += r)
             end
             Fs[idx] = F
             Gs[idx] = G
@@ -1280,7 +1303,7 @@ function build_demographic_process(base_model::ModelFGY)
             deaths[idx] = D
         end
 
-        return TFGY(times_rev, Fs, Gs, Ys, deaths, copy(mod.demes))
+        return TFGY{T}(times_rev, Fs, Gs, Ys, deaths, copy(base_model.demes))
     end
     return dm
 end

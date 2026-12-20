@@ -5305,6 +5305,11 @@ function pf_loglik_seeded!(
     skyline::Union{Nothing, SkylineSchedule}=nothing,
     rho_pulses::Union{Nothing, Vector{RhoSamplePulse}}=nothing,
     case_data::Union{Nothing, CaseCountData}=nothing,
+    use_sc_bridge::Bool=false,
+    sc_bridge_mode::Symbol=:riccati,
+    sc_bridge_strength::Float64=(sc_bridge_mode === :none ? 0.0 : 0.6),
+    sc_barrier_strength::Float64=(sc_bridge_mode === :none ? 0.0 : 0.5),
+    sc_guide::Union{Nothing, SCBridgeGuide}=nothing,
     kwargs...,
 )::Tuple{Float64, RBParticleFilterWorkspace}
     extra_times = _collect_extra_epoch_times(skyline, rho_pulses, case_data)
@@ -5318,6 +5323,19 @@ function pf_loglik_seeded!(
     else
         rebind_tree!(ws, model, tree_eff; extra_ev_cap = extra_ev_cap)
     end
+    sc_use = if !isnothing(sc_guide)
+        sc_guide
+    elseif use_sc_bridge
+        build_sc_bridge_guide(
+            model, tree_eff, u0, params;
+            skyline = skyline,
+            bridge_mode = sc_bridge_mode,
+            bridge_strength = sc_bridge_strength,
+            barrier_strength = sc_barrier_strength,
+        )
+    else
+        nothing
+    end
     rng = StableRNGs.StableRNG(seed)
     res = run_rb_pf(
         model, tree_eff, u0, params;
@@ -5326,6 +5344,7 @@ function pf_loglik_seeded!(
         skyline = skyline,
         rho_pulses = rho_pulses,
         case_data = case_data,
+        sc_guide = sc_use,
         workspace = ws_use,
         rng = rng,
         _tree_prepared = true,
@@ -5370,6 +5389,11 @@ function pf_loglik_prefix!(
     skyline::Union{Nothing, SkylineSchedule}=nothing,
     rho_pulses::Union{Nothing, Vector{RhoSamplePulse}}=nothing,
     case_data::Union{Nothing, CaseCountData}=nothing,
+    use_sc_bridge::Bool=false,
+    sc_bridge_mode::Symbol=:riccati,
+    sc_bridge_strength::Float64=(sc_bridge_mode === :none ? 0.0 : 0.6),
+    sc_barrier_strength::Float64=(sc_bridge_mode === :none ? 0.0 : 0.5),
+    sc_guide::Union{Nothing, SCBridgeGuide}=nothing,
     force_full_replay::Bool=false,
     override_event_seeds::Union{Nothing, Vector{UInt64}}=nothing,
     kwargs...,
@@ -5391,7 +5415,23 @@ function pf_loglik_prefix!(
         rebind_tree!(ws, model, tree_eff; extra_ev_cap = extra_ev_cap)
     end
 
-    k_reused = force_full_replay ? 0 : pf_prefix_match_index(
+    sc_use = if !isnothing(sc_guide)
+        sc_guide
+    elseif use_sc_bridge
+        build_sc_bridge_guide(
+            model, tree_eff, u0_f, pv_f;
+            skyline = skyline,
+            bridge_mode = sc_bridge_mode,
+            bridge_strength = sc_bridge_strength,
+            barrier_strength = sc_barrier_strength,
+        )
+    else
+        nothing
+    end
+
+    # SCBridgeGuide uses full backward-in-time information on [t0, tf], so prefix reuse is
+    # disabled when sc_use !== nothing (forcing k_reused = 0) to guarantee exact reversibility.
+    k_reused = (force_full_replay || !isnothing(sc_use)) ? 0 : pf_prefix_match_index(
         prev_ckpt, tree_eff, u0_f, pv_f, Np, mode;
         lineage_mode = lineage_mode, guide_mode = guide_mode,
         skyline = skyline, rho_pulses = rho_pulses, case_data = case_data,
@@ -5446,6 +5486,7 @@ function pf_loglik_prefix!(
         skyline = skyline,
         rho_pulses = rho_pulses,
         case_data = case_data,
+        sc_guide = sc_use,
         workspace = ws_use,
         rng = StableRNGs.StableRNG(seed),
         _tree_prepared = true,

@@ -813,3 +813,398 @@ function nonlinear_mtbd_ace(
         sol_E = sol_E,
     )
 end
+
+# ------------------------------------------------------------------------------
+# ForwardDiff-Generic MTBD Log-Likelihood & Exact O(N) Adjoint Height Gradients
+# ------------------------------------------------------------------------------
+
+@inline function _mtbd_E_rhs!(
+    dE::AbstractVector{T},
+    E::AbstractVector{T},
+    lambda::AbstractMatrix{T},
+    Q::AbstractMatrix{T},
+    mu::AbstractVector{T},
+    psi::AbstractVector{T}
+) where {T<:Real}
+    m = length(mu)
+    @inbounds for i in 1:m
+        Ei = E[i]
+        lam_sum = zero(T)
+        lam_prod = zero(T)
+        q_mig = zero(T)
+        for j in 1:m
+            lij = lambda[i, j]
+            lam_sum += lij
+            lam_prod += lij * Ei * E[j]
+            if j != i
+                q_mig += Q[i, j] * (E[j] - Ei)
+            end
+        end
+        dE[i] = mu[i] - (lam_sum + mu[i] + psi[i]) * Ei + lam_prod + q_mig
+    end
+    return dE
+end
+
+"""
+    mtbd_loglik_arrays(parent, children, heights, tip_states, lambda, Q, mu, psi;
+                       rho = nothing, root_prior = nothing,
+                       oriented = false, condition_survival = false,
+                       contemporaneous_tol = 1e-9,
+                       use_rho_at_tips = true) -> T
+
+Zero-conversion `ForwardDiff.Dual`-generic Multi-Type Birth-Death-Migration-Sampling
+(MTBD / SAASI) log-likelihood directly on APE node arrays `(parent, children, heights)`.
+Supports both diagonal (`SAASI`) and general cross-deme `lambda[i, j]`, continuous (`psi`)
+and contemporaneous (`rho`) sampling, and `ForwardDiff.Dual` in all rate parameters.
+"""
+function mtbd_loglik_arrays(
+    parent::AbstractVector{Int},
+    children::AbstractVector{<:AbstractVector{Int}},
+    heights::AbstractVector{<:Real},
+    tip_states::AbstractVector{Int},
+    lambda::AbstractMatrix{<:Real},
+    Q::AbstractMatrix{<:Real},
+    mu::AbstractVector{<:Real},
+    psi::AbstractVector{<:Real};
+    rho::Union{Nothing, AbstractVector{<:Real}} = nothing,
+    root_prior::Union{Nothing, AbstractVector{<:Real}} = nothing,
+    oriented::Bool = false,
+    condition_survival::Bool = false,
+    contemporaneous_tol::Float64 = 1e-9,
+    use_rho_at_tips::Bool = true
+)
+    T = promote_type(
+        Float64, eltype(lambda), eltype(Q), eltype(mu), eltype(psi),
+        rho === nothing ? Float64 : eltype(rho),
+        root_prior === nothing ? Float64 : eltype(root_prior)
+    )
+    m = length(mu)
+    nt = length(tip_states)
+    ntot = length(heights)
+    lamT = Matrix{T}(lambda)
+    QT = Matrix{T}(Q)
+    muT = Vector{T}(mu)
+    psiT = Vector{T}(psi)
+    rhoT = rho === nothing ? zeros(T, m) : Vector{T}(rho)
+    rpT = root_prior === nothing ? fill(T(1.0 / m), m) : Vector{T}(root_prior)
+
+    r = findfirst(u -> parent[u] == 0 && !isempty(children[u]), 1:ntot)
+    r === nothing && return T(-Inf)
+    t_root = Float64(_primal_val(heights[r]))
+    (isfinite(t_root) && t_root >= 0.0) || return T(-Inf)
+
+    sol_E = _mtbd_solve_E(lamT, QT, muT, psiT, rhoT, t_root)
+
+    # Pre-order / post-order traversal
+    order = Int[]
+    sizehint!(order, ntot)
+    stack = Int[r]
+    while !isempty(stack)
+        u = pop!(stack)
+        push!(order, u)
+        for c in children[u]
+            push!(stack, c)
+        end
+    end
+    post = reverse(order)
+
+    D_node = zeros(T, m, ntot)
+    D_top = zeros(T, m, ntot)
+    log_scale = zero(T)
+    node_mult = oriented ? T(2.0) : one(T)
+
+    for u in post
+        if u <= nt
+            st = tip_states[u]
+            (1 <= st <= m) || return T(-Inf)
+            hu = Float64(_primal_val(heights[u]))
+            wt = (use_rho_at_tips && hu <= contemporaneous_tol && _primal_val(rhoT[st]) > 0.0) ? rhoT[st] : psiT[st]
+            _primal_val(wt) > 0.0 || return T(-Inf)
+            D_node[st, u] = one(T)
+            log_scale += log(wt)
+        else
+            length(children[u]) == 2 || return T(-Inf)
+            c1, c2 = children[u][1], children[u][2]
+            d1 = view(D_top, :, c1)
+            d2 = view(D_top, :, c2)
+            s_sum = zero(T)
+            @inbounds for i in 1:m
+                acc = node_mult * lamT[i, i] * d1[i] * d2[i]
+                for j in 1:m
+                    j == i && continue
+                    lij = lamT[i, j]
+                    if _primal_val(lij) != 0.0 || lij != zero(T)
+                        acc += (T(0.5) * node_mult) * lij * (d1[i] * d2[j] + d1[j] * d2[i])
+                    end
+                end
+                D_node[i, u] = acc
+                s_sum += acc
+            end
+            (_primal_val(s_sum) > 0.0 && isfinite(_primal_val(s_sum))) || return T(-Inf)
+            inv_s = one(T) / s_sum
+            @inbounds for i in 1:m
+                D_node[i, u] *= inv_s
+            end
+            log_scale += log(s_sum)
+        end
+
+        p = parent[u]
+        if p > 0
+            tc = Float64(_primal_val(heights[u]))
+            tp = Float64(_primal_val(heights[p]))
+            tp > tc || return T(-Inf)
+            Pu, lsu = _mtbd_branch_propagator(sol_E, tc, tp, lamT, QT, muT, psiT)
+            du_top = Pu * view(D_node, :, u)
+            s_top = sum(du_top)
+            (_primal_val(s_top) > 0.0 && isfinite(_primal_val(s_top))) || return T(-Inf)
+            inv_st = one(T) / s_top
+            @inbounds for i in 1:m
+                D_top[i, u] = du_top[i] * inv_st
+            end
+            log_scale += lsu + log(s_top)
+        end
+    end
+
+    root_lik = zero(T)
+    @inbounds for i in 1:m
+        root_lik += rpT[i] * D_node[i, r]
+    end
+    (_primal_val(root_lik) > 0.0 && isfinite(_primal_val(root_lik))) || return T(-Inf)
+    ll = log_scale + log(root_lik)
+
+    if condition_survival
+        E_root = sol_E(t_root)
+        surv = zero(T)
+        @inbounds for i in 1:m
+            surv += rpT[i] * (one(T) - T(E_root[i]))
+        end
+        (_primal_val(surv) > 0.0 && isfinite(_primal_val(surv))) || return T(-Inf)
+        ll -= log(surv)
+    end
+    return isfinite(_primal_val(ll)) ? ll : T(-Inf)
+end
+
+"""
+    mtbd_loglik_and_height_grad!(grad_h, parent, children, heights, tip_states,
+                                 lambda, Q, mu, psi; rho=nothing, root_prior=nothing,
+                                 oriented=false, condition_survival=false,
+                                 contemporaneous_tol=1e-9, use_rho_at_tips=true) -> Float64
+
+Exact \$O(N)\$ analytical post-order + pre-order adjoint MTBD/SAASI log-likelihood
+and internal-node height gradients accumulated into `grad_h[(nt+1):ntot]`.
+
+Uses the exact Kolmogorov propagator derivatives `∂P(h_p, h_c)/∂h_p = M(h_p) P` and
+`∂P(h_p, h_c)/∂h_c = -P M(h_c)` in scale-invariant bilinear adjoint form:
+- Outgoing child edges `(u -> c)`: `+ (v_c' M(h_u) D_top[c]) / (v_c' D_top[c])`
+- Incoming parent edge `(p -> u)`: `- (U_node[u]' M(h_u) D_node[u]) / (U_node[u]' D_node[u])`
+- Root survival conditioning: `+ (π' E'(h_root)) / (π' (1 - E(h_root)))`
+"""
+function mtbd_loglik_and_height_grad!(
+    grad_h::AbstractVector{Float64},
+    parent::AbstractVector{Int},
+    children::AbstractVector{<:AbstractVector{Int}},
+    heights::AbstractVector{Float64},
+    tip_states::AbstractVector{Int},
+    lambda::AbstractMatrix{Float64},
+    Q::AbstractMatrix{Float64},
+    mu::AbstractVector{Float64},
+    psi::AbstractVector{Float64};
+    rho::Union{Nothing, AbstractVector{Float64}} = nothing,
+    root_prior::Union{Nothing, AbstractVector{Float64}} = nothing,
+    oriented::Bool = false,
+    condition_survival::Bool = false,
+    contemporaneous_tol::Float64 = 1e-9,
+    use_rho_at_tips::Bool = true
+)::Float64
+    m = length(mu)
+    nt = length(tip_states)
+    ntot = length(heights)
+    rho_f = rho === nothing ? zeros(Float64, m) : rho
+    rp_f = root_prior === nothing ? fill(1.0 / m, m) : root_prior
+
+    r = findfirst(u -> parent[u] == 0 && !isempty(children[u]), 1:ntot)
+    r === nothing && return -Inf
+    t_root = heights[r]
+    (isfinite(t_root) && t_root >= 0.0) || return -Inf
+
+    sol_E = _mtbd_solve_E(lambda, Q, mu, psi, rho_f, t_root)
+
+    order = Int[]
+    sizehint!(order, ntot)
+    stack = Int[r]
+    while !isempty(stack)
+        u = pop!(stack)
+        push!(order, u)
+        for c in children[u]
+            push!(stack, c)
+        end
+    end
+    post = reverse(order)
+
+    D_node = zeros(Float64, m, ntot)
+    D_top = zeros(Float64, m, ntot)
+    P_edge = Vector{Matrix{Float64}}(undef, ntot)
+    log_scale = 0.0
+    node_mult = oriented ? 2.0 : 1.0
+
+    # 1. Post-order pass
+    for u in post
+        if u <= nt
+            st = tip_states[u]
+            (1 <= st <= m) || return -Inf
+            hu = heights[u]
+            wt = (use_rho_at_tips && hu <= contemporaneous_tol && rho_f[st] > 0.0) ? rho_f[st] : psi[st]
+            wt > 0.0 || return -Inf
+            D_node[st, u] = 1.0
+            log_scale += log(wt)
+        else
+            length(children[u]) == 2 || return -Inf
+            c1, c2 = children[u][1], children[u][2]
+            d1 = view(D_top, :, c1)
+            d2 = view(D_top, :, c2)
+            s_sum = 0.0
+            @inbounds for i in 1:m
+                acc = node_mult * lambda[i, i] * d1[i] * d2[i]
+                for j in 1:m
+                    j == i && continue
+                    lij = lambda[i, j]
+                    lij != 0.0 && (acc += (0.5 * node_mult) * lij * (d1[i] * d2[j] + d1[j] * d2[i]))
+                end
+                D_node[i, u] = acc
+                s_sum += acc
+            end
+            (s_sum > 0.0 && isfinite(s_sum)) || return -Inf
+            inv_s = 1.0 / s_sum
+            @inbounds for i in 1:m
+                D_node[i, u] *= inv_s
+            end
+            log_scale += log(s_sum)
+        end
+
+        p = parent[u]
+        if p > 0
+            tc = heights[u]
+            tp = heights[p]
+            tp > tc || return -Inf
+            Pu, lsu = _mtbd_branch_propagator(sol_E, tc, tp, lambda, Q, mu, psi)
+            P_edge[u] = Pu
+            du_top = Pu * view(D_node, :, u)
+            s_top = sum(du_top)
+            (s_top > 0.0 && isfinite(s_top)) || return -Inf
+            inv_st = 1.0 / s_top
+            @inbounds for i in 1:m
+                D_top[i, u] = du_top[i] * inv_st
+            end
+            log_scale += lsu + log(s_top)
+        end
+    end
+
+    root_lik = 0.0
+    @inbounds for i in 1:m
+        root_lik += rp_f[i] * D_node[i, r]
+    end
+    (root_lik > 0.0 && isfinite(root_lik)) || return -Inf
+    ll = log_scale + log(root_lik)
+
+    surv_root_grad = 0.0
+    if condition_survival
+        E_root = sol_E(t_root)
+        surv = 0.0
+        @inbounds for i in 1:m
+            surv += rp_f[i] * (1.0 - E_root[i])
+        end
+        (surv > 0.0 && isfinite(surv)) || return -Inf
+        ll -= log(surv)
+        dE_root = zeros(Float64, m)
+        _mtbd_E_rhs!(dE_root, E_root, lambda, Q, mu, psi)
+        num_s = 0.0
+        @inbounds for i in 1:m
+            num_s += rp_f[i] * dE_root[i]
+        end
+        surv_root_grad = num_s / surv
+    end
+
+    # 2. Pre-order adjoint pass: exact O(N) height gradients for all internal nodes!
+    U_node = zeros(Float64, m, ntot)
+    s_rp = sum(rp_f)
+    @inbounds for i in 1:m
+        U_node[i, r] = s_rp > 0.0 ? rp_f[i] / s_rp : (1.0 / m)
+    end
+    M_u = zeros(Float64, m, m)
+    v1 = zeros(Float64, m)
+    v2 = zeros(Float64, m)
+    tmp = zeros(Float64, m)
+
+    for u in order
+        u <= nt && continue
+        hu = heights[u]
+        _mtbd_branch_M!(M_u, sol_E(hu), lambda, Q, mu, psi)
+        c1, c2 = children[u][1], children[u][2]
+        uu = view(U_node, :, u)
+        d1 = view(D_top, :, c1)
+        d2 = view(D_top, :, c2)
+        fill!(v1, 0.0)
+        fill!(v2, 0.0)
+        @inbounds for i in 1:m
+            ui = uu[i]
+            ui == 0.0 && continue
+            v1[i] += ui * node_mult * lambda[i, i] * d2[i]
+            v2[i] += ui * node_mult * lambda[i, i] * d1[i]
+            for j in 1:m
+                j == i && continue
+                lij = lambda[i, j]
+                lij == 0.0 && continue
+                hl = 0.5 * node_mult * lij
+                v1[i] += ui * hl * d2[j]
+                v1[j] += ui * hl * d2[i]
+                v2[j] += ui * hl * d1[i]
+                v2[i] += ui * hl * d1[j]
+            end
+        end
+
+        # Outgoing child edges (u -> c1) and (u -> c2): + (v_c' M(h_u) D_top[c]) / (v_c' D_top[c])
+        gu = 0.0
+        denom1 = dot(v1, d1)
+        if denom1 > 0.0
+            mul!(tmp, M_u, d1)
+            gu += dot(v1, tmp) / denom1
+        end
+        denom2 = dot(v2, d2)
+        if denom2 > 0.0
+            mul!(tmp, M_u, d2)
+            gu += dot(v2, tmp) / denom2
+        end
+
+        # Incoming parent edge (p -> u): - (U_node[u]' M(h_u) D_node[u]) / (U_node[u]' D_node[u])
+        if parent[u] > 0
+            du = view(D_node, :, u)
+            den_u = dot(uu, du)
+            if den_u > 0.0
+                mul!(tmp, M_u, du)
+                gu -= dot(uu, tmp) / den_u
+            end
+        elseif condition_survival
+            gu += surv_root_grad
+        end
+
+        isfinite(gu) && (grad_h[u] += gu)
+
+        # Propagate adjoint U_node downward to children
+        u1 = transpose(P_edge[c1]) * v1
+        s1 = sum(u1)
+        if s1 > 0.0
+            @inbounds for i in 1:m; U_node[i, c1] = u1[i] / s1; end
+        else
+            @inbounds for i in 1:m; U_node[i, c1] = 1.0 / m; end
+        end
+        u2 = transpose(P_edge[c2]) * v2
+        s2 = sum(u2)
+        if s2 > 0.0
+            @inbounds for i in 1:m; U_node[i, c2] = u2[i] / s2; end
+        else
+            @inbounds for i in 1:m; U_node[i, c2] = 1.0 / m; end
+        end
+    end
+
+    return ll
+end
