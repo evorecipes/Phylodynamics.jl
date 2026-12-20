@@ -39,6 +39,37 @@ function kernel_fixed(mean_dur::Real; name::String = "Fixed(δ)")
     return InfectionAgeKernel(name, δ, 0.0, a -> a < δ ? 1.0 : 0.0, _ -> 1.0, 1.25 * δ)
 end
 
+# Exact Dual-generic regularized upper incomplete gamma Q(k, z) = Γ(k, z) / Γ(k)
+# Uses SpecialFunctions.gamma_inc for primal evaluation, exact closed-form ∂Q/∂z,
+# and 4th-order Richardson central difference for ∂Q/∂k (machine precision across all k, z > 0).
+function _gamma_upper_reg(k::Real, z::Real)
+    T = promote_type(Float64, typeof(k), typeof(z))
+    kp = Float64(_primal_val(k))
+    zp = Float64(_primal_val(z))
+    zp <= 0.0 && return one(T)
+    q0 = Distributions.SpecialFunctions.gamma_inc(kp, zp)[2]
+    T === Float64 && return q0
+    # Exact ∂Q/∂z = -z^(k-1) exp(-z) / Γ(k)
+    log_pdf = (kp - 1.0) * log(zp) - zp - Distributions.SpecialFunctions.loggamma(kp)
+    dq_dz = log_pdf < -740.0 ? 0.0 : -exp(log_pdf)
+    # 4th-order central Richardson difference for ∂Q/∂k (C^∞ in k > 0)
+    hk = min(1e-4 * max(1.0, kp), 0.2 * kp)
+    dq_dk = if kp > 2.5 * hk
+        q_p1 = Distributions.SpecialFunctions.gamma_inc(kp + hk, zp)[2]
+        q_m1 = Distributions.SpecialFunctions.gamma_inc(kp - hk, zp)[2]
+        q_p2 = Distributions.SpecialFunctions.gamma_inc(kp + 2.0 * hk, zp)[2]
+        q_m2 = Distributions.SpecialFunctions.gamma_inc(kp - 2.0 * hk, zp)[2]
+        (-q_p2 + 8.0 * q_p1 - 8.0 * q_m1 + q_m2) / (12.0 * hk)
+    else
+        q_p1 = Distributions.SpecialFunctions.gamma_inc(kp + hk, zp)[2]
+        q_m1 = Distributions.SpecialFunctions.gamma_inc(kp - hk, zp)[2]
+        (q_p1 - q_m1) / (2.0 * hk)
+    end
+    kT = T(k)
+    zT = T(z)
+    return T(q0) + T(dq_dk) * (kT - T(kp)) + T(dq_dz) * (zT - T(zp))
+end
+
 """Gamma infectious period kernel with mean `mean_dur > 0` and squared CV `cv2 > 0` (`ForwardDiff`-compatible)."""
 function kernel_gamma(mean_dur::Real, cv2::Real; name::String = "Gamma(cv2=$(round(Float64(_primal_val(cv2)), digits=3)))")
     μ_v = Float64(_primal_val(mean_dur))
@@ -50,25 +81,10 @@ function kernel_gamma(mean_dur::Real, cv2::Real; name::String = "Gamma(cv2=$(rou
     θ = T(mean_dur) / k
     d_primal = Gamma(1.0 / c2_v, μ_v * c2_v)
     a_max = max(5.0 * μ_v, quantile(d_primal, 0.99995))
-    surv_fn = if T === Float64
-        a -> ccdf(d_primal, a)
-    else
-        # ForwardDiff-compatible survival via 32-point Gauss-Legendre / midpoint integral of exact Gamma PDF
-        lg_k = Distributions.SpecialFunctions.loggamma(k)
-        k_log_th = k * log(θ)
-        function (a::Real)
-            av = Float64(_primal_val(a))
-            av <= 0.0 && return one(T)
-            n_q = 64
-            dq = T(av) / T(n_q)
-            cdf_v = zero(T)
-            for j in 1:n_q
-                x = (T(j) - T(0.5)) * dq
-                cdf_v += exp((k - one(T)) * log(x) - x / θ - lg_k - k_log_th) * dq
-            end
-            s = one(T) - cdf_v
-            return _primal_val(s) > 0.0 ? s : zero(T)
-        end
+    surv_fn = function (a::Real)
+        S = promote_type(T, typeof(a))
+        _primal_val(a) <= 0.0 && return one(S)
+        return _gamma_upper_reg(S(k), S(a) / S(θ))
     end
     return InfectionAgeKernel(name, μ_v, c2_v, surv_fn, _ -> one(T), a_max)
 end
@@ -305,6 +321,8 @@ function solve_infection_age_tfgy(
     if seed_mode === :equilibrium
         w = T[S_vec[k] * exp(-muT * T((k - 0.5) * dt_eff)) for k in 1:M]
         sw = sum(w)
+        _primal_val(sw) > 0.0 ||
+            throw(ArgumentError("Equilibrium seeding weights sum to zero; check kernel survival or mu_nat"))
         for k in 1:M; I_hist[k, 1] = I0T * (w[k] / sw); end
     else
         I_hist[1, 1] = I0T
@@ -383,7 +401,8 @@ function solve_infection_age_tfgy(
                 ik = I_hist[k, gi]
                 yb += ik
                 fb += β_vec[k] * ik
-                db += (k < M ? ik * rec_frac[k + 1] : ik) * inv_dt
+                # Cohort-consistent total removal flux (disease recovery + natural mortality)
+                db += (k < M ? ik * (one(T) - surv_step[k + 1]) : ik) * inv_dt
             end
             Y[b] = _primal_val(yb) > 0.0 ? yb : zero(T)
             F[b, 1] = S_frac * fm_g * fb

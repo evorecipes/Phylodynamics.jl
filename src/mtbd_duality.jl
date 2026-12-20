@@ -124,6 +124,86 @@ function _mtbd_branch_M!(
     return M
 end
 
+# Adaptive boundary-layer subdivision monitoring the FULL MTBD branch generator M(E(t))
+# (capturing both diagonal and off-diagonal cross-deme λ_ij E_j variation).
+function _mtbd_adaptive_intervals(
+    sol_E,
+    lambda_p::Matrix{Float64},
+    Q_p::Matrix{Float64},
+    mu_p::Vector{Float64},
+    psi_p::Vector{Float64},
+    tc::Float64,
+    tp::Float64,
+    bds_scale::Float64;
+    dM_tol::Float64 = 0.04,
+    hdM_tol::Float64 = 0.01,
+    curv_tol::Float64 = 2e-4,
+    max_depth::Int = 16
+)
+    m = length(mu_p)
+    Ma = Matrix{Float64}(undef, m, m)
+    Mm = Matrix{Float64}(undef, m, m)
+    Mb = Matrix{Float64}(undef, m, m)
+    Mq = Matrix{Float64}(undef, m, m)
+    Ea = Vector{Float64}(undef, m)
+    Em = Vector{Float64}(undef, m)
+    Eb = Vector{Float64}(undef, m)
+    Eq = Vector{Float64}(undef, m)
+    intervals = Tuple{Float64, Float64, Bool}[]
+    stack = Tuple{Float64, Float64, Int}[(tc, tp, 0)]
+    while !isempty(stack)
+        a, b, depth = pop!(stack)
+        h = b - a
+        mid = 0.5 * (a + b)
+        ea_r = sol_E(a); em_r = sol_E(mid); eb_r = sol_E(b)
+        @inbounds for i in 1:m
+            Ea[i] = Float64(_primal_val(ea_r[i]))
+            Em[i] = Float64(_primal_val(em_r[i]))
+            Eb[i] = Float64(_primal_val(eb_r[i]))
+        end
+        _mtbd_branch_M!(Ma, Ea, lambda_p, Q_p, mu_p, psi_p)
+        _mtbd_branch_M!(Mm, Em, lambda_p, Q_p, mu_p, psi_p)
+        _mtbd_branch_M!(Mb, Eb, lambda_p, Q_p, mu_p, psi_p)
+        dM = 0.0
+        curv = 0.0
+        @inbounds for i in 1:m
+            r_am = 0.0; r_mb = 0.0; r_ab = 0.0; r_cv = 0.0
+            for j in 1:m
+                r_am += abs(Mm[i, j] - Ma[i, j])
+                r_mb += abs(Mb[i, j] - Mm[i, j])
+                r_ab += abs(Mb[i, j] - Ma[i, j])
+                r_cv += abs(Ma[i, j] - 2.0 * Mm[i, j] + Mb[i, j])
+            end
+            dm_i = max(r_am, r_mb, r_ab)
+            dm_i > dM && (dM = dm_i)
+            r_cv > curv && (curv = r_cv)
+        end
+        if dM < 1e-11 && depth == 0 && h * bds_scale > 1.0
+            for tq in (a + 0.25 * h, a + 0.75 * h)
+                eq_r = sol_E(tq)
+                @inbounds for i in 1:m; Eq[i] = Float64(_primal_val(eq_r[i])); end
+                _mtbd_branch_M!(Mq, Eq, lambda_p, Q_p, mu_p, psi_p)
+                @inbounds for i in 1:m
+                    rq = 0.0
+                    for j in 1:m
+                        rq += abs(Mq[i, j] - Mm[i, j])
+                    end
+                    rq > dM && (dM = rq)
+                end
+            end
+        end
+        if dM < 1e-11
+            push!(intervals, (a, b, true))
+        elseif depth >= max_depth || (dM <= dM_tol && h * dM <= hdM_tol && curv <= curv_tol)
+            push!(intervals, (a, b, false))
+        else
+            push!(stack, (mid, b, depth + 1))
+            push!(stack, (a, mid, depth + 1))
+        end
+    end
+    return intervals
+end
+
 # Propagate general MTBD branch [tc, tp] using adaptive 4th-order Gauss-Legendre Magnus
 function _mtbd_branch_propagator(
     sol_E,
@@ -139,10 +219,13 @@ function _mtbd_branch_propagator(
     if dt_total <= 0.0
         return Matrix{T}(I, m, m), zero(T)
     end
-    # Use adaptive boundary-layer subdivision matching saasi.jl
-    lam_eff = Float64[sum(_primal_val(lambda[i, j]) for j in 1:m) for i in 1:m]
-    bds_scale = maximum(lam_eff[i] + _primal_val(mu[i]) + _primal_val(psi[i]) for i in 1:m)
-    intervals = _saasi_adaptive_intervals(sol_E, lam_eff, tc, tp, bds_scale)
+    lam_p = Float64[_primal_val(lambda[i, j]) for i in 1:m, j in 1:m]
+    Q_p = Float64[_primal_val(Q[i, j]) for i in 1:m, j in 1:m]
+    mu_p = Float64[_primal_val(mu[i]) for i in 1:m]
+    psi_p = Float64[_primal_val(psi[i]) for i in 1:m]
+    lam_eff = Float64[sum(lam_p[i, j] for j in 1:m) for i in 1:m]
+    bds_scale = maximum(lam_eff[i] + mu_p[i] + psi_p[i] for i in 1:m)
+    intervals = _mtbd_adaptive_intervals(sol_E, lam_p, Q_p, mu_p, psi_p, tc, tp, bds_scale)
     c1 = 0.5 - sqrt(3.0) / 6.0
     c2 = 0.5 + sqrt(3.0) / 6.0
     a_comm = sqrt(3.0) / 12.0
@@ -1134,6 +1217,7 @@ function mtbd_loglik_and_height_grad!(
     v1 = zeros(Float64, m)
     v2 = zeros(Float64, m)
     tmp = zeros(Float64, m)
+    h_buf = zeros(Float64, ntot)
 
     for u in order
         u <= nt && continue
@@ -1165,46 +1249,41 @@ function mtbd_loglik_and_height_grad!(
         # Outgoing child edges (u -> c1) and (u -> c2): + (v_c' M(h_u) D_top[c]) / (v_c' D_top[c])
         gu = 0.0
         denom1 = dot(v1, d1)
-        if denom1 > 0.0
-            mul!(tmp, M_u, d1)
-            gu += dot(v1, tmp) / denom1
-        end
+        denom1 > 0.0 || return -Inf
+        mul!(tmp, M_u, d1)
+        gu += dot(v1, tmp) / denom1
         denom2 = dot(v2, d2)
-        if denom2 > 0.0
-            mul!(tmp, M_u, d2)
-            gu += dot(v2, tmp) / denom2
-        end
+        denom2 > 0.0 || return -Inf
+        mul!(tmp, M_u, d2)
+        gu += dot(v2, tmp) / denom2
 
         # Incoming parent edge (p -> u): - (U_node[u]' M(h_u) D_node[u]) / (U_node[u]' D_node[u])
         if parent[u] > 0
             du = view(D_node, :, u)
             den_u = dot(uu, du)
-            if den_u > 0.0
-                mul!(tmp, M_u, du)
-                gu -= dot(uu, tmp) / den_u
-            end
+            den_u > 0.0 || return -Inf
+            mul!(tmp, M_u, du)
+            gu -= dot(uu, tmp) / den_u
         elseif condition_survival
             gu += surv_root_grad
         end
 
-        isfinite(gu) && (grad_h[u] += gu)
+        isfinite(gu) || return -Inf
+        h_buf[u] = gu
 
         # Propagate adjoint U_node downward to children
         u1 = transpose(P_edge[c1]) * v1
         s1 = sum(u1)
-        if s1 > 0.0
-            @inbounds for i in 1:m; U_node[i, c1] = u1[i] / s1; end
-        else
-            @inbounds for i in 1:m; U_node[i, c1] = 1.0 / m; end
-        end
+        (s1 > 0.0 && isfinite(s1)) || return -Inf
+        @inbounds for i in 1:m; U_node[i, c1] = u1[i] / s1; end
         u2 = transpose(P_edge[c2]) * v2
         s2 = sum(u2)
-        if s2 > 0.0
-            @inbounds for i in 1:m; U_node[i, c2] = u2[i] / s2; end
-        else
-            @inbounds for i in 1:m; U_node[i, c2] = 1.0 / m; end
-        end
+        (s2 > 0.0 && isfinite(s2)) || return -Inf
+        @inbounds for i in 1:m; U_node[i, c2] = u2[i] / s2; end
     end
 
+    @inbounds for u in (nt + 1):ntot
+        grad_h[u] += h_buf[u]
+    end
     return ll
 end

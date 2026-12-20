@@ -450,5 +450,6 @@ include("coalescent_symbolics.jl")
     include("tree_dating_and_zoonosis.jl")
     include("test_saasi.jl")
     include("test_mtbd_duality.jl")
+    include("test_audit_regressions.jl")
 
 end

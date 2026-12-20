@@ -1047,7 +1047,9 @@ function sc_mgp_surrogate_tree_pass(
         end
     end
 
-    # Unsampled infected penalty at contemporaneous rho-sampling pulses
+    # Unsampled infected penalty at contemporaneous rho-sampling pulses.
+    # For ρk >= 1.0, use a smooth Poisson excess-prevalence log-factor (-n_unsamp) instead of
+    # hard -Inf so the surrogate preserves positive support wherever the stochastic PF does.
     if include_sampling && has_rho
         @inbounds for r_i in eachindex(rho_pulses)
             rp = rho_pulses[r_i]
@@ -1057,7 +1059,7 @@ function sc_mgp_surrogate_tree_pass(
                 ρk > 0.0 || continue
                 n_unsamp = max(0.0, ws.Y_t[k] - rho_sampled[k, r_i])
                 if ρk >= 1.0
-                    n_unsamp > 1e-6 && return -Inf
+                    n_unsamp > 0.0 && (ll_samp -= n_unsamp)
                 elseif n_unsamp > 0.0
                     ll_samp += n_unsamp * log1p(-ρk)
                 end
@@ -1689,45 +1691,49 @@ function sc_mgp_surrogate_loglik_ad(
         u0_primal = Float64[_primal_val(x) for x in u0_t]
         max_rate = 0.0
         tot_u0 = sum(max(0.0, x) for x in u0_primal)
-        for rx in model.reactions
-            r = if !rx.has_custom_rate
-                rv = rx.rate_param_idx > 0 ? abs(pv_primal[rx.rate_param_idx] * rx.rate_scale) : abs(rx.rate_scale)
-                if rx.div_pop
-                    pop_val = rx.pop_param_idx > 0 ? pv_primal[rx.pop_param_idx] : max(1.0, tot_u0)
-                    pop_val > 0.0 && (rv /= pop_val)
+        n_ep = isnothing(skyline) ? 1 : length(skyline.epoch_params)
+        for ep_i in 1:n_ep
+            pv_e = isnothing(skyline) ? pv_primal : skyline.epoch_params[ep_i]
+            for rx in model.reactions
+                r = if !rx.has_custom_rate
+                    rv = rx.rate_param_idx > 0 ? abs(pv_e[rx.rate_param_idx] * rx.rate_scale) : abs(rx.rate_scale)
+                    if rx.div_pop
+                        pop_val = rx.pop_param_idx > 0 ? pv_e[rx.pop_param_idx] : max(1.0, tot_u0)
+                        pop_val > 0.0 && (rv /= pop_val)
+                    end
+                    rv
+                else
+                    abs(_eval_custom_rate_f64(rx, u0_primal, pv_e, 0.5 * (_primal_val(t0_t) + _primal_val(tf_t))))
                 end
-                rv
-            else
-                abs(_eval_custom_rate_f64(rx, u0_primal, pv_primal, 0.5 * (_primal_val(t0_t) + _primal_val(tf_t))))
-            end
-            if !rx.only_use_rate && (length(rx.reactant_idx) >= 2 || any(>(1), rx.reactant_stoich))
-                max_u = 1.0
-                for ri in rx.reactant_idx
-                    u0_primal[ri] > max_u && (max_u = u0_primal[ri])
+                if !rx.only_use_rate && (length(rx.reactant_idx) >= 2 || any(>(1), rx.reactant_stoich))
+                    max_u = 1.0
+                    for ri in rx.reactant_idx
+                        u0_primal[ri] > max_u && (max_u = u0_primal[ri])
+                    end
+                    r *= max_u
                 end
-                r *= max_u
+                r > max_rate && (max_rate = r)
             end
-            r > max_rate && (max_rate = r)
-        end
-        for k in 1:m
-            ψk = model.ψ_param_idx[k] > 0 ? pv_primal[model.ψ_param_idx[k]] : 0.0
-            χk = model.χ_param_idx[k] > 0 ? pv_primal[model.χ_param_idx[k]] : 0.0
-            (ψk + χk) > max_rate && (max_rate = ψk + χk)
+            for k in 1:m
+                ψk = model.ψ_param_idx[k] > 0 ? pv_e[model.ψ_param_idx[k]] : 0.0
+                χk = model.χ_param_idx[k] > 0 ? pv_e[model.χ_param_idx[k]] : 0.0
+                (ψk + χk) > max_rate && (max_rate = ψk + χk)
+            end
         end
         isfinite(max_rate) || return T(-Inf)
-        for j in 1:(ng - 1)
-            ta = t_grid[j]; tb = t_grid[j + 1]
-            for i in 1:n_sp; ut[i] = X_ref[i, j]; end
-            seg_dt = tb - ta
+
+        function _rk4_subseg_ad!(ta_s, tb_s, pv_seg)
+            seg_dt = tb_s - ta_s
+            _primal_val(seg_dt) <= 0.0 && return (true, zero(T))
             raw_sub = max_rate * _primal_val(seg_dt) / 0.30
             n_sub_seg = (!isfinite(raw_sub) || raw_sub >= 32.0) ? 32 : max(1, ceil(Int, raw_sub))
             h = seg_dt / T(n_sub_seg)
             h6 = h / T(6.0)
+            dΛ = zero(T)
             for s_i in 1:n_sub_seg
-                ts0 = ta + T(s_i - 1) * h
+                ts0 = ta_s + T(s_i - 1) * h
                 tsm = ts0 + T(0.5) * h
                 ts1 = ts0 + h
-                pv_seg = isnothing(skyline) ? pv_t : Vector{T}(skyline_params_at(skyline, _primal_val(tsm)))
                 s1 = _tot_samp_ad(ut, model, pv_seg)
                 _det_rhs_ad!(k1x, ut, model, pv_seg, ts0)
                 for i in 1:n_sp; v = ut[i] + T(0.5) * h * k1x[i]; um[i] = _primal_val(v) > 0.0 ? v : zero(T); end
@@ -1741,12 +1747,41 @@ function sc_mgp_surrogate_loglik_ad(
                 _det_rhs_ad!(k4x, um, model, pv_seg, ts1)
                 for i in 1:n_sp
                     v = ut[i] + h6 * (k1x[i] + T(2.0) * k2x[i] + T(2.0) * k3x[i] + k4x[i])
-                    (isfinite(_primal_val(v)) && _primal_val(v) < 1e100) || return T(-Inf)
+                    (isfinite(_primal_val(v)) && _primal_val(v) < 1e100) || return (false, zero(T))
                     ut[i] = _primal_val(v) > 0.0 ? v : zero(T)
                 end
-                Λ_samp += h6 * (s1 + T(2.0) * s2 + T(2.0) * s3 + s4)
-                (isfinite(_primal_val(Λ_samp)) && _primal_val(Λ_samp) < 1e100) || return T(-Inf)
+                dΛ += h6 * (s1 + T(2.0) * s2 + T(2.0) * s3 + s4)
+                (isfinite(_primal_val(dΛ)) && _primal_val(dΛ) < 1e100) || return (false, zero(T))
             end
+            return (true, dΛ)
+        end
+
+        for j in 1:(ng - 1)
+            ta = t_grid[j]; tb = t_grid[j + 1]
+            for i in 1:n_sp; ut[i] = X_ref[i, j]; end
+            if isnothing(skyline) || isempty(skyline.change_times)
+                pv_seg = isnothing(skyline) ? pv_t : Vector{T}(skyline.epoch_params[1])
+                ok_s, dΛ = _rk4_subseg_ad!(ta, tb, pv_seg)
+                ok_s || return T(-Inf)
+                Λ_samp += dΛ
+            else
+                ta_cur = ta
+                for tc in skyline.change_times
+                    if tc > _primal_val(ta_cur) && tc < _primal_val(tb)
+                        tc_t = T(tc)
+                        pv_seg = Vector{T}(skyline_params_at(skyline, 0.5 * (_primal_val(ta_cur) + tc)))
+                        ok_s, dΛ = _rk4_subseg_ad!(ta_cur, tc_t, pv_seg)
+                        ok_s || return T(-Inf)
+                        Λ_samp += dΛ
+                        ta_cur = tc_t
+                    end
+                end
+                pv_seg = Vector{T}(skyline_params_at(skyline, 0.5 * (_primal_val(ta_cur) + _primal_val(tb))))
+                ok_s, dΛ = _rk4_subseg_ad!(ta_cur, tb, pv_seg)
+                ok_s || return T(-Inf)
+                Λ_samp += dΛ
+            end
+            (isfinite(_primal_val(Λ_samp)) && _primal_val(Λ_samp) < 1e100) || return T(-Inf)
             for i in 1:n_sp; X_ref[i, j + 1] = ut[i]; end
         end
     else
@@ -2036,42 +2071,90 @@ function sc_mgp_surrogate_loglik_ad(
                 include_sampling && return T(-Inf)
                 Z_fb = zero(T)
                 for k in 1:m
-                    wk = (hint > 0 && hint <= m) ? (k == hint ? one(T) : zero(T)) : T(1.0 / m)
+                    if hint > 0 && hint <= m
+                        wk = (k == hint) ? one(T) : zero(T)
+                    else
+                        rk = (ψ_idx[k] > 0 ? pv_ev[ψ_idx[k]] : zero(T)) + (χ_idx[k] > 0 ? pv_ev[χ_idx[k]] : zero(T))
+                        yk_m = _primal_val(Y_t[k]) > min_y ? Y_t[k] : T(min_y)
+                        wk = _primal_val(rk) > 0.0 ? rk : (model.can_sample[k] ? yk_m : zero(T))
+                    end
                     w_buf[k] = wk; Z_fb += wk
                 end
-                for k in 1:m; P[k, par] = w_buf[k] / Z_fb; end
+                if _primal_val(Z_fb) <= 0.0
+                    for k in 1:m
+                        yk_m = _primal_val(Y_t[k]) > min_y ? Y_t[k] : T(min_y)
+                        w_buf[k] = yk_m; Z_fb += yk_m
+                    end
+                end
+                inv_Z = one(T) / Z_fb
+                for k in 1:m; P[k, par] = w_buf[k] * inv_Z; end
             end
         elseif ev_type == MGP_INLINE_SAMPLE
             par = ev.par_slot; ch = ev.child_slots[1]
             r_idx = has_rho ? _find_rho_pulse_idx(rho_pulses, _primal_val(tb)) : 0
+            if r_idx > 0 && rho_pulses[r_idx].destructive
+                return T(-Inf)
+            end
             pv_ev = isnothing(skyline) ? pv_t : Vector{T}(skyline_params_at(skyline, _primal_val(tb)))
             _interp_fgy_ad!(tb, false)
             hint = ev.deme_hint
             Z = zero(T)
+            sum_ψ = zero(T)
             for k in 1:m
                 if hint > 0 && hint <= m && k != hint
                     w_buf[k] = zero(T)
                 else
                     rk = r_idx > 0 ? T(_rho_for_deme(rho_pulses[r_idx], k)) : (ψ_idx[k] > 0 ? pv_ev[ψ_idx[k]] : zero(T))
+                    sum_ψ += rk
                     wk = rk * P[k, ch]
                     w_buf[k] = wk; Z += wk
                 end
             end
-            if _primal_val(Z) > 0.0 && isfinite(_primal_val(Z))
-                inv_Z = one(T) / Z
-                for k in 1:m
-                    pk = w_buf[k] * inv_Z
-                    P[k, par] = pk
-                    r_idx > 0 && (rho_sampled[k, r_idx] += pk)
-                end
-                include_sampling && (ll_samp += log(Z))
-            else
-                include_sampling && return T(-Inf)
-                for k in 1:m; P[k, par] = P[k, ch]; end
+            (_primal_val(Z) > 0.0 && isfinite(_primal_val(Z))) || return T(-Inf)
+            inv_Z = one(T) / Z
+            for k in 1:m
+                pk = w_buf[k] * inv_Z
+                P[k, par] = pk
+                r_idx > 0 && (rho_sampled[k, r_idx] += pk)
+            end
+            if include_sampling
+                ll_samp += log(Z)
+            elseif _primal_val(sum_ψ) > 0.0
+                ll_coal += log(Z / sum_ψ)
             end
         elseif ev_type == MGP_BRANCH
-            par = ev.par_slot; nc = length(ev.child_slots)
-            if nc == 2
+            par = ev.par_slot
+            c1 = ev.child_slots[1]; c2 = ev.child_slots[2]
+            _interp_fgy_ad!(tb, true)
+            for k in 1:m; pu_buf[k] = P[k, c1]; pv_buf[k] = P[k, c2]; end
+            corate = zero(T)
+            hint = ev.deme_hint
+            for k in 1:m
+                if hint > 0 && hint <= m && k != hint
+                    w_buf[k] = zero(T); continue
+                end
+                inv_Yk = one(T) / Y_t[k]
+                pu_k = pu_buf[k] * inv_Yk; pv_k = pv_buf[k] * inv_Yk
+                s_v = zero(T); s_u = zero(T)
+                for l in 1:m
+                    fkl = F_t[k, l]
+                    if _primal_val(fkl) > 0.0
+                        inv_Yl = one(T) / Y_t[l]
+                        s_v += fkl * (pv_buf[l] * inv_Yl)
+                        s_u += fkl * (pu_buf[l] * inv_Yl)
+                    end
+                end
+                wk = pu_k * s_v + pv_k * s_u
+                w_buf[k] = wk; corate += wk
+            end
+            (_primal_val(corate) > 0.0 && isfinite(_primal_val(corate))) || return T(-Inf)
+            if par > 0
+                inv_c = one(T) / corate
+                for k in 1:m; P[k, par] = w_buf[k] * inv_c; end
+            end
+            ll_coal += log(corate)
+        elseif ev_type == MGP_ROOT
+            if length(ev.child_slots) == 2
                 c1 = ev.child_slots[1]; c2 = ev.child_slots[2]
                 _interp_fgy_ad!(tb, true)
                 for k in 1:m; pu_buf[k] = P[k, c1]; pv_buf[k] = P[k, c2]; end
@@ -2096,55 +2179,16 @@ function sc_mgp_surrogate_loglik_ad(
                     w_buf[k] = wk; corate += wk
                 end
                 (_primal_val(corate) > 0.0 && isfinite(_primal_val(corate))) || return T(-Inf)
-                if par > 0
-                    inv_c = one(T) / corate
-                    for k in 1:m; P[k, par] = w_buf[k] * inv_c; end
-                end
                 ll_coal += log(corate)
-            elseif nc > 2
-                cur = ev.child_slots[1]
-                for ci in 2:nc
-                    nxt = ev.child_slots[ci]
-                    dst_sl = (ci == nc) ? par : cur
-                    _interp_fgy_ad!(tb, true)
-                    for k in 1:m; pu_buf[k] = P[k, cur]; pv_buf[k] = P[k, nxt]; end
-                    corate = zero(T)
-                    for k in 1:m
-                        inv_Yk = one(T) / Y_t[k]
-                        pu_k = pu_buf[k] * inv_Yk; pv_k = pv_buf[k] * inv_Yk
-                        s_v = zero(T); s_u = zero(T)
-                        for l in 1:m
-                            fkl = F_t[k, l]
-                            if _primal_val(fkl) > 0.0
-                                inv_Yl = one(T) / Y_t[l]
-                                s_v += fkl * (pv_buf[l] * inv_Yl)
-                                s_u += fkl * (pu_buf[l] * inv_Yl)
-                            end
-                        end
-                        wk = pu_k * s_v + pv_k * s_u
-                        w_buf[k] = wk; corate += wk
-                    end
-                    (_primal_val(corate) > 0.0 && isfinite(_primal_val(corate))) || return T(-Inf)
-                    if dst_sl > 0
-                        inv_c = one(T) / corate
-                        for k in 1:m; P[k, dst_sl] = w_buf[k] * inv_c; end
-                    end
-                    ll_coal += log(corate)
-                    cur = dst_sl
-                end
-            end
-        elseif ev_type == MGP_ROOT
-            ch = ev.child_slots[1]
-            hint = ev.deme_hint
-            if hint > 0 && hint <= m
-                ph = P[hint, ch]
+            elseif ev.deme_hint > 0 && ev.deme_hint <= m && !isempty(ev.child_slots)
+                ph = P[ev.deme_hint, ev.child_slots[1]]
                 _primal_val(ph) > 0.0 || return T(-Inf)
                 ll_coal += log(ph)
             end
         end
     end
 
-    # Deterministic rho-pulse survival
+    # Deterministic rho-pulse survival (smooth Poisson survival at ρk >= 1.0 to preserve support)
     if include_sampling && has_rho
         for (r_i, rp) in enumerate(rho_pulses)
             _interp_fgy_ad!(T(rp.time), false)
@@ -2154,7 +2198,7 @@ function sc_mgp_surrogate_loglik_ad(
                 yk = _primal_val(Y_t[k]) > 0.0 ? Y_t[k] : zero(T)
                 unsamp = yk - rho_sampled[k, r_i]
                 if ρk >= 1.0
-                    _primal_val(unsamp) > 1e-6 && return T(-Inf)
+                    _primal_val(unsamp) > 0.0 && (ll_samp -= unsamp)
                 elseif _primal_val(unsamp) > 0.0
                     ll_samp += unsamp * T(log1p(-ρk))
                 end
@@ -2204,8 +2248,10 @@ function sc_mgp_surrogate_loglik_ad(
                 ll_cases += T(y_c) * log(μ_c) - μ_c - T(Distributions.loggamma(y_c + 1.0))
             else
                 r_nb = T(case_data.dispersion)
+                p_nb_raw = r_nb / (r_nb + μ_c)
+                p_nb = _primal_val(p_nb_raw) < 1e-12 ? T(1e-12) : (_primal_val(p_nb_raw) > 1.0 - 1e-12 ? T(1.0 - 1e-12) : p_nb_raw)
                 ll_cases += T(Distributions.loggamma(y_c + case_data.dispersion) - Distributions.loggamma(case_data.dispersion) - Distributions.loggamma(y_c + 1.0)) +
-                            r_nb * log(r_nb / (r_nb + μ_c)) + T(y_c) * log(μ_c / (r_nb + μ_c))
+                            r_nb * log(p_nb) + T(y_c) * log(one(T) - p_nb)
             end
         end
     end

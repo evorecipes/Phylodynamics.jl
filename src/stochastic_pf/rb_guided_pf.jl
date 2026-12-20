@@ -908,6 +908,9 @@ mutable struct PFPrefixCheckpoint
     mode::Symbol
     lineage_mode::Symbol
     guide_mode::Symbol
+    used_sc_bridge::Bool
+    model_key::UInt64
+    config_key::UInt64
     u0_f::Vector{Float64}
     pvec::Vector{Float64}
     t0::Float64
@@ -927,6 +930,81 @@ end
     return h
 end
 
+function _pf_model_key(model::StochasticPhyloModel)::UInt64
+    h = hash(objectid(model), hash(model.n_species, hash(model.n_demes, hash(length(model.reactions)))))
+    h = hash(model.infected_idx, hash(model.can_sample, hash(model.ψ_param_idx, hash(model.χ_param_idx, h))))
+    return h
+end
+
+function _pf_config_key(kwargs)::UInt64
+    ks = sort!(collect(keys(kwargs)); by = string)
+    h = UInt64(0x51a7b3c9d1e2f304)
+    for k in ks
+        # Exclude per-call seeds / workspace / checkpoint plumbing if ever passed
+        (k === :rng || k === :workspace || k === :sc_guide) && continue
+        h = hash(k, hash(kwargs[k], h))
+    end
+    return h
+end
+
+function _mgp_event_keys_full(tree::MGPTree, rho_pulses, case_data)::Vector{UInt64}
+    n_ev = length(tree.events)
+    keys_out = UInt64[_mgp_event_key(ev) for ev in tree.events]
+    if !isnothing(rho_pulses) && !isempty(rho_pulses)
+        ev_rho_idx = zeros(Int, n_ev)
+        ev_rho_is_last = falses(n_ev)
+        ev_rho_end_idx = zeros(Int, n_ev)
+        for (r_i, rp) in enumerate(rho_pulses)
+            last_match = 0
+            for (ei, ev) in enumerate(tree.events)
+                if abs(ev.tbeg - rp.time) <= 1e-9 &&
+                   (ev.type == MGP_TERMINAL_SAMPLE || ev.type == MGP_INLINE_SAMPLE || ev.type == MGP_EPOCH)
+                    ev_rho_idx[ei] = r_i
+                    last_match = ei
+                end
+            end
+            if last_match > 0
+                ev_rho_is_last[last_match] = true
+            else
+                for ei in n_ev:-1:1
+                    if abs(tree.events[ei].tend - rp.time) <= 1e-9
+                        ev_rho_end_idx[ei] = r_i
+                        break
+                    end
+                end
+            end
+        end
+        @inbounds for ei in 1:n_ev
+            keys_out[ei] = hash(ev_rho_idx[ei], hash(ev_rho_is_last[ei], hash(ev_rho_end_idx[ei], keys_out[ei])))
+        end
+    end
+    if !isnothing(case_data)
+        ev_in_case = falses(n_ev)
+        ev_case_bin_end = zeros(Int, n_ev)
+        edges = case_data.t_edges
+        n_bins = length(case_data.counts)
+        for b in 1:n_bins
+            eb0 = edges[b]; eb1 = edges[b + 1]
+            (eb0 >= tree.t0 - 1e-9 && eb1 <= tree.tf + 1e-9) || continue
+            last_in_bin = 0
+            for (ei, ev) in enumerate(tree.events)
+                if ev.tbeg >= eb0 - 1e-9 && ev.tend <= eb1 + 1e-9 &&
+                   (ev.tend > ev.tbeg + 1e-12 || ev.tbeg < eb1 - 1e-9 || (b == n_bins && abs(ev.tend - eb1) <= 1e-9))
+                    ev_in_case[ei] = true
+                    if abs(ev.tend - eb1) <= 1e-9
+                        last_in_bin = ei
+                    end
+                end
+            end
+            last_in_bin > 0 && (ev_case_bin_end[last_in_bin] = b)
+        end
+        @inbounds for ei in 1:n_ev
+            keys_out[ei] = hash(ev_in_case[ei], hash(ev_case_bin_end[ei], keys_out[ei]))
+        end
+    end
+    return keys_out
+end
+
 function _aux_data_key(skyline, rho_pulses, case_data)::Tuple{Bool, UInt64}
     has_aux = !isnothing(skyline) || (!isnothing(rho_pulses) && !isempty(rho_pulses)) || !isnothing(case_data)
     has_aux || return (false, UInt64(0))
@@ -940,18 +1018,22 @@ function _aux_data_key(skyline, rho_pulses, case_data)::Tuple{Bool, UInt64}
         end
     end
     if !isnothing(case_data)
-        h = hash(case_data.t_edges, hash(case_data.counts, hash(case_data.reporting_rate, hash(case_data.obs_model, h))))
+        h = hash(case_data.t_edges, hash(case_data.counts, hash(case_data.reporting_rate,
+            hash(case_data.reporting_param_idx, hash(case_data.obs_model,
+            hash(case_data.dispersion, hash(case_data.count_role, h)))))))
     end
     return (true, h)
 end
 
 """
     pf_prefix_match_index(ckpt::PFPrefixCheckpoint, tree::MGPTree, u0_f, pvec, Np, mode;
-                          skyline=nothing, rho_pulses=nothing, case_data=nothing) -> Int
+                          skyline=nothing, rho_pulses=nothing, case_data=nothing,
+                          model_key=nothing, config_key=nothing,
+                          override_event_seeds=nothing) -> Int
 
-Return the largest checkpointed event index `k` (`0` if none) such that all inputs
-and events `1:k` of `tree` are bit-identical to `ckpt`. Strictly symmetric between
-two trees `(x, y)` sharing `(u0_f, pvec, t0, tf)`.
+Return the largest checkpointed event index `k` (`0` if none) such that all inputs,
+model/config provenance, derived event flags, optional override seeds, and events `1:k`
+of `tree` are bit-identical to `ckpt`. Refuses reuse whenever `ckpt.used_sc_bridge` is true.
 """
 function pf_prefix_match_index(
     ckpt::Union{Nothing, PFPrefixCheckpoint},
@@ -965,8 +1047,14 @@ function pf_prefix_match_index(
     skyline=nothing,
     rho_pulses=nothing,
     case_data=nothing,
+    model_key::Union{Nothing, UInt64}=nothing,
+    config_key::Union{Nothing, UInt64}=nothing,
+    override_event_seeds::Union{Nothing, Vector{UInt64}}=nothing,
 )::Int
     isnothing(ckpt) && return 0
+    ckpt.used_sc_bridge && return 0
+    (model_key === nothing || ckpt.model_key == model_key) || return 0
+    (config_key === nothing || ckpt.config_key == config_key) || return 0
     (ckpt.Np == Np && ckpt.mode === mode && ckpt.lineage_mode === lineage_mode &&
      ckpt.guide_mode === guide_mode && ckpt.t0 == tree.t0 && ckpt.tf == tree.tf) || return 0
     (ckpt.u0_f == u0_f && ckpt.pvec == pvec) || return 0
@@ -978,10 +1066,15 @@ function pf_prefix_match_index(
     #   so events[1:(k+1)] must all match -> max_ok = first_diff - 2)
     (ckpt.m == 1 || guide_mode === :causal) || return 0
 
-    n_cmp = min(length(tree.events), length(ckpt.event_keys))
+    ev_keys_new = _mgp_event_keys_full(tree, rho_pulses, case_data)
+    n_cmp = min(length(ev_keys_new), length(ckpt.event_keys))
+    if override_event_seeds !== nothing
+        n_cmp = min(n_cmp, length(override_event_seeds))
+    end
     first_diff = n_cmp + 1
     @inbounds for i in 1:n_cmp
-        if _mgp_event_key(tree.events[i]) != ckpt.event_keys[i]
+        if ev_keys_new[i] != ckpt.event_keys[i] ||
+           (override_event_seeds !== nothing && override_event_seeds[i] != ckpt.event_seeds[i])
             first_diff = i
             break
         end
@@ -5002,11 +5095,11 @@ function _run_rb_pf_core(
         end
     end
 
-    # When parallel=true, use deterministic per-particle RNGs so results are strictly
-    # thread-count-independent (identical on 1, 2, 4, ... threads) and use :dynamic
-    # scheduling so parallel=true can be nested safely inside multi-threaded MCMC chains.
-    part_rngs = parallel ? _ensure_particle_rngs!(ws, Np, rand(rng, UInt64)) : nothing
+    # When parallel=true (and actually using multiple threads), use deterministic per-particle RNGs
+    # so results are strictly thread-count-independent. Only allocate when use_par is true so single-threaded
+    # runs never bypass event-local seed reconstruction.
     use_par = parallel && Threads.nthreads() > 1 && Np >= 8
+    part_rngs = use_par ? _ensure_particle_rngs!(ws, Np, rand(rng, UInt64)) : nothing
     n_chunks = use_par ? min(Threads.nthreads(), Np) : 1
     chunk_scratches = use_par ? _ensure_thread_scratches!(ws, n_chunks) : nothing
     chunk_stats = use_par ? Vector{NTuple{8, Int}}(undef, n_chunks) : nothing
@@ -5430,11 +5523,16 @@ function pf_loglik_prefix!(
     end
 
     # SCBridgeGuide uses full backward-in-time information on [t0, tf], so prefix reuse is
-    # disabled when sc_use !== nothing (forcing k_reused = 0) to guarantee exact reversibility.
+    # disabled whenever either prev_ckpt or the current call uses sc_guide. Also validate
+    # model identity, full PF kwargs, derived aux-event flags, and override_event_seeds.
+    m_key = _pf_model_key(model)
+    c_key = _pf_config_key(kwargs)
     k_reused = (force_full_replay || !isnothing(sc_use)) ? 0 : pf_prefix_match_index(
         prev_ckpt, tree_eff, u0_f, pv_f, Np, mode;
         lineage_mode = lineage_mode, guide_mode = guide_mode,
         skyline = skyline, rho_pulses = rho_pulses, case_data = case_data,
+        model_key = m_key, config_key = c_key,
+        override_event_seeds = override_event_seeds,
     )
 
     ev_seeds = if !isnothing(override_event_seeds)
@@ -5454,7 +5552,7 @@ function pf_loglik_prefix!(
         s_vec
     end
 
-    ev_keys = UInt64[_mgp_event_key(ev) for ev in tree_eff.events]
+    ev_keys = _mgp_event_keys_full(tree_eff, rho_pulses, case_data)
     has_aux, aux_k = _aux_data_key(skyline, rho_pulses, case_data)
     st_use = stride > 0 ? stride : ((model.n_demes == 1 || guide_mode === :causal) && n_ev <= 160 ? 1 : max(1, ceil(Int, sqrt(n_ev))))
 
@@ -5473,6 +5571,7 @@ function pf_loglik_prefix!(
 
     new_ckpt = PFPrefixCheckpoint(
         model.n_species, model.n_demes, Np, mode, lineage_mode, guide_mode,
+        !isnothing(sc_use), m_key, c_key,
         u0_f, pv_f, tree_eff.t0, tree_eff.tf,
         has_aux, aux_k, ev_keys, ev_seeds, st_use, snaps, -Inf,
     )

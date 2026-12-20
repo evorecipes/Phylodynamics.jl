@@ -50,7 +50,9 @@ function PhaseTypeSpec(name::String, alpha::AbstractVector{<:Real},
     end
     b = -(Amat * ones(T, m))
     all(x -> _primal_val(x) >= -1e-12, b) || throw(ArgumentError("sub-generator row sums must be <= 0"))
-    abs(det(Float64.(_primal_val.(Amat)))) > 1e-15 ||
+    Amat_p = Float64.(_primal_val.(Amat))
+    F_A = lu(Amat_p; check = false)
+    (issuccess(F_A) && isfinite(cond(Amat_p)) && cond(Amat_p) < 1e14) ||
         throw(ArgumentError("sub-generator A must be transient (invertible, with nonzero exit hazard)"))
     b = T[_primal_val(x) > 0.0 ? x : zero(T) for x in b]
     e = (-Amat') \ α
@@ -186,9 +188,10 @@ function exact_growth_rate(spec::PhaseTypeSpec{TS}, beta0::Real; mu::Real = 0.0,
     scale = S(S0_frac) * S(beta0)
     μ_s = S(mu)
     r = S(r_p)
-    # Check resolvent invertibility (singular at beta0 == 0 where r_p is an eigenvalue of A' - mu*I)
+    # Check scale-invariant resolvent invertibility (singular at beta0 == 0 where r_p is an eigenvalue of A' - mu*I)
     M_p = (r_p + μ_p) * I - A_p
-    if abs(_primal_val(scale)) > 1e-12 && abs(det(M_p)) > 1e-12
+    F_Mp = lu(M_p; check = false)
+    if abs(_primal_val(scale)) > 1e-12 && issuccess(F_Mp) && isfinite(cond(M_p)) && cond(M_p) < 1e12
         for _ in 1:2
             M = (r + μ_s) * I - A
             v1 = M \ br
@@ -227,7 +230,8 @@ function stable_stage_distribution(spec::PhaseTypeSpec{T}, r::Real; mu::Real = 0
     S = promote_type(T, typeof(r), typeof(mu), Float64)
     M = (S(r) + S(mu)) * I - S.(spec.A)'
     M_p = Float64.(_primal_val.(M))
-    if abs(det(M_p)) <= 1e-14
+    F_Mp = lu(M_p; check = false)
+    if !issuccess(F_Mp) || !isfinite(cond(M_p)) || cond(M_p) >= 1e12
         # Degenerate zero-transmission boundary: fall back to dominant right eigenvector of A'
         F = eigen(Float64.(_primal_val.(spec.A))')
         idx = argmax(real.(F.values))
