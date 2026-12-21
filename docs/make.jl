@@ -15,6 +15,7 @@ makedocs(
     format = Documenter.HTML(
         canonical = "https://evorecipes.github.io/Phylodynamics.jl/",
         prettyurls = true,
+        size_threshold_ignore = ["api.md"],
     ),
     pages = [
         "Home" => "index.md",
