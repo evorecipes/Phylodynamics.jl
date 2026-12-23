@@ -157,4 +157,54 @@
         @parameters α β γ N
         @test_throws ArgumentError ModelFGY(rn_bad, [I], [S => 100.0, I => 5.0, R => 0.0], (0.0, 5.0), [α => 0.5, β => 1.0, γ => 0.3, N => 105.0])
     end
+
+    # Skyline MTBD: exact O(N) height gradients, origin stem, and ForwardDiff epoch/origin derivatives
+    @testset "Skyline MTBD: 1-epoch parity, O(N) height gradients & ForwardDiff AD" begin
+        parent = [11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18, 19, 19, 0]
+        children = [Int[] for _ in 1:19]
+        for (c, p) in enumerate(parent); p > 0 && push!(children[p], c); end
+        heights = [0.0, 0.2, 0.0, 0.35, 0.1, 0.45, 0.0, 0.5, 0.15, 0.3,
+                   0.75, 0.95, 1.25, 1.10, 0.85, 1.65, 2.05, 2.45, 3.15]
+        tip_states = [1, 2, 1, 1, 2, 2, 1, 2, 1, 2]
+        lam1 = [1.4 0.25; 0.15 1.1]; lam2 = [0.9 0.12; 0.20 0.8]; lam3 = [1.8 0.30; 0.10 1.3]
+        Q1 = [-0.25 0.25; 0.35 -0.35]; Q2 = [-0.15 0.15; 0.20 -0.20]; Q3 = [-0.30 0.30; 0.40 -0.40]
+        mu1 = [0.5, 0.4]; mu2 = [0.6, 0.5]; mu3 = [0.4, 0.35]
+        psi1 = [0.2, 0.15]; psi2 = [0.1, 0.12]; psi3 = [0.05, 0.08]
+        rho = [0.08, 0.05]; ct = [0.9, 1.9]
+
+        g_c = zeros(19); g_s1 = zeros(19)
+        ll_c = mtbd_loglik_and_height_grad!(g_c, parent, children, heights, tip_states, lam1, Q1, mu1, psi1; rho = rho, condition_survival = true)
+        ll_s1 = mtbd_skyline_loglik_and_height_grad!(g_s1, parent, children, heights, tip_states, [lam1], [Q1], [mu1], [psi1], Float64[]; rho = rho, condition_survival = true)
+        @test isapprox(ll_c, ll_s1; atol = 1e-12)
+        @test maximum(abs.(g_c .- g_s1)) < 1e-12
+
+        for orig in (nothing, 3.65), surv in (false, true)
+            g = zeros(19)
+            ll = mtbd_skyline_loglik_and_height_grad!(g, parent, children, heights, tip_states,
+                                                      [lam1, lam2, lam3], [Q1, Q2, Q3], [mu1, mu2, mu3], [psi1, psi2, psi3], ct;
+                                                      rho = rho, origin = orig, condition_survival = surv)
+            max_err = 0.0
+            for u in 11:19
+                hp = copy(heights); hp[u] += 1e-6
+                hm = copy(heights); hm[u] -= 1e-6
+                fd = (mtbd_skyline_loglik_arrays(parent, children, hp, tip_states, [lam1, lam2, lam3], [Q1, Q2, Q3], [mu1, mu2, mu3], [psi1, psi2, psi3], ct; rho = rho, origin = orig, condition_survival = surv) -
+                      mtbd_skyline_loglik_arrays(parent, children, hm, tip_states, [lam1, lam2, lam3], [Q1, Q2, Q3], [mu1, mu2, mu3], [psi1, psi2, psi3], ct; rho = rho, origin = orig, condition_survival = surv)) / 2e-6
+                max_err = max(max_err, abs(g[u] - fd))
+            end
+            @test max_err < 1e-6
+        end
+
+        f_sky(v) = mtbd_skyline_loglik_arrays(
+            parent, children, heights, tip_states,
+            [[v[1] 0.25; 0.15 1.1], [v[2] 0.12; 0.20 0.8], [v[3] 0.30; 0.10 1.3]],
+            [Q1, [-v[4] v[4]; 0.20 -0.20], Q3],
+            [mu1, [v[5], 0.5], mu3],
+            [psi1, [v[6], 0.12], psi3],
+            ct; rho = rho, origin = v[7], condition_survival = true
+        )
+        v0 = [1.4, 0.9, 1.8, 0.15, 0.6, 0.1, 3.65]
+        g_ad = ForwardDiff.gradient(f_sky, v0)
+        g_fd = [(f_sky(v0 .+ (i .== 1:7) .* 1e-6) - f_sky(v0 .- (i .== 1:7) .* 1e-6)) / 2e-6 for i in 1:7]
+        @test maximum(abs.(g_ad .- g_fd)) < 1e-6
+    end
 end

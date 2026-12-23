@@ -363,6 +363,8 @@ export AbstractPhyloTree,
        mtbd_ace,
        mtbd_loglik_arrays,
        mtbd_loglik_and_height_grad!,
+       mtbd_skyline_loglik_arrays,
+       mtbd_skyline_loglik_and_height_grad!,
        verify_volz_mtbd_duality,
        nonlinear_mtbd_ace
 
