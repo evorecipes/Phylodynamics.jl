@@ -391,6 +391,10 @@ function _saasi_adaptive_intervals(
 )
     m = length(lambda)
     lam_p = Float64[_primal_val(lambda[i]) for i in 1:m]
+    scale_ref = max(1.0, 0.25 * bds_scale)
+    dM_lim = dM_tol * scale_ref
+    curv_lim = curv_tol * scale_ref
+    flat_tol = 1e-11 * scale_ref
     # Each accepted interval is (a, b, is_flat)
     intervals = Tuple{Float64,Float64,Bool}[]
     # Explicit LIFO stack of (a, b, depth)
@@ -415,7 +419,7 @@ function _saasi_adaptive_intervals(
             cv_i > curv && (curv = cv_i)
         end
         # On a long root-level interval near t = 0, also check quarter points before declaring flat
-        if dM < 1e-11 && depth == 0 && h * bds_scale > 1.0
+        if dM < flat_tol && depth == 0 && h * bds_scale > 1.0
             Eq1 = sol_E(a + 0.25 * h)
             Eq3 = sol_E(a + 0.75 * h)
             @inbounds for i in 1:m
@@ -425,9 +429,9 @@ function _saasi_adaptive_intervals(
                 dm_q > dM && (dM = dm_q)
             end
         end
-        if dM < 1e-11
+        if dM < flat_tol
             push!(intervals, (a, b, true))
-        elseif depth >= max_depth || (dM <= dM_tol && h * dM <= hdM_tol && curv <= curv_tol)
+        elseif depth >= max_depth || (dM <= dM_lim && h * dM <= hdM_tol && curv <= curv_lim)
             push!(intervals, (a, b, false))
         else
             # Push right half first so left half [a, mid] is processed first (tc -> tp order)

@@ -141,6 +141,10 @@ function _mtbd_adaptive_intervals(
     max_depth::Int = 16
 )
     m = length(mu_p)
+    scale_ref = max(1.0, 0.25 * bds_scale)
+    dM_lim = dM_tol * scale_ref
+    curv_lim = curv_tol * scale_ref
+    flat_tol = 1e-11 * scale_ref
     Ma = Matrix{Float64}(undef, m, m)
     Mm = Matrix{Float64}(undef, m, m)
     Mb = Matrix{Float64}(undef, m, m)
@@ -178,7 +182,7 @@ function _mtbd_adaptive_intervals(
             dm_i > dM && (dM = dm_i)
             r_cv > curv && (curv = r_cv)
         end
-        if dM < 1e-11 && depth == 0 && h * bds_scale > 1.0
+        if dM < flat_tol && depth == 0 && h * bds_scale > 1.0
             for tq in (a + 0.25 * h, a + 0.75 * h)
                 eq_r = sol_E(tq)
                 @inbounds for i in 1:m; Eq[i] = Float64(_primal_val(eq_r[i])); end
@@ -192,9 +196,9 @@ function _mtbd_adaptive_intervals(
                 end
             end
         end
-        if dM < 1e-11
+        if dM < flat_tol
             push!(intervals, (a, b, true))
-        elseif depth >= max_depth || (dM <= dM_tol && h * dM <= hdM_tol && curv <= curv_tol)
+        elseif depth >= max_depth || (dM <= dM_lim && h * dM <= hdM_tol && curv <= curv_lim)
             push!(intervals, (a, b, false))
         else
             push!(stack, (mid, b, depth + 1))
@@ -940,6 +944,325 @@ Zero-conversion `ForwardDiff.Dual`-generic Multi-Type Birth-Death-Migration-Samp
 Supports both diagonal (`SAASI`) and general cross-deme `lambda[i, j]`, continuous (`psi`)
 and contemporaneous (`rho`) sampling, and `ForwardDiff.Dual` in all rate parameters.
 """
+# ------------------------------------------------------------------------------
+# Thread-Local 2-Entry Parameter LRU + 2-Slot Per-Edge Propagator Cache (Float64)
+# ------------------------------------------------------------------------------
+
+mutable struct _MTBDParamCacheEntry
+    valid::Bool
+    param_hash::UInt64
+    lambdas::Vector{Matrix{Float64}}
+    Qs::Vector{Matrix{Float64}}
+    mus::Vector{Vector{Float64}}
+    psis::Vector{Vector{Float64}}
+    rho::Vector{Float64}
+    change_times::Vector{Float64}
+    t_sol_max::Float64
+    sol_E::Any
+    s1_tc::Vector{Float64}
+    s1_tp::Vector{Float64}
+    s1_P::Vector{Matrix{Float64}}
+    s1_ls::Vector{Float64}
+    s2_tc::Vector{Float64}
+    s2_tp::Vector{Float64}
+    s2_P::Vector{Matrix{Float64}}
+    s2_ls::Vector{Float64}
+end
+
+function _MTBDParamCacheEntry()
+    return _MTBDParamCacheEntry(
+        false, UInt64(0),
+        Matrix{Float64}[], Matrix{Float64}[], Vector{Float64}[], Vector{Float64}[],
+        Float64[], Float64[], 0.0, nothing,
+        Float64[], Float64[], Matrix{Float64}[], Float64[],
+        Float64[], Float64[], Matrix{Float64}[], Float64[]
+    )
+end
+
+mutable struct _MTBDParamCachePair
+    e1::_MTBDParamCacheEntry
+    e2::_MTBDParamCacheEntry
+end
+_MTBDParamCachePair() = _MTBDParamCachePair(_MTBDParamCacheEntry(), _MTBDParamCacheEntry())
+
+const _MTBD_TLS_CACHE = [_MTBDParamCachePair() for _ in 1:64]
+
+@inline function _mtbd_cache_matches(
+    e::_MTBDParamCacheEntry,
+    ph::UInt64,
+    t_top::Float64,
+    lam::Vector{Matrix{Float64}},
+    Q::Vector{Matrix{Float64}},
+    mu::Vector{Vector{Float64}},
+    psi::Vector{Vector{Float64}},
+    rho::Vector{Float64},
+    ct::Vector{Float64}
+)::Bool
+    e.valid || return false
+    e.param_hash == ph || return false
+    t_top <= e.t_sol_max || return false
+    return e.change_times == ct && e.rho == rho &&
+           e.lambdas == lam && e.Qs == Q && e.mus == mu && e.psis == psi
+end
+
+function _mtbd_cache_ensure_nodes!(e::_MTBDParamCacheEntry, ntot::Int)
+    cur = length(e.s1_tc)
+    if cur < ntot
+        resize!(e.s1_tc, ntot); resize!(e.s1_tp, ntot); resize!(e.s1_P, ntot); resize!(e.s1_ls, ntot)
+        resize!(e.s2_tc, ntot); resize!(e.s2_tp, ntot); resize!(e.s2_P, ntot); resize!(e.s2_ls, ntot)
+        @inbounds for u in (cur + 1):ntot
+            e.s1_tc[u] = NaN; e.s1_tp[u] = NaN; e.s1_ls[u] = 0.0
+            e.s2_tc[u] = NaN; e.s2_tp[u] = NaN; e.s2_ls[u] = 0.0
+        end
+    end
+    return nothing
+end
+
+function _mtbd_cache_reset!(
+    e::_MTBDParamCacheEntry,
+    ph::UInt64,
+    t_top::Float64,
+    lam::Vector{Matrix{Float64}},
+    Q::Vector{Matrix{Float64}},
+    mu::Vector{Vector{Float64}},
+    psi::Vector{Vector{Float64}},
+    rho::Vector{Float64},
+    ct::Vector{Float64},
+    ntot::Int
+)
+    t_sol_max = max(t_top * 1.15, t_top + 0.25)
+    sol_E = _mtbd_solve_E_skyline(lam, Q, mu, psi, rho, ct, t_sol_max)
+    e.valid = true
+    e.param_hash = ph
+    e.lambdas = Matrix{Float64}[copy(M) for M in lam]
+    e.Qs = Matrix{Float64}[copy(M) for M in Q]
+    e.mus = Vector{Float64}[copy(v) for v in mu]
+    e.psis = Vector{Float64}[copy(v) for v in psi]
+    e.rho = copy(rho)
+    e.change_times = copy(ct)
+    e.t_sol_max = t_sol_max
+    e.sol_E = sol_E
+    _mtbd_cache_ensure_nodes!(e, ntot)
+    @inbounds for u in 1:length(e.s1_tc)
+        e.s1_tc[u] = NaN
+        e.s2_tc[u] = NaN
+    end
+    return e
+end
+
+function _mtbd_get_cache_entry(
+    lam::Vector{Matrix{Float64}},
+    Q::Vector{Matrix{Float64}},
+    mu::Vector{Vector{Float64}},
+    psi::Vector{Vector{Float64}},
+    rho::Vector{Float64},
+    ct::Vector{Float64},
+    t_top::Float64,
+    ntot::Int
+)::_MTBDParamCacheEntry
+    ph = hash(lam, hash(Q, hash(mu, hash(psi, hash(rho, hash(ct))))))
+    tid = Threads.threadid()
+    if tid > length(_MTBD_TLS_CACHE)
+        e = _MTBDParamCacheEntry()
+        return _mtbd_cache_reset!(e, ph, t_top, lam, Q, mu, psi, rho, ct, ntot)
+    end
+    pair = _MTBD_TLS_CACHE[tid]
+    if _mtbd_cache_matches(pair.e1, ph, t_top, lam, Q, mu, psi, rho, ct)
+        _mtbd_cache_ensure_nodes!(pair.e1, ntot)
+        return pair.e1
+    elseif _mtbd_cache_matches(pair.e2, ph, t_top, lam, Q, mu, psi, rho, ct)
+        pair.e1, pair.e2 = pair.e2, pair.e1
+        _mtbd_cache_ensure_nodes!(pair.e1, ntot)
+        return pair.e1
+    else
+        # Populate LRU slot e2 so accepted state in e1 survives rejected parameter proposals
+        return _mtbd_cache_reset!(pair.e2, ph, t_top, lam, Q, mu, psi, rho, ct, ntot)
+    end
+end
+
+@inline function _mtbd_cached_edge_prop(
+    e::_MTBDParamCacheEntry,
+    u::Int,
+    tc::Float64,
+    tp::Float64
+)
+    @inbounds begin
+        if e.s1_tc[u] == tc && e.s1_tp[u] == tp
+            return e.s1_P[u], e.s1_ls[u]
+        elseif e.s2_tc[u] == tc && e.s2_tp[u] == tp
+            Pu = e.s2_P[u]; lsu = e.s2_ls[u]
+            e.s2_tc[u] = e.s1_tc[u]; e.s2_tp[u] = e.s1_tp[u]
+            e.s2_P[u]  = e.s1_P[u];  e.s2_ls[u] = e.s1_ls[u]
+            e.s1_tc[u] = tc;         e.s1_tp[u] = tp
+            e.s1_P[u]  = Pu;         e.s1_ls[u] = lsu
+            return Pu, lsu
+        end
+    end
+    Pu, lsu = _mtbd_branch_propagator_skyline(e.sol_E, tc, tp, e.lambdas, e.Qs, e.mus, e.psis, e.change_times)
+    @inbounds begin
+        if isnan(e.s1_tc[u])
+            e.s1_tc[u] = tc; e.s1_tp[u] = tp; e.s1_P[u] = Pu; e.s1_ls[u] = lsu
+        else
+            e.s2_tc[u] = tc; e.s2_tp[u] = tp; e.s2_P[u] = Pu; e.s2_ls[u] = lsu
+        end
+    end
+    return Pu, lsu
+end
+
+function _mtbd_skyline_loglik_cached_f64(
+    parent::AbstractVector{Int},
+    children::AbstractVector{<:AbstractVector{Int}},
+    heights::AbstractVector{<:Real},
+    tip_states::AbstractVector{Int},
+    lamT::Vector{Matrix{Float64}},
+    QT::Vector{Matrix{Float64}},
+    muT::Vector{Vector{Float64}},
+    psiT::Vector{Vector{Float64}},
+    ct_f::Vector{Float64},
+    rhoT::Vector{Float64},
+    rpT::Vector{Float64},
+    origin::Union{Nothing, Float64},
+    oriented::Bool,
+    condition_survival::Bool,
+    contemporaneous_tol::Float64,
+    use_rho_at_tips::Bool
+)::Float64
+    K = length(lamT)
+    m = length(muT[1])
+    nt = length(tip_states)
+    ntot = length(heights)
+
+    r = findfirst(u -> parent[u] == 0 && !isempty(children[u]), 1:ntot)
+    r === nothing && return -Inf
+    t_root = Float64(heights[r])
+    (isfinite(t_root) && t_root >= 0.0) || return -Inf
+
+    t_top = if origin === nothing
+        t_root
+    else
+        (isfinite(origin) && origin > t_root) || return -Inf
+        origin
+    end
+
+    cache = _mtbd_get_cache_entry(lamT, QT, muT, psiT, rhoT, ct_f, t_top, ntot)
+
+    order = Int[]
+    sizehint!(order, ntot)
+    stack = Int[r]
+    while !isempty(stack)
+        u = pop!(stack)
+        push!(order, u)
+        for c in children[u]
+            push!(stack, c)
+        end
+    end
+    post = reverse(order)
+
+    D_node = zeros(Float64, m, ntot)
+    D_top = zeros(Float64, m, ntot)
+    du_top = Vector{Float64}(undef, m)
+    log_scale = 0.0
+    node_mult = oriented ? 2.0 : 1.0
+
+    for u in post
+        hu = Float64(heights[u])
+        ku = min(_mtbd_epoch_index(ct_f, hu), K)
+        if u <= nt
+            st = tip_states[u]
+            (1 <= st <= m) || return -Inf
+            wt = (use_rho_at_tips && hu <= contemporaneous_tol && rhoT[st] > 0.0) ? rhoT[st] : psiT[ku][st]
+            wt > 0.0 || return -Inf
+            D_node[st, u] = 1.0
+            log_scale += log(wt)
+        else
+            length(children[u]) == 2 || return -Inf
+            c1, c2 = children[u][1], children[u][2]
+            d1 = view(D_top, :, c1)
+            d2 = view(D_top, :, c2)
+            lam_u = lamT[ku]
+            s_sum = 0.0
+            @inbounds for i in 1:m
+                acc = node_mult * lam_u[i, i] * d1[i] * d2[i]
+                for j in 1:m
+                    j == i && continue
+                    lij = lam_u[i, j]
+                    lij != 0.0 && (acc += (0.5 * node_mult) * lij * (d1[i] * d2[j] + d1[j] * d2[i]))
+                end
+                D_node[i, u] = acc
+                s_sum += acc
+            end
+            (s_sum > 0.0 && isfinite(s_sum)) || return -Inf
+            inv_s = 1.0 / s_sum
+            @inbounds for i in 1:m
+                D_node[i, u] *= inv_s
+            end
+            log_scale += log(s_sum)
+        end
+
+        p = parent[u]
+        if p > 0
+            tp = Float64(heights[p])
+            tp > hu || return -Inf
+            Pu, lsu = _mtbd_cached_edge_prop(cache, u, hu, tp)
+            s_top = 0.0
+            @inbounds for i in 1:m
+                acc = 0.0
+                for j in 1:m
+                    acc += Pu[i, j] * D_node[j, u]
+                end
+                du_top[i] = acc
+                s_top += acc
+            end
+            (s_top > 0.0 && isfinite(s_top)) || return -Inf
+            inv_st = 1.0 / s_top
+            @inbounds for i in 1:m
+                D_top[i, u] = du_top[i] * inv_st
+            end
+            log_scale += lsu + log(s_top)
+        end
+    end
+
+    root_vec = if origin === nothing
+        view(D_node, :, r)
+    else
+        Pr, lsr = _mtbd_cached_edge_prop(cache, r, t_root, t_top)
+        sr = 0.0
+        @inbounds for i in 1:m
+            acc = 0.0
+            for j in 1:m
+                acc += Pr[i, j] * D_node[j, r]
+            end
+            du_top[i] = acc
+            sr += acc
+        end
+        (sr > 0.0 && isfinite(sr)) || return -Inf
+        inv_sr = 1.0 / sr
+        @inbounds for i in 1:m
+            du_top[i] *= inv_sr
+        end
+        log_scale += lsr + log(sr)
+        du_top
+    end
+
+    root_lik = 0.0
+    @inbounds for i in 1:m
+        root_lik += rpT[i] * root_vec[i]
+    end
+    (root_lik > 0.0 && isfinite(root_lik)) || return -Inf
+    ll = log_scale + log(root_lik)
+
+    if condition_survival
+        E_top = cache.sol_E(t_top)
+        surv = 0.0
+        @inbounds for i in 1:m
+            surv += rpT[i] * (1.0 - Float64(E_top[i]))
+        end
+        (surv > 0.0 && isfinite(surv)) || return -Inf
+        ll -= log(surv)
+    end
+    return isfinite(ll) ? ll : -Inf
+end
+
 function mtbd_loglik_arrays(
     parent::AbstractVector{Int},
     children::AbstractVector{<:AbstractVector{Int}},
@@ -962,6 +1285,21 @@ function mtbd_loglik_arrays(
         root_prior === nothing ? Float64 : eltype(root_prior)
     )
     m = length(mu)
+    if T === Float64
+        lam_f = Matrix{Float64}(lambda)
+        Q_f = Matrix{Float64}(Q)
+        mu_f = Vector{Float64}(mu)
+        psi_f = Vector{Float64}(psi)
+        rho_f = rho === nothing ? zeros(Float64, m) : Vector{Float64}(rho)
+        rp_f = root_prior === nothing ? fill(1.0 / m, m) : Vector{Float64}(root_prior)
+        return _mtbd_skyline_loglik_cached_f64(
+            parent, children, heights, tip_states,
+            Matrix{Float64}[lam_f], Matrix{Float64}[Q_f],
+            Vector{Float64}[mu_f], Vector{Float64}[psi_f],
+            Float64[], rho_f, rp_f, nothing,
+            oriented, condition_survival, contemporaneous_tol, use_rho_at_tips
+        )
+    end
     nt = length(tip_states)
     ntot = length(heights)
     lamT = Matrix{T}(lambda)
@@ -1475,6 +1813,15 @@ function mtbd_skyline_loglik_arrays(
     rhoT = rho === nothing ? zeros(T, m) : Vector{T}(rho)
     rpT = root_prior === nothing ? fill(T(1.0 / m), m) : Vector{T}(root_prior)
 
+    if T === Float64
+        return _mtbd_skyline_loglik_cached_f64(
+            parent, children, heights, tip_states,
+            lamT, QT, muT, psiT, ct_f, rhoT, rpT,
+            origin === nothing ? nothing : Float64(origin),
+            oriented, condition_survival, contemporaneous_tol, use_rho_at_tips
+        )
+    end
+
     r = findfirst(u -> parent[u] == 0 && !isempty(children[u]), 1:ntot)
     r === nothing && return T(-Inf)
     t_root = Float64(_primal_val(heights[r]))
@@ -1885,4 +2232,852 @@ function mtbd_skyline_loglik_and_height_grad!(
         grad_h[u] += h_buf[u]
     end
     return ll
+end
+
+# ------------------------------------------------------------------------------
+# Exact Reverse-Mode Full Adjoint for MTBD & Skyline MTBD
+# (Heights + All Epoch Rates λ, Q, μ, ψ + ρ + root_prior + origin in ONE pass!)
+# ------------------------------------------------------------------------------
+
+"""
+    MTBDAdjointGrad
+
+Exact reverse-mode parameter gradients of the constant or piecewise-constant
+(Skyline) MTBD log-likelihood computed in a single `Float64` forward + reverse pass
+(plus one backward linear extinction-adjoint ODE):
+- `grad_lambdas[k]`: `m × m` gradient w.r.t. `lambdas[k]`
+- `grad_Qs[k]`: `m × m` gradient w.r.t. off-diagonal `Qs[k][i, j]` (`diag == 0`)
+- `grad_mus[k]`: length-`m` gradient w.r.t. `mus[k]`
+- `grad_psis[k]`: length-`m` gradient w.r.t. `psis[k]`
+- `grad_rho`: length-`m` gradient w.r.t. contemporaneous sampling `rho`
+- `grad_root_prior`: length-`m` gradient w.r.t. `root_prior`
+- `grad_origin`: scalar gradient w.r.t. `origin` (`0.0` when `origin === nothing`)
+"""
+struct MTBDAdjointGrad
+    grad_lambdas::Vector{Matrix{Float64}}
+    grad_Qs::Vector{Matrix{Float64}}
+    grad_mus::Vector{Vector{Float64}}
+    grad_psis::Vector{Vector{Float64}}
+    grad_rho::Vector{Float64}
+    grad_root_prior::Vector{Float64}
+    grad_origin::Float64
+end
+
+struct _MTBDSubstepRec
+    ta::Float64
+    tb::Float64
+    k::Int
+    is_flat::Bool
+    Omega::Matrix{Float64}
+    E::Matrix{Float64}
+end
+
+# Exact scale-invariant Fréchet adjoint:
+#   Omega_bar = D exp(Omega^T)[y * x^T] / (y^T * exp(Omega) * x)
+function _mtbd_expm_frechet_adj(
+    Omega::Matrix{Float64},
+    y::AbstractVector{Float64},
+    x::AbstractVector{Float64}
+)::Matrix{Float64}
+    m = size(Omega, 1)
+    if m == 1
+        return fill(1.0, 1, 1)
+    end
+    sigma = 0.0
+    @inbounds for i in 1:m
+        sigma += Omega[i, i]
+    end
+    sigma /= m
+    A = Matrix{Float64}(undef, m, m)
+    norm_inf = 0.0
+    @inbounds for i in 1:m
+        rs = 0.0
+        for j in 1:m
+            v = Omega[j, i] - (i == j ? sigma : 0.0)
+            A[i, j] = v
+            rs += abs(v)
+        end
+        rs > norm_inf && (norm_inf = rs)
+    end
+    s = 0
+    scale = 1.0
+    while norm_inf * scale > 0.125 && s < 50
+        s += 1
+        scale *= 0.5
+    end
+    B = scale .* A
+    H0 = Matrix{Float64}(undef, m, m)
+    @inbounds for j in 1:m, i in 1:m
+        H0[i, j] = scale * y[i] * x[j]
+    end
+
+    P = Matrix{Float64}(I, m, m)
+    P .+= B
+    L = copy(H0)
+    Bk = copy(B)
+    Lk = copy(H0)
+    Tmp1 = Matrix{Float64}(undef, m, m)
+    Tmp2 = Matrix{Float64}(undef, m, m)
+    for k in 2:8
+        invk = 1.0 / k
+        mul!(Tmp1, B, Lk)
+        mul!(Tmp2, H0, Bk)
+        @inbounds for idx in eachindex(Lk)
+            v = invk * (Tmp1[idx] + Tmp2[idx])
+            Lk[idx] = v
+            L[idx] += v
+        end
+        mul!(Tmp1, B, Bk)
+        @inbounds for idx in eachindex(Bk)
+            v = invk * Tmp1[idx]
+            Bk[idx] = v
+            P[idx] += v
+        end
+    end
+
+    for _ in 1:s
+        mul!(Tmp1, P, L)
+        mul!(Tmp2, L, P)
+        @inbounds for idx in eachindex(L)
+            L[idx] = Tmp1[idx] + Tmp2[idx]
+        end
+        mul!(Tmp1, P, P)
+        copyto!(P, Tmp1)
+        mx = 0.0
+        @inbounds for v in P
+            av = abs(v)
+            av > mx && (mx = av)
+        end
+        if mx > 1e10 || (mx > 0.0 && mx < 1e-10)
+            inv_mx = 1.0 / mx
+            P .*= inv_mx
+            L .*= inv_mx
+        end
+    end
+
+    # denom = y' * exp(Omega) * x / C = x' * P * y
+    denom = 0.0
+    @inbounds for j in 1:m
+        xj = x[j]
+        s_j = 0.0
+        for i in 1:m
+            s_j += P[j, i] * y[i]
+        end
+        denom += s_j * xj
+    end
+    inv_d = (denom != 0.0 && isfinite(denom)) ? (1.0 / denom) : 0.0
+    L .*= inv_d
+    return L
+end
+
+@inline function _mtbd_branch_M_vjp!(
+    g_lam::Matrix{Float64},
+    g_Q::Matrix{Float64},
+    g_mu::Vector{Float64},
+    g_psi::Vector{Float64},
+    dE_bar::Vector{Float64},
+    M_bar::Matrix{Float64},
+    E::AbstractVector{Float64},
+    lam::Matrix{Float64}
+)
+    m = length(g_mu)
+    @inbounds for i in 1:m
+        mb_ii = M_bar[i, i]
+        Ei = E[i]
+        g_mu[i] -= mb_ii
+        g_psi[i] -= mb_ii
+        g_lam[i, i] += (2.0 * Ei - 1.0) * mb_ii
+        de_i = 2.0 * lam[i, i] * mb_ii
+        for j in 1:m
+            j == i && continue
+            mb_ij = M_bar[i, j]
+            lij = lam[i, j]
+            g_lam[i, j] += (E[j] - 1.0) * mb_ii + Ei * mb_ij
+            g_Q[i, j] += mb_ij - mb_ii
+            de_i += lij * mb_ij
+            dE_bar[j] += lij * mb_ii
+        end
+        dE_bar[i] += de_i
+    end
+    return nothing
+end
+
+function _mtbd_branch_propagator_skyline_record(
+    sol_E::_PiecewiseMTBDESol,
+    tc::Float64,
+    tp::Float64,
+    lambdas::Vector{Matrix{Float64}},
+    Qs::Vector{Matrix{Float64}},
+    mus::Vector{Vector{Float64}},
+    psis::Vector{Vector{Float64}},
+    change_times::Vector{Float64},
+    bds_scales::Vector{Float64}
+)
+    m = length(mus[1])
+    recs = _MTBDSubstepRec[]
+    if tp <= tc
+        return Matrix{Float64}(I, m, m), 0.0, recs
+    end
+
+    pts = Float64[tc]
+    for ct in change_times
+        if ct > tc + 1e-12 && ct < tp - 1e-12
+            push!(pts, ct)
+        end
+    end
+    push!(pts, tp)
+
+    K_tot = length(lambdas)
+    c1 = 0.5 - sqrt(3.0) / 6.0
+    c2 = 0.5 + sqrt(3.0) / 6.0
+    a_comm = sqrt(3.0) / 12.0
+    M1 = zeros(Float64, m, m)
+    M2 = zeros(Float64, m, m)
+    P_tot = Matrix{Float64}(I, m, m)
+    log_shift = 0.0
+
+    for r_seg in 1:(length(pts) - 1)
+        ta0 = pts[r_seg]
+        tb0 = pts[r_seg + 1]
+        tb0 <= ta0 && continue
+        k = min(_mtbd_epoch_index(change_times, 0.5 * (ta0 + tb0)), K_tot)
+        sol_seg = sol_E.sols[min(k, length(sol_E.sols))]
+        lam_k = lambdas[k]; Q_k = Qs[k]; mu_k = mus[k]; psi_k = psis[k]
+        intervals = _mtbd_adaptive_intervals(sol_seg, lam_k, Q_k, mu_k, psi_k, ta0, tb0, bds_scales[k])
+        for (ta, tb, is_flat) in intervals
+            h = tb - ta
+            Omega = zeros(Float64, m, m)
+            if is_flat
+                _mtbd_branch_M!(M1, sol_seg(0.5 * (ta + tb)), lam_k, Q_k, mu_k, psi_k)
+                @. Omega = h * M1
+            else
+                t1 = ta + c1 * h
+                t2 = ta + c2 * h
+                _mtbd_branch_M!(M1, sol_seg(t1), lam_k, Q_k, mu_k, psi_k)
+                _mtbd_branch_M!(M2, sol_seg(t2), lam_k, Q_k, mu_k, psi_k)
+                @. Omega = (0.5 * h) * (M1 + M2)
+                cs = a_comm * h * h
+                Omega .+= cs .* (M2 * M1 - M1 * M2)
+            end
+            Ek, ls_k = _saasi_expm_scaled(Omega, 1.0)
+            push!(recs, _MTBDSubstepRec(ta, tb, k, is_flat, Omega, Ek))
+            P_tot = Ek * P_tot
+            log_shift += ls_k
+            mx = maximum(abs, P_tot)
+            if mx > 0.0 && isfinite(mx) && (mx < 1e-100 || mx > 1e100)
+                P_tot ./= mx
+                log_shift += log(mx)
+            end
+        end
+    end
+    return P_tot, log_shift, recs
+end
+
+function _mtbd_branch_reverse_ad!(
+    g_lams::Vector{Matrix{Float64}},
+    g_Qs::Vector{Matrix{Float64}},
+    g_mus::Vector{Vector{Float64}},
+    g_psis::Vector{Vector{Float64}},
+    imp_t::Vector{Float64},
+    imp_v::Vector{Vector{Float64}},
+    recs::Vector{_MTBDSubstepRec},
+    sol_E::_PiecewiseMTBDESol,
+    lambdas::Vector{Matrix{Float64}},
+    Qs::Vector{Matrix{Float64}},
+    mus::Vector{Vector{Float64}},
+    psis::Vector{Vector{Float64}},
+    d_bot::AbstractVector{Float64},
+    v_top::AbstractVector{Float64}
+)
+    nrec = length(recs)
+    nrec == 0 && return nothing
+    m = length(d_bot)
+    c1 = 0.5 - sqrt(3.0) / 6.0
+    c2 = 0.5 + sqrt(3.0) / 6.0
+    a_comm = sqrt(3.0) / 12.0
+
+    xs = Vector{Vector{Float64}}(undef, nrec)
+    x_cur = Float64[d_bot[i] for i in 1:m]
+    sx = sum(abs, x_cur)
+    sx > 0.0 && (x_cur ./= sx)
+    for q in 1:nrec
+        xs[q] = x_cur
+        if q < nrec
+            x_next = recs[q].E * x_cur
+            sn = sum(abs, x_next)
+            sn > 0.0 && (x_next ./= sn)
+            x_cur = x_next
+        end
+    end
+
+    y_cur = Float64[v_top[i] for i in 1:m]
+    sy = sum(abs, y_cur)
+    sy > 0.0 && (y_cur ./= sy)
+
+    M1 = zeros(Float64, m, m)
+    M2 = zeros(Float64, m, m)
+    M1_bar = zeros(Float64, m, m)
+    M2_bar = zeros(Float64, m, m)
+    for q in nrec:-1:1
+        rec = recs[q]
+        k = rec.k
+        sol_seg = sol_E.sols[min(k, length(sol_E.sols))]
+        lam_k = lambdas[k]; Q_k = Qs[k]; mu_k = mus[k]; psi_k = psis[k]
+        Omega_bar = _mtbd_expm_frechet_adj(rec.Omega, y_cur, xs[q])
+        h = rec.tb - rec.ta
+        if rec.is_flat
+            tmid = 0.5 * (rec.ta + rec.tb)
+            Em = sol_seg(tmid)
+            @. M1_bar = h * Omega_bar
+            dEb = zeros(Float64, m)
+            _mtbd_branch_M_vjp!(g_lams[k], g_Qs[k], g_mus[k], g_psis[k], dEb, M1_bar, Em, lam_k)
+            push!(imp_t, tmid); push!(imp_v, dEb)
+        else
+            t1 = rec.ta + c1 * h
+            t2 = rec.ta + c2 * h
+            E1 = sol_seg(t1)
+            E2 = sol_seg(t2)
+            _mtbd_branch_M!(M1, E1, lam_k, Q_k, mu_k, psi_k)
+            _mtbd_branch_M!(M2, E2, lam_k, Q_k, mu_k, psi_k)
+            cs = a_comm * h * h
+            M1_bar .= (0.5 * h) .* Omega_bar .+ cs .* (transpose(M2) * Omega_bar .- Omega_bar * transpose(M2))
+            M2_bar .= (0.5 * h) .* Omega_bar .+ cs .* (Omega_bar * transpose(M1) .- transpose(M1) * Omega_bar)
+            dEb1 = zeros(Float64, m)
+            dEb2 = zeros(Float64, m)
+            _mtbd_branch_M_vjp!(g_lams[k], g_Qs[k], g_mus[k], g_psis[k], dEb1, M1_bar, E1, lam_k)
+            _mtbd_branch_M_vjp!(g_lams[k], g_Qs[k], g_mus[k], g_psis[k], dEb2, M2_bar, E2, lam_k)
+            push!(imp_t, t1); push!(imp_v, dEb1)
+            push!(imp_t, t2); push!(imp_v, dEb2)
+        end
+        if q > 1
+            y_next = transpose(rec.E) * y_cur
+            syn = sum(abs, y_next)
+            syn > 0.0 && (y_next ./= syn)
+            y_cur = y_next
+        end
+    end
+    return nothing
+end
+
+@inline function _mtbd_accum_E_ode_param_grad!(
+    g_lam::Matrix{Float64},
+    g_Q::Matrix{Float64},
+    g_mu::Vector{Float64},
+    g_psi::Vector{Float64},
+    E::AbstractVector{Float64},
+    eb::AbstractVector{Float64},
+    w::Float64
+)
+    m = length(g_mu)
+    @inbounds for i in 1:m
+        wi = w * eb[i]
+        Ei = E[i]
+        g_mu[i] += wi * (1.0 - Ei)
+        g_psi[i] -= wi * Ei
+        for j in 1:m
+            g_lam[i, j] += wi * Ei * (E[j] - 1.0)
+            if j != i
+                g_Q[i, j] += wi * (E[j] - Ei)
+            end
+        end
+    end
+    return nothing
+end
+
+"""
+    mtbd_skyline_loglik_and_full_grad!(grad_h, parent, children, heights, tip_states,
+                                       lambdas, Qs, mus, psis, change_times;
+                                       rho = nothing, root_prior = nothing,
+                                       origin = nothing, oriented = false,
+                                       condition_survival = false,
+                                       contemporaneous_tol = 1e-9,
+                                       use_rho_at_tips = true) -> (Float64, MTBDAdjointGrad)
+
+Single-pass `Float64` reverse-mode full adjoint for piecewise-constant (Skyline) MTBD.
+Simultaneously computes:
+1. Exact log-likelihood `ll`,
+2. Exact \$O(N)\$ internal-node height gradients accumulated into `grad_h[(nt+1):ntot]`, and
+3. Exact parameter gradients (`MTBDAdjointGrad`) w.r.t. all epoch `(lambdas, Qs, mus, psis)`,
+   `rho`, `root_prior`, and `origin` via exact Magnus/expm Fréchet pullbacks and ONE
+   backward linear extinction-adjoint ODE `-dĒ/ds = M(E(s))ᵀ Ē(s)` (eliminating `P`-wide
+   `ForwardDiff.Dual` ODE/expm overhead inside `NUTSOperator`).
+"""
+function mtbd_skyline_loglik_and_full_grad!(
+    grad_h::AbstractVector{Float64},
+    parent::AbstractVector{Int},
+    children::AbstractVector{<:AbstractVector{Int}},
+    heights::AbstractVector{Float64},
+    tip_states::AbstractVector{Int},
+    lambdas::AbstractVector{Matrix{Float64}},
+    Qs::AbstractVector{Matrix{Float64}},
+    mus::AbstractVector{Vector{Float64}},
+    psis::AbstractVector{Vector{Float64}},
+    change_times::AbstractVector{Float64};
+    rho::Union{Nothing, AbstractVector{Float64}} = nothing,
+    root_prior::Union{Nothing, AbstractVector{Float64}} = nothing,
+    origin::Union{Nothing, Float64} = nothing,
+    oriented::Bool = false,
+    condition_survival::Bool = false,
+    contemporaneous_tol::Float64 = 1e-9,
+    use_rho_at_tips::Bool = true
+)
+    K = length(lambdas)
+    (K >= 1 && length(Qs) == K && length(mus) == K && length(psis) == K) ||
+        throw(DimensionMismatch("lambdas, Qs, mus, psis must all have the same epoch count K >= 1"))
+    length(change_times) == K - 1 ||
+        throw(DimensionMismatch("Expected $(K - 1) change_times for $K epochs, got $(length(change_times))"))
+    ct_f = Float64.(collect(change_times))
+    for i in eachindex(ct_f)
+        ct_f[i] > 0.0 || throw(ArgumentError("change_times must be strictly positive"))
+        i > 1 && !(ct_f[i] > ct_f[i - 1]) && throw(ArgumentError("change_times must be strictly increasing"))
+    end
+
+    m = length(mus[1])
+    nt = length(tip_states)
+    ntot = length(heights)
+    rho_f = rho === nothing ? zeros(Float64, m) : Float64.(collect(rho))
+    rp_f = root_prior === nothing ? fill(1.0 / m, m) : Float64.(collect(root_prior))
+
+    r = findfirst(u -> parent[u] == 0 && !isempty(children[u]), 1:ntot)
+    r === nothing && return -Inf, nothing
+    t_root = heights[r]
+    (isfinite(t_root) && t_root >= 0.0) || return -Inf, nothing
+
+    t_top = if origin === nothing
+        t_root
+    else
+        (isfinite(origin) && origin > t_root) || return -Inf, nothing
+        origin
+    end
+
+    lam_v = Matrix{Float64}[lambdas[k] for k in 1:K]
+    Q_v = Matrix{Float64}[Qs[k] for k in 1:K]
+    mu_v = Vector{Float64}[mus[k] for k in 1:K]
+    psi_v = Vector{Float64}[psis[k] for k in 1:K]
+    bds_scales = Float64[
+        maximum(sum(lam_v[k][i, j] for j in 1:m) + mu_v[k][i] + psi_v[k][i] for i in 1:m)
+        for k in 1:K
+    ]
+    sol_E = _mtbd_solve_E_skyline(lam_v, Q_v, mu_v, psi_v, rho_f, ct_f, t_top)
+
+    order = Int[]
+    sizehint!(order, ntot)
+    stack = Int[r]
+    while !isempty(stack)
+        u = pop!(stack)
+        push!(order, u)
+        for c in children[u]
+            push!(stack, c)
+        end
+    end
+    post = reverse(order)
+
+    D_node = zeros(Float64, m, ntot)
+    D_top = zeros(Float64, m, ntot)
+    s_node = zeros(Float64, ntot)
+    P_edge = Vector{Matrix{Float64}}(undef, ntot)
+    edge_recs = Vector{Vector{_MTBDSubstepRec}}(undef, ntot)
+    log_scale = 0.0
+    node_mult = oriented ? 2.0 : 1.0
+
+    g_lams = Matrix{Float64}[zeros(Float64, m, m) for _ in 1:K]
+    g_Qs   = Matrix{Float64}[zeros(Float64, m, m) for _ in 1:K]
+    g_mus  = Vector{Float64}[zeros(Float64, m) for _ in 1:K]
+    g_psis = Vector{Float64}[zeros(Float64, m) for _ in 1:K]
+    g_rho  = zeros(Float64, m)
+    g_rp   = zeros(Float64, m)
+
+    # 1. Post-order pass (with substep recording for branch reverse adjoints)
+    for u in post
+        hu = heights[u]
+        ku = min(_mtbd_epoch_index(ct_f, hu), K)
+        if u <= nt
+            st = tip_states[u]
+            (1 <= st <= m) || return -Inf, nothing
+            is_rho = (use_rho_at_tips && hu <= contemporaneous_tol && rho_f[st] > 0.0)
+            wt = is_rho ? rho_f[st] : psi_v[ku][st]
+            wt > 0.0 || return -Inf, nothing
+            D_node[st, u] = 1.0
+            log_scale += log(wt)
+            if is_rho
+                g_rho[st] += 1.0 / wt
+            else
+                g_psis[ku][st] += 1.0 / wt
+            end
+        else
+            length(children[u]) == 2 || return -Inf, nothing
+            c1, c2 = children[u][1], children[u][2]
+            d1 = view(D_top, :, c1)
+            d2 = view(D_top, :, c2)
+            lam_u = lam_v[ku]
+            s_sum = 0.0
+            @inbounds for i in 1:m
+                acc = node_mult * lam_u[i, i] * d1[i] * d2[i]
+                for j in 1:m
+                    j == i && continue
+                    lij = lam_u[i, j]
+                    lij != 0.0 && (acc += (0.5 * node_mult) * lij * (d1[i] * d2[j] + d1[j] * d2[i]))
+                end
+                D_node[i, u] = acc
+                s_sum += acc
+            end
+            (s_sum > 0.0 && isfinite(s_sum)) || return -Inf, nothing
+            s_node[u] = s_sum
+            inv_s = 1.0 / s_sum
+            @inbounds for i in 1:m
+                D_node[i, u] *= inv_s
+            end
+            log_scale += log(s_sum)
+        end
+
+        p = parent[u]
+        if p > 0
+            tp = heights[p]
+            tp > hu || return -Inf, nothing
+            Pu, lsu, recs_u = _mtbd_branch_propagator_skyline_record(
+                sol_E, hu, tp, lam_v, Q_v, mu_v, psi_v, ct_f, bds_scales
+            )
+            P_edge[u] = Pu
+            edge_recs[u] = recs_u
+            du_top = Pu * view(D_node, :, u)
+            s_top = sum(du_top)
+            (s_top > 0.0 && isfinite(s_top)) || return -Inf, nothing
+            inv_st = 1.0 / s_top
+            @inbounds for i in 1:m
+                D_top[i, u] = du_top[i] * inv_st
+            end
+            log_scale += lsu + log(s_top)
+        end
+    end
+
+    P_root_stem = nothing
+    root_stem_recs = _MTBDSubstepRec[]
+    root_vec = if origin === nothing
+        view(D_node, :, r)
+    else
+        Pr, lsr, recs_r = _mtbd_branch_propagator_skyline_record(
+            sol_E, t_root, t_top, lam_v, Q_v, mu_v, psi_v, ct_f, bds_scales
+        )
+        P_root_stem = Pr
+        root_stem_recs = recs_r
+        dr = Pr * view(D_node, :, r)
+        sr = sum(dr)
+        (sr > 0.0 && isfinite(sr)) || return -Inf, nothing
+        log_scale += lsr + log(sr)
+        dr ./ sr
+    end
+
+    root_lik = 0.0
+    @inbounds for i in 1:m
+        root_lik += rp_f[i] * root_vec[i]
+    end
+    (root_lik > 0.0 && isfinite(root_lik)) || return -Inf, nothing
+    ll = log_scale + log(root_lik)
+    @inbounds for i in 1:m
+        g_rp[i] += root_vec[i] / root_lik
+    end
+
+    imp_t = Float64[]
+    imp_v = Vector{Float64}[]
+    sizehint!(imp_t, 4 * ntot)
+    sizehint!(imp_v, 4 * ntot)
+
+    surv_root_grad = 0.0
+    g_origin = 0.0
+    if condition_survival
+        E_top = sol_E(t_top)
+        surv = 0.0
+        @inbounds for i in 1:m
+            surv += rp_f[i] * (1.0 - E_top[i])
+        end
+        (surv > 0.0 && isfinite(surv)) || return -Inf, nothing
+        ll -= log(surv)
+        dE_surv = Vector{Float64}(undef, m)
+        @inbounds for i in 1:m
+            g_rp[i] -= (1.0 - E_top[i]) / surv
+            dE_surv[i] = rp_f[i] / surv
+        end
+        push!(imp_t, t_top); push!(imp_v, dE_surv)
+        if origin === nothing
+            kr = min(_mtbd_epoch_index(ct_f, t_root), K)
+            dE_root = zeros(Float64, m)
+            _mtbd_E_rhs!(dE_root, E_top, lam_v[kr], Q_v[kr], mu_v[kr], psi_v[kr])
+            num_s = 0.0
+            @inbounds for i in 1:m
+                num_s += rp_f[i] * dE_root[i]
+            end
+            surv_root_grad = num_s / surv
+        end
+    end
+
+    if origin !== nothing
+        k_orig = min(_mtbd_epoch_index(ct_f, t_top), K)
+        E_top = sol_E(t_top)
+        M_top = zeros(Float64, m, m)
+        _mtbd_branch_M!(M_top, E_top, lam_v[k_orig], Q_v[k_orig], mu_v[k_orig], psi_v[k_orig])
+        g_origin = dot(rp_f, M_top * root_vec) / root_lik
+        if condition_survival
+            dE_top = zeros(Float64, m)
+            _mtbd_E_rhs!(dE_top, E_top, lam_v[k_orig], Q_v[k_orig], mu_v[k_orig], psi_v[k_orig])
+            surv_p = dot(rp_f, 1.0 .- E_top)
+            g_origin += dot(rp_f, dE_top) / surv_p
+        end
+        _mtbd_branch_reverse_ad!(
+            g_lams, g_Qs, g_mus, g_psis, imp_t, imp_v,
+            root_stem_recs, sol_E, lam_v, Q_v, mu_v, psi_v,
+            view(D_node, :, r), rp_f
+        )
+    end
+
+    # 2. Pre-order adjoint pass: heights + internal node merge λ + edge propagator pullbacks
+    U_node = zeros(Float64, m, ntot)
+    if P_root_stem === nothing
+        s_rp = sum(rp_f)
+        @inbounds for i in 1:m
+            U_node[i, r] = s_rp > 0.0 ? rp_f[i] / s_rp : (1.0 / m)
+        end
+    else
+        ur = transpose(P_root_stem) * rp_f
+        sur = sum(ur)
+        (sur > 0.0 && isfinite(sur)) || return -Inf, nothing
+        @inbounds for i in 1:m
+            U_node[i, r] = ur[i] / sur
+        end
+    end
+
+    M_u = zeros(Float64, m, m)
+    v1 = zeros(Float64, m)
+    v2 = zeros(Float64, m)
+    tmp = zeros(Float64, m)
+    h_buf = zeros(Float64, ntot)
+
+    for u in order
+        u <= nt && continue
+        hu = heights[u]
+        ku = min(_mtbd_epoch_index(ct_f, hu), K)
+        lam_u = lam_v[ku]
+        _mtbd_branch_M!(M_u, sol_E(hu), lam_u, Q_v[ku], mu_v[ku], psi_v[ku])
+        c1, c2 = children[u][1], children[u][2]
+        uu = view(U_node, :, u)
+        du = view(D_node, :, u)
+        d1 = view(D_top, :, c1)
+        d2 = view(D_top, :, c2)
+
+        den_u = dot(uu, du)
+        den_u > 0.0 || return -Inf, nothing
+        inv_raw_u = 1.0 / (s_node[u] * den_u)
+        gl_u = g_lams[ku]
+        @inbounds for i in 1:m
+            wi = uu[i] * inv_raw_u
+            wi == 0.0 && continue
+            gl_u[i, i] += wi * node_mult * d1[i] * d2[i]
+            for j in 1:m
+                j == i && continue
+                gl_u[i, j] += wi * (0.5 * node_mult) * (d1[i] * d2[j] + d1[j] * d2[i])
+            end
+        end
+
+        fill!(v1, 0.0)
+        fill!(v2, 0.0)
+        @inbounds for i in 1:m
+            ui = uu[i]
+            ui == 0.0 && continue
+            v1[i] += ui * node_mult * lam_u[i, i] * d2[i]
+            v2[i] += ui * node_mult * lam_u[i, i] * d1[i]
+            for j in 1:m
+                j == i && continue
+                lij = lam_u[i, j]
+                lij == 0.0 && continue
+                hl = 0.5 * node_mult * lij
+                v1[i] += ui * hl * d2[j]
+                v1[j] += ui * hl * d2[i]
+                v2[j] += ui * hl * d1[i]
+                v2[i] += ui * hl * d1[j]
+            end
+        end
+
+        gu = 0.0
+        denom1 = dot(v1, d1)
+        denom1 > 0.0 || return -Inf, nothing
+        mul!(tmp, M_u, d1)
+        gu += dot(v1, tmp) / denom1
+        denom2 = dot(v2, d2)
+        denom2 > 0.0 || return -Inf, nothing
+        mul!(tmp, M_u, d2)
+        gu += dot(v2, tmp) / denom2
+
+        if parent[u] > 0 || P_root_stem !== nothing
+            mul!(tmp, M_u, du)
+            gu -= dot(uu, tmp) / den_u
+        elseif condition_survival
+            gu += surv_root_grad
+        end
+
+        isfinite(gu) || return -Inf, nothing
+        h_buf[u] = gu
+
+        _mtbd_branch_reverse_ad!(
+            g_lams, g_Qs, g_mus, g_psis, imp_t, imp_v,
+            edge_recs[c1], sol_E, lam_v, Q_v, mu_v, psi_v,
+            view(D_node, :, c1), v1
+        )
+        _mtbd_branch_reverse_ad!(
+            g_lams, g_Qs, g_mus, g_psis, imp_t, imp_v,
+            edge_recs[c2], sol_E, lam_v, Q_v, mu_v, psi_v,
+            view(D_node, :, c2), v2
+        )
+
+        u1 = transpose(P_edge[c1]) * v1
+        s1 = sum(u1)
+        (s1 > 0.0 && isfinite(s1)) || return -Inf, nothing
+        @inbounds for i in 1:m; U_node[i, c1] = u1[i] / s1; end
+        u2 = transpose(P_edge[c2]) * v2
+        s2 = sum(u2)
+        (s2 > 0.0 && isfinite(s2)) || return -Inf, nothing
+        @inbounds for i in 1:m; U_node[i, c2] = u2[i] / s2; end
+    end
+
+    # 3. Single backward linear extinction-adjoint ODE: -dĒ/ds = M_k(E(s))ᵀ Ē(s) + Σ δ(s-t_p) ΔĒ_p
+    push!(imp_t, 0.0); push!(imp_v, zeros(Float64, m))
+    for ct in ct_f
+        if ct > 0.0 && ct < t_top
+            push!(imp_t, ct); push!(imp_v, zeros(Float64, m))
+        end
+    end
+    perm = sortperm(imp_t)
+    tau_u = Float64[]
+    vec_u = Vector{Float64}[]
+    sizehint!(tau_u, length(perm))
+    sizehint!(vec_u, length(perm))
+    for idx in perm
+        ti = imp_t[idx]
+        vi = imp_v[idx]
+        if !isempty(tau_u) && abs(ti - tau_u[end]) <= 1e-13
+            @inbounds for i in 1:m
+                vec_u[end][i] += vi[i]
+            end
+        else
+            push!(tau_u, ti)
+            push!(vec_u, copy(vi))
+        end
+    end
+
+    e_bar = zeros(Float64, m)
+    M_hi = zeros(Float64, m, m)
+    M_md = zeros(Float64, m, m)
+    M_lo = zeros(Float64, m, m)
+    k1 = zeros(Float64, m); k2 = zeros(Float64, m); k3 = zeros(Float64, m); k4 = zeros(Float64, m)
+    e1 = zeros(Float64, m); e2 = zeros(Float64, m); e3 = zeros(Float64, m)
+
+    for r_idx in length(tau_u):-1:2
+        vi = vec_u[r_idx]
+        @inbounds for i in 1:m
+            e_bar[i] += vi[i]
+        end
+        sa = tau_u[r_idx - 1]
+        sb = tau_u[r_idx]
+        dt = sb - sa
+        dt <= 0.0 && continue
+        k = min(_mtbd_epoch_index(ct_f, 0.5 * (sa + sb)), K)
+        sol_seg = sol_E.sols[min(k, length(sol_E.sols))]
+        lam_k = lam_v[k]; Q_k = Q_v[k]; mu_k = mu_v[k]; psi_k = psi_v[k]
+        gl_k = g_lams[k]; gQ_k = g_Qs[k]; gmu_k = g_mus[k]; gpsi_k = g_psis[k]
+
+        nsub = max(1, ceil(Int, dt * bds_scales[k] / 0.15))
+        h = dt / nsub
+        half_h = 0.5 * h
+        sixth_h = h / 6.0
+        third_h = h / 3.0
+
+        t_hi = sb
+        E_hi = sol_seg(t_hi)
+        _mtbd_branch_M!(M_hi, E_hi, lam_k, Q_k, mu_k, psi_k)
+
+        for step in 1:nsub
+            t_lo = step == nsub ? sa : (sb - step * h)
+            t_md = 0.5 * (t_hi + t_lo)
+            E_md = sol_seg(t_md)
+            E_lo = sol_seg(t_lo)
+            _mtbd_branch_M!(M_md, E_md, lam_k, Q_k, mu_k, psi_k)
+            _mtbd_branch_M!(M_lo, E_lo, lam_k, Q_k, mu_k, psi_k)
+
+            mul!(k1, transpose(M_hi), e_bar)
+            _mtbd_accum_E_ode_param_grad!(gl_k, gQ_k, gmu_k, gpsi_k, E_hi, e_bar, sixth_h)
+            @inbounds for i in 1:m; e1[i] = e_bar[i] + half_h * k1[i]; end
+
+            mul!(k2, transpose(M_md), e1)
+            _mtbd_accum_E_ode_param_grad!(gl_k, gQ_k, gmu_k, gpsi_k, E_md, e1, third_h)
+            @inbounds for i in 1:m; e2[i] = e_bar[i] + half_h * k2[i]; end
+
+            mul!(k3, transpose(M_md), e2)
+            _mtbd_accum_E_ode_param_grad!(gl_k, gQ_k, gmu_k, gpsi_k, E_md, e2, third_h)
+            @inbounds for i in 1:m; e3[i] = e_bar[i] + h * k3[i]; end
+
+            mul!(k4, transpose(M_lo), e3)
+            _mtbd_accum_E_ode_param_grad!(gl_k, gQ_k, gmu_k, gpsi_k, E_lo, e3, sixth_h)
+
+            @inbounds for i in 1:m
+                e_bar[i] += sixth_h * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i])
+            end
+
+            t_hi = t_lo
+            E_hi = E_lo
+            copyto!(M_hi, M_lo)
+        end
+    end
+    @inbounds for i in 1:m
+        e_bar[i] += vec_u[1][i]
+        g_rho[i] -= e_bar[i]
+    end
+
+    @inbounds for u in (nt + 1):ntot
+        grad_h[u] += h_buf[u]
+    end
+    return ll, MTBDAdjointGrad(g_lams, g_Qs, g_mus, g_psis, g_rho, g_rp, g_origin)
+end
+
+"""
+    mtbd_loglik_and_full_grad!(grad_h, parent, children, heights, tip_states,
+                               lambda, Q, mu, psi; rho = nothing, root_prior = nothing,
+                               origin = nothing, oriented = false,
+                               condition_survival = false,
+                               contemporaneous_tol = 1e-9,
+                               use_rho_at_tips = true) -> (Float64, MTBDAdjointGrad)
+
+Single-pass `Float64` reverse-mode full adjoint for constant-rate MTBD (wrapper
+around [`mtbd_skyline_loglik_and_full_grad!`](@ref)).
+"""
+function mtbd_loglik_and_full_grad!(
+    grad_h::AbstractVector{Float64},
+    parent::AbstractVector{Int},
+    children::AbstractVector{<:AbstractVector{Int}},
+    heights::AbstractVector{Float64},
+    tip_states::AbstractVector{Int},
+    lambda::AbstractMatrix{Float64},
+    Q::AbstractMatrix{Float64},
+    mu::AbstractVector{Float64},
+    psi::AbstractVector{Float64};
+    rho::Union{Nothing, AbstractVector{Float64}} = nothing,
+    root_prior::Union{Nothing, AbstractVector{Float64}} = nothing,
+    origin::Union{Nothing, Float64} = nothing,
+    oriented::Bool = false,
+    condition_survival::Bool = false,
+    contemporaneous_tol::Float64 = 1e-9,
+    use_rho_at_tips::Bool = true
+)
+    return mtbd_skyline_loglik_and_full_grad!(
+        grad_h, parent, children, heights, tip_states,
+        Matrix{Float64}[Matrix{Float64}(lambda)],
+        Matrix{Float64}[Matrix{Float64}(Q)],
+        Vector{Float64}[Vector{Float64}(mu)],
+        Vector{Float64}[Vector{Float64}(psi)],
+        Float64[];
+        rho = rho === nothing ? nothing : Float64.(collect(rho)),
+        root_prior = root_prior === nothing ? nothing : Float64.(collect(root_prior)),
+        origin = origin,
+        oriented = oriented,
+        condition_survival = condition_survival,
+        contemporaneous_tol = contemporaneous_tol,
+        use_rho_at_tips = use_rho_at_tips
+    )
 end
